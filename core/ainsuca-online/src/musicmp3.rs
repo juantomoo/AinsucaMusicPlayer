@@ -82,6 +82,8 @@ fn upgrade_cover(raw: &str) -> String {
         format!("https:{u}")
     } else if u.starts_with('/') {
         format!("https://files.musicmp3.ru{u}")
+    } else if let Some(rest) = u.strip_prefix("http://") {
+        format!("https://{rest}")
     } else {
         u
     }
@@ -295,10 +297,16 @@ fn parse_songs(
 }
 
 fn check_html_usable(html: &str) -> Result<()> {
-    let head = &html[..html.len().min(900)];
-    if head.contains("Just a moment")
-        || head.contains("Access denied")
-        || head.to_ascii_lowercase().contains("captcha")
+    let end = html
+        .char_indices()
+        .nth(4096)
+        .map(|(idx, _)| idx)
+        .unwrap_or(html.len());
+    let head = html[..end].to_ascii_lowercase();
+    if head.contains("just a moment")
+        || head.contains("access denied")
+        || head.contains("cf-browser-verification")
+        || head.contains("captcha")
     {
         return Err(OnlineError::Http(
             "MusicMP3 solicitó verificación o bloqueó la solicitud".into(),
@@ -340,10 +348,20 @@ pub fn fetch_musicmp3_catalog(
 }
 
 pub fn fetch_musicmp3_album_tracks(path_rel: &str, fallback_artist: &str, fallback_album: &str, fallback_poster: Option<&str>) -> Result<Vec<StreamingItem>> {
-    let url = if path_rel.starts_with("http://") || path_rel.starts_with("https://") {
-        path_rel.to_string()
+    let trimmed = path_rel.trim();
+    let url = if let Some(rest) = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+    {
+        let host = rest.split(['/', '?', '#']).next().unwrap_or("").to_ascii_lowercase();
+        if host != "musicmp3.ru" && host != "www.musicmp3.ru" {
+            return Err(OnlineError::Http("host no permitido para MusicMP3".into()));
+        }
+        format!("https://{rest}")
+    } else if trimmed.starts_with('/') {
+        format!("https://musicmp3.ru{trimmed}")
     } else {
-        format!("https://musicmp3.ru{path_rel}")
+        return Err(OnlineError::Http("ruta relativa de álbum inválida".into()));
     };
     let html = get_text_with_referer(&url, Some(MUSICMP3_REFERER))?;
     check_html_usable(&html)?;

@@ -8,7 +8,7 @@ use ainsuca_audio::{
 use ainsuca_library::{LibraryDb, Moodbar, Track};
 use ainsuca_queue::{PlayQueue, RepeatMode};
 use anyhow::Result;
-use crossterm::event::{self, Event, KeyCode, KeyEventKind};
+use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
@@ -175,6 +175,7 @@ struct App {
     eq_preset_name: &'static str,
     last_transitions: u64,
     last_eos: u64,
+    last_error_seen: Option<String>,
     volume: f32,
     rg_enabled: bool,
     status_msg: String,
@@ -204,7 +205,7 @@ impl App {
         Ok(Self {
             db,
             engine,
-            queue: PlayQueue::default(),
+            queue: PlayQueue::with_random_seed(),
             all_tracks_count,
             tracks,
             lib_state,
@@ -218,6 +219,7 @@ impl App {
             eq_preset_name: "Plano",
             last_transitions: 0,
             last_eos: 0,
+            last_error_seen: None,
             volume,
             rg_enabled: true,
             status_msg,
@@ -284,7 +286,7 @@ impl App {
         self.queue.extend(self.tracks.iter().cloned());
         let _ = self.queue.jump_to(idx);
         if shuffle {
-            self.queue.set_shuffle(true);
+            self.queue.reshuffle();
         }
         self.queue_state.select(Some(if shuffle { 0 } else { idx }));
         self.play_current_from_queue();
@@ -309,6 +311,7 @@ impl App {
             for _ in 0..delta {
                 if let Some(t) = self.queue.advance().cloned() {
                     let _ = self.db.increment_play_count(t.id);
+                    self.status_msg = format!("Reproduciendo: {} — {}", t.artist, t.title);
                 }
             }
             self.load_current_mood();
@@ -318,8 +321,11 @@ impl App {
             self.last_eos = snap.eos_events;
             self.status_msg = "Fin de la cola de reproducción".into();
         }
-        if let Some(err) = &snap.last_error {
-            self.status_msg = format!("Audio: {err}");
+        if snap.last_error != self.last_error_seen {
+            self.last_error_seen = snap.last_error.clone();
+            if let Some(ref err) = snap.last_error {
+                self.status_msg = format!("Audio: {err}");
+            }
         }
     }
 
@@ -341,7 +347,12 @@ impl App {
         }
     }
 
-    fn handle_key(&mut self, code: KeyCode, snap: &PlaybackSnapshot) {
+    fn handle_key(&mut self, code: KeyCode, modifiers: KeyModifiers, snap: &PlaybackSnapshot) {
+        if modifiers.contains(KeyModifiers::CONTROL) && matches!(code, KeyCode::Char('c') | KeyCode::Char('C')) {
+            let _ = self.engine.send(EngineCommand::Stop);
+            self.should_quit = true;
+            return;
+        }
         if self.searching {
             match code {
                 KeyCode::Esc => {
@@ -425,7 +436,7 @@ impl App {
                     self.eq_selected_band = (self.eq_selected_band + 1).min(EQ_BAND_COUNT - 1);
                 } else {
                     let max_ms = snap.duration_ms.unwrap_or(u64::MAX);
-                    let target = (snap.position_ms + 5_000).min(max_ms);
+                    let target = snap.position_ms.saturating_add(5_000).min(max_ms);
                     let _ = self.engine.send(EngineCommand::SeekMs(target));
                 }
             }
@@ -452,6 +463,10 @@ impl App {
             KeyCode::Char('n') => {
                 if self.queue.advance().is_some() {
                     self.play_current_from_queue();
+                    if let Some(cur) = self.queue_state.selected() {
+                        self.queue_state
+                            .select(Some((cur + 1).min(self.queue.len().saturating_sub(1))));
+                    }
                 } else {
                     let _ = self.engine.send(EngineCommand::Stop);
                 }
@@ -461,6 +476,9 @@ impl App {
                     let _ = self.engine.send(EngineCommand::SeekMs(0));
                 } else if self.queue.previous().is_some() {
                     self.play_current_from_queue();
+                    if let Some(cur) = self.queue_state.selected() {
+                        self.queue_state.select(Some(cur.saturating_sub(1)));
+                    }
                 }
             }
             KeyCode::Char('+') | KeyCode::Char('=') => {
@@ -490,7 +508,12 @@ impl App {
                 };
                 self.queue.set_repeat_mode(next);
                 self.sync_upcoming();
-                self.status_msg = format!("Repetir: {next:?}");
+                let label = match next {
+                    RepeatMode::Off => "Desactivado",
+                    RepeatMode::All => "Todo",
+                    RepeatMode::One => "Una canción",
+                };
+                self.status_msg = format!("Repetir: {label}");
             }
             KeyCode::Char('g') => {
                 self.rg_enabled = !self.rg_enabled;
@@ -543,12 +566,24 @@ impl App {
             KeyCode::Char('u') => {
                 if self.queue.undo() {
                     self.sync_upcoming();
+                    self.load_current_mood();
+                    if self.queue.is_empty() {
+                        self.queue_state.select(None);
+                    } else if let Some(s) = self.queue_state.selected() {
+                        self.queue_state.select(Some(s.min(self.queue.len() - 1)));
+                    }
                     self.status_msg = "Deshacer en cola".into();
                 }
             }
             KeyCode::Char('U') => {
                 if self.queue.redo() {
                     self.sync_upcoming();
+                    self.load_current_mood();
+                    if self.queue.is_empty() {
+                        self.queue_state.select(None);
+                    } else if let Some(s) = self.queue_state.selected() {
+                        self.queue_state.select(Some(s.min(self.queue.len() - 1)));
+                    }
                     self.status_msg = "Rehacer en cola".into();
                 }
             }
@@ -942,12 +977,13 @@ pub fn run_tui(db: LibraryDb) -> Result<()> {
 
         if event::poll(Duration::from_millis(120))?
             && let Event::Key(key) = event::read()?
-            && key.kind == KeyEventKind::Press
+            && matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat)
         {
-            app.handle_key(key.code, &snap);
+            app.handle_key(key.code, key.modifiers, &snap);
         }
     }
 
+    drop(app); // Garantiza que el motor de audio cierre antes de restaurar la terminal.
     Ok(())
 }
 

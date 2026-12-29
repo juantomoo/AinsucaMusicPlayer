@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::http::{OnlineError, Result, get_json, url_encode};
+use crate::http::{OnlineError, Result, get_json, is_http_url, url_encode};
 
 const RADIO_BROWSER_MIRRORS: &[&str] = &[
     "https://de1.api.radio-browser.info",
@@ -97,13 +97,13 @@ pub fn fetch_somafm_channels(query: Option<&str>) -> Result<Vec<RadioStation>> {
                     return None;
                 }
             }
-            let artwork = c.xlimage.or(c.image).filter(|s| !s.is_empty());
+            let artwork = c.xlimage.or(c.image).filter(|s| is_http_url(s));
             let listeners = c.listeners.and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
             Some(RadioStation {
                 id: format!("somafm:{}", c.id),
                 source: "SomaFM".into(),
                 name: c.title,
-                stream_url: format!("https://ice1.somafm.com/{}-128-mp3", c.id),
+                stream_url: format!("https://ice1.somafm.com/{}-128-mp3", url_encode(&c.id)),
                 country: "US".into(),
                 tags: if genre.is_empty() {
                     desc

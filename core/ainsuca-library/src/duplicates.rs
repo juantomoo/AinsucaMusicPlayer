@@ -33,7 +33,9 @@ fn fold_spanish_char(c: char) -> Option<char> {
         'ú' | 'ù' | 'ü' | 'û' | 'Ú' | 'Ù' | 'Ü' | 'Û' => 'u',
         'ñ' | 'Ñ' => 'n',
         'ç' | 'Ç' => 'c',
-        other if other.is_alphanumeric() => other.to_ascii_lowercase(),
+        other if other.is_alphanumeric() => {
+            return other.to_lowercase().next();
+        }
         _ => return None,
     };
     Some(mapped)
@@ -93,11 +95,12 @@ pub fn find_duplicates(tracks: Vec<Track>) -> DuplicateReport {
         for track in list {
             let fits_last = clusters
                 .last()
-                .and_then(|c| c.last())
-                .map(|prev| track.duration_ms.saturating_sub(prev.duration_ms) <= DURATION_TOLERANCE_MS)
-                .unwrap_or(false);
-            if fits_last {
-                clusters.last_mut().unwrap().push(track);
+                .and_then(|c| c.first())
+                .is_some_and(|anchor| {
+                    track.duration_ms.saturating_sub(anchor.duration_ms) <= DURATION_TOLERANCE_MS
+                });
+            if fits_last && let Some(last) = clusters.last_mut() {
+                last.push(track);
             } else {
                 clusters.push(vec![track]);
             }

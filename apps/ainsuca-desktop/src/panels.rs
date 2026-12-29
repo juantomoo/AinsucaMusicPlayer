@@ -58,52 +58,74 @@ impl AinsucaApp {
     }
 
     fn view_queue_tab(&self, is_mobile: bool) -> Element<'_, Message> {
-        let save_row = row![
-            text_input("Nombre para guardar esta cola como playlist…", &self.new_playlist_name)
-                .on_input(Message::NewPlaylistNameChanged)
-                .on_submit(Message::SaveQueueAsPlaylist)
-                .padding([8, 12])
-                .size(theme::fs(12.5))
-                .width(Length::Fill)
-                .style(theme::search_input_style),
-            button(
-                row![
-                    icon(Icon::ListPlus, 14.0, theme::INK_ON_LIGHT),
-                    text("Guardar cola").size(theme::fs(12.0)),
-                ]
-                .spacing(5)
-                .align_y(Alignment::Center),
-            )
-            .padding([8, 14])
-            .style(theme::hero_cta_button_style)
-            .on_press(Message::SaveQueueAsPlaylist),
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center);
+        let save_input = text_input(
+            if is_mobile {
+                "Guardar cola como playlist…"
+            } else {
+                "Nombre para guardar esta cola como playlist…"
+            },
+            &self.queue_save_name,
+        )
+        .on_input(Message::QueueSaveNameChanged)
+        .on_submit(Message::SaveQueueAsPlaylist)
+        .padding([8, 12])
+        .size(theme::fs(12.5))
+        .width(Length::Fill)
+        .style(theme::search_input_style);
+
+        let save_btn = button(
+            row![
+                icon(Icon::ListPlus, 14.0, theme::INK_ON_LIGHT),
+                text("Guardar cola").size(theme::fs(12.0)),
+            ]
+            .spacing(5)
+            .align_y(Alignment::Center),
+        )
+        .padding([8, 14])
+        .style(theme::hero_cta_button_style)
+        .on_press(Message::SaveQueueAsPlaylist);
+
+        let save_row: Element<'_, Message> = if is_mobile {
+            column![save_input, save_btn].spacing(6).into()
+        } else {
+            row![save_input, save_btn]
+                .spacing(8)
+                .align_y(Alignment::Center)
+                .into()
+        };
+
+        let undo_content: Element<'_, Message> = if is_mobile {
+            icon(Icon::Undo, 14.0, theme::TEXT_SECONDARY).into()
+        } else {
+            row![
+                icon(Icon::Undo, 14.0, theme::TEXT_SECONDARY),
+                text("Deshacer").size(theme::fs(12.0)),
+            ]
+            .spacing(5)
+            .align_y(Alignment::Center)
+            .into()
+        };
+        let redo_content: Element<'_, Message> = if is_mobile {
+            icon(Icon::Redo, 14.0, theme::TEXT_SECONDARY).into()
+        } else {
+            row![
+                icon(Icon::Redo, 14.0, theme::TEXT_SECONDARY),
+                text("Rehacer").size(theme::fs(12.0)),
+            ]
+            .spacing(5)
+            .align_y(Alignment::Center)
+            .into()
+        };
 
         let actions = row![
-            button(
-                row![
-                    icon(Icon::Undo, 14.0, theme::TEXT_SECONDARY),
-                    text(if is_mobile { "" } else { "Deshacer" }).size(theme::fs(12.0)),
-                ]
-                .spacing(5)
-                .align_y(Alignment::Center),
-            )
-            .padding([7, 11])
-            .style(theme::toggle_pill_style(false))
-            .on_press(Message::UndoQueue),
-            button(
-                row![
-                    icon(Icon::Redo, 14.0, theme::TEXT_SECONDARY),
-                    text(if is_mobile { "" } else { "Rehacer" }).size(theme::fs(12.0)),
-                ]
-                .spacing(5)
-                .align_y(Alignment::Center),
-            )
-            .padding([7, 11])
-            .style(theme::toggle_pill_style(false))
-            .on_press(Message::RedoQueue),
+            button(undo_content)
+                .padding([7, 11])
+                .style(theme::toggle_pill_style(false))
+                .on_press(Message::UndoQueue),
+            button(redo_content)
+                .padding([7, 11])
+                .style(theme::toggle_pill_style(false))
+                .on_press(Message::RedoQueue),
             space::horizontal().width(Length::Fill),
             button(
                 row![
@@ -135,7 +157,11 @@ impl AinsucaApp {
             .into();
         }
 
-        let current_path = self.queue.current().map(|t| t.path.as_str());
+        let current_path = if self.playing_remote {
+            None
+        } else {
+            self.queue.current().map(|t| t.path.as_str())
+        };
         let mut list = column![].spacing(4);
         for (i, t) in ordered.iter().enumerate() {
             let playing = current_path == Some(t.path.as_str());
@@ -305,6 +331,7 @@ impl AinsucaApp {
         let right_panel: Element<'_, Message> = if let Some(pid) = self.selected_playlist_id
             && let Some(pl) = self.playlists.iter().find(|p| p.id == pid)
         {
+            let confirming_delete = self.confirm_delete_playlist == Some(pid);
             let header = row![
                 text_input("Nombre de playlist…", &self.rename_playlist_input)
                     .on_input(Message::RenamePlaylistInputChanged)
@@ -313,47 +340,52 @@ impl AinsucaApp {
                     .size(theme::fs(14.0))
                     .width(Length::Fill)
                     .style(theme::search_input_style),
-                button(text("Renombrar").size(theme::fs(11.5)))
+                button(text(if is_mobile { "OK" } else { "Renombrar" }).size(theme::fs(11.5)))
                     .padding([7, 11])
                     .style(theme::toggle_pill_style(false))
                     .on_press(Message::RenameSelectedPlaylist),
                 button(icon(Icon::Trash, 14.0, theme::ACCENT_CORAL))
                     .padding(7)
                     .style(theme::ghost_icon_button_style)
-                    .on_press(Message::DeleteSelectedPlaylist),
+                    .on_press(Message::RequestDeletePlaylist(pid)),
             ]
             .spacing(6)
             .align_y(Alignment::Center);
 
-            let action_bar = row![
-                button(
-                    row![
-                        icon(Icon::Play, 13.0, theme::INK_ON_LIGHT),
-                        text("Reproducir").size(theme::fs(12.0)),
-                    ]
-                    .spacing(6)
-                    .align_y(Alignment::Center),
-                )
-                .padding([7, 14])
-                .style(theme::hero_cta_button_style)
-                .on_press(Message::PlaySelectedPlaylist),
-                button(
-                    row![
-                        icon(Icon::Plus, 13.0, theme::TEXT_PRIMARY),
-                        text("A cola").size(theme::fs(12.0)),
-                    ]
-                    .spacing(5)
-                    .align_y(Alignment::Center),
-                )
-                .padding([7, 12])
-                .style(theme::toggle_pill_style(false))
-                .on_press(Message::EnqueueSelectedPlaylist),
-                text(format!("{} canciones", pl.track_count))
-                    .size(theme::fs(11.5))
-                    .color(theme::TEXT_MUTED),
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center);
+            let action_bar = scrollable(
+                row![
+                    button(
+                        row![
+                            icon(Icon::Play, 13.0, theme::INK_ON_LIGHT),
+                            text("Reproducir").size(theme::fs(12.0)),
+                        ]
+                        .spacing(6)
+                        .align_y(Alignment::Center),
+                    )
+                    .padding([7, 14])
+                    .style(theme::hero_cta_button_style)
+                    .on_press(Message::PlaySelectedPlaylist),
+                    button(
+                        row![
+                            icon(Icon::Plus, 13.0, theme::TEXT_PRIMARY),
+                            text("A cola").size(theme::fs(12.0)),
+                        ]
+                        .spacing(5)
+                        .align_y(Alignment::Center),
+                    )
+                    .padding([7, 12])
+                    .style(theme::toggle_pill_style(false))
+                    .on_press(Message::EnqueueSelectedPlaylist),
+                    text(format!("{} canciones", pl.track_count))
+                        .size(theme::fs(11.5))
+                        .color(theme::TEXT_MUTED),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            )
+            .direction(scrollable::Direction::Horizontal(
+                scrollable::Scrollbar::hidden(),
+            ));
 
             let export_row = row![
                 text_input("Ruta de salida .m3u8…", &self.playlist_export_path)
@@ -386,6 +418,12 @@ impl AinsucaApp {
                     .style(theme::search_input_style),
             ];
 
+            let current_path = if self.playing_remote {
+                None
+            } else {
+                self.queue.current().map(|t| t.path.as_str())
+            };
+
             let mut tracks_col = column![].spacing(4);
             if !self.playlist_add_results.is_empty() {
                 tracks_col = tracks_col.push(
@@ -396,10 +434,13 @@ impl AinsucaApp {
                 for cand in &self.playlist_add_results {
                     tracks_col = tracks_col.push(
                         row![
-                            text(truncate(&format!("{} — {}", cand.artist, cand.title), 46))
-                                .size(theme::fs(12.0))
-                                .color(theme::TEXT_SECONDARY)
-                                .width(Length::Fill),
+                            text(truncate(
+                                &format!("{} — {}", cand.artist, cand.title),
+                                if is_mobile { 24 } else { 46 }
+                            ))
+                            .size(theme::fs(12.0))
+                            .color(theme::TEXT_SECONDARY)
+                            .width(Length::Fill),
                             button(
                                 row![
                                     icon(Icon::Plus, 12.0, theme::accent_light()),
@@ -421,12 +462,13 @@ impl AinsucaApp {
 
             if self.selected_playlist_tracks.is_empty() {
                 tracks_col = tracks_col.push(
-                    text("Esta playlist está vacía. Usa el buscador de arriba o el botón «+P» en Canciones.")
+                    text("Esta playlist está vacía. Usa el buscador de arriba o el botón de añadir a lista (+) en Canciones.")
                         .size(theme::fs(12.5))
                         .color(theme::TEXT_MUTED),
                 );
             } else {
                 for (i, t) in self.selected_playlist_tracks.iter().enumerate() {
+                    let is_playing_row = current_path == Some(t.path.as_str());
                     tracks_col = tracks_col.push(
                         row![
                             button(
@@ -434,10 +476,14 @@ impl AinsucaApp {
                                     text(format!("{:>2}", i + 1))
                                         .size(theme::fs(11.0))
                                         .width(24)
-                                        .color(theme::TEXT_MUTED),
+                                        .color(if is_playing_row {
+                                            theme::accent_light()
+                                        } else {
+                                            theme::TEXT_MUTED
+                                        }),
                                     text(truncate(
                                         &format!("{} — {}", t.artist, t.title),
-                                        if is_mobile { 22 } else { 52 }
+                                        if is_mobile { 20 } else { 52 }
                                     ))
                                     .size(theme::fs(13.0))
                                     .width(Length::Fill),
@@ -450,7 +496,7 @@ impl AinsucaApp {
                             )
                             .padding([7, 10])
                             .width(Length::Fill)
-                            .style(theme::row_button_style(false))
+                            .style(theme::row_button_style(is_playing_row))
                             .on_press(Message::PlayPlaylistFrom(i)),
                             button(icon(Icon::ArrowUp, 13.0, theme::TEXT_SECONDARY))
                                 .padding(5)
@@ -471,19 +517,50 @@ impl AinsucaApp {
                 }
             }
 
-            column![
-                header,
-                action_bar,
-                export_row,
-                add_search_row,
-                scrollable(tracks_col)
-                    .style(theme::clean_scrollable_style)
-                    .height(Length::Fill),
-            ]
-            .spacing(10)
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .into()
+            let mut detail = column![header].spacing(10);
+            if confirming_delete {
+                detail = detail.push(
+                    container(
+                        row![
+                            text(format!("¿Eliminar «{}»?", truncate(&pl.name, 22)))
+                                .size(theme::fs(12.0))
+                                .color(theme::ACCENT_CORAL)
+                                .width(Length::Fill),
+                            button(text("Cancelar").size(theme::fs(11.5)))
+                                .padding([5, 10])
+                                .style(theme::toggle_pill_style(false))
+                                .on_press(Message::CancelDeletePlaylist),
+                            button(text("Eliminar").size(theme::fs(11.5)))
+                                .padding([5, 10])
+                                .style(theme::toggle_pill_style(true))
+                                .on_press(Message::DeleteSelectedPlaylist),
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center),
+                    )
+                    .padding([8, 12])
+                    .width(Length::Fill)
+                    .style(theme::info_drawer_style),
+                );
+            }
+            detail = detail
+                .push(action_bar)
+                .push(export_row)
+                .push(add_search_row);
+
+            if is_mobile {
+                detail.push(tracks_col).width(Length::Fill).into()
+            } else {
+                detail
+                    .push(
+                        scrollable(tracks_col)
+                            .style(theme::clean_scrollable_style)
+                            .height(Length::Fill),
+                    )
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .into()
+            }
         } else {
             container(
                 text("Crea una playlist, importa un archivo .m3u/.m3u8/.pls o guarda tu cola actual.")
@@ -496,8 +573,8 @@ impl AinsucaApp {
         };
 
         if is_mobile {
-            column![left_panel, right_panel]
-                .spacing(10)
+            scrollable(column![left_panel, right_panel].spacing(12))
+                .style(theme::clean_scrollable_style)
                 .height(Length::Fill)
                 .into()
         } else {
@@ -508,7 +585,7 @@ impl AinsucaApp {
         }
     }
 
-    fn view_suggested_playlists_tab(&self, _is_mobile: bool) -> Element<'_, Message> {
+    fn view_suggested_playlists_tab(&self, is_mobile: bool) -> Element<'_, Message> {
         let mut list = column![].spacing(10);
         if self.suggested_playlists.is_empty() {
             list = list.push(
@@ -526,60 +603,70 @@ impl AinsucaApp {
                     .map(|t| t.artist.as_str())
                     .collect::<Vec<_>>()
                     .join(" · ");
-                list = list.push(
-                    container(
+                let info = column![
+                    text(&sp.name)
+                        .size(theme::fs(15.0))
+                        .color(theme::TEXT_PRIMARY),
+                    text(format!(
+                        "{} · {} canciones · {}",
+                        sp.reason,
+                        sp.tracks.len(),
+                        format_ms(dur_ms)
+                    ))
+                    .size(theme::fs(11.5))
+                    .color(theme::TEXT_SECONDARY),
+                    text(truncate(&preview, if is_mobile { 40 } else { 68 }))
+                        .size(theme::fs(11.0))
+                        .color(theme::TEXT_MUTED),
+                ]
+                .spacing(3)
+                .width(Length::Fill);
+
+                let btns = row![
+                    button(
                         row![
-                            column![
-                                text(&sp.name)
-                                    .size(theme::fs(15.0))
-                                    .color(theme::TEXT_PRIMARY),
-                                text(format!(
-                                    "{} · {} canciones · {}",
-                                    sp.reason,
-                                    sp.tracks.len(),
-                                    format_ms(dur_ms)
-                                ))
-                                .size(theme::fs(11.5))
-                                .color(theme::TEXT_SECONDARY),
-                                text(truncate(&preview, 68))
-                                    .size(theme::fs(11.0))
-                                    .color(theme::TEXT_MUTED),
-                            ]
-                            .spacing(3)
-                            .width(Length::Fill),
-                            button(
-                                row![
-                                    icon(Icon::Play, 13.0, theme::INK_ON_LIGHT),
-                                    text("Sonar").size(theme::fs(11.5)),
-                                ]
-                                .spacing(5)
-                                .align_y(Alignment::Center),
-                            )
-                            .padding([7, 13])
-                            .style(theme::hero_cta_button_style)
-                            .on_press(Message::PlaySuggestedPlaylist(idx)),
-                            button(icon(Icon::Plus, 14.0, theme::TEXT_PRIMARY))
-                                .padding(7)
-                                .style(theme::toggle_pill_style(false))
-                                .on_press(Message::EnqueueSuggestedPlaylist(idx)),
-                            button(
-                                row![
-                                    icon(Icon::ListPlus, 13.0, theme::accent_light()),
-                                    text("Guardar").size(theme::fs(11.5)),
-                                ]
-                                .spacing(4)
-                                .align_y(Alignment::Center),
-                            )
-                            .padding([7, 11])
-                            .style(theme::toggle_pill_style(true))
-                            .on_press(Message::SaveSuggestedPlaylist(idx)),
+                            icon(Icon::Play, 13.0, theme::INK_ON_LIGHT),
+                            text("Sonar").size(theme::fs(11.5)),
                         ]
-                        .spacing(8)
+                        .spacing(5)
                         .align_y(Alignment::Center),
                     )
-                    .padding(14)
-                    .width(Length::Fill)
-                    .style(theme::bento_card_style),
+                    .padding([7, 13])
+                    .style(theme::hero_cta_button_style)
+                    .on_press(Message::PlaySuggestedPlaylist(idx)),
+                    button(icon(Icon::Plus, 14.0, theme::TEXT_PRIMARY))
+                        .padding(7)
+                        .style(theme::toggle_pill_style(false))
+                        .on_press(Message::EnqueueSuggestedPlaylist(idx)),
+                    button(
+                        row![
+                            icon(Icon::ListPlus, 13.0, theme::accent_light()),
+                            text("Guardar").size(theme::fs(11.5)),
+                        ]
+                        .spacing(4)
+                        .align_y(Alignment::Center),
+                    )
+                    .padding([7, 11])
+                    .style(theme::toggle_pill_style(true))
+                    .on_press(Message::SaveSuggestedPlaylist(idx)),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center);
+
+                let inner: Element<'_, Message> = if is_mobile {
+                    column![info, btns].spacing(10).into()
+                } else {
+                    row![info, btns]
+                        .spacing(10)
+                        .align_y(Alignment::Center)
+                        .into()
+                };
+
+                list = list.push(
+                    container(inner)
+                        .padding(14)
+                        .width(Length::Fill)
+                        .style(theme::bento_card_style),
                 );
             }
         }
@@ -613,7 +700,7 @@ impl AinsucaApp {
     }
 
     /// Sección completa de personalización de la interfaz dentro de Ajustes.
-    pub(crate) fn view_appearance_settings(&self, _is_mobile: bool) -> Element<'_, Message> {
+    pub(crate) fn view_appearance_settings(&self, is_mobile: bool) -> Element<'_, Message> {
         let mut theme_row = row![].spacing(6);
         for p in ThemePreset::ALL {
             theme_row = theme_row.push(
@@ -654,6 +741,117 @@ impl AinsucaApp {
             );
         }
 
+        let surface_col = column![
+            text("Estilo de superficies")
+                .size(theme::fs(11.5))
+                .color(theme::TEXT_SECONDARY),
+            scrollable(card_row).direction(scrollable::Direction::Horizontal(
+                scrollable::Scrollbar::hidden(),
+            )),
+        ]
+        .spacing(6);
+
+        let radius_col = column![
+            text("Esquinas")
+                .size(theme::fs(11.5))
+                .color(theme::TEXT_SECONDARY),
+            scrollable(radius_row).direction(scrollable::Direction::Horizontal(
+                scrollable::Scrollbar::hidden(),
+            )),
+        ]
+        .spacing(6);
+
+        let surface_and_radius: Element<'_, Message> = if is_mobile {
+            column![surface_col, radius_col].spacing(10).into()
+        } else {
+            row![surface_col, space::horizontal().width(16), radius_col]
+                .align_y(Alignment::Start)
+                .into()
+        };
+
+        let bg_toggle = button(text(if self.ui_settings.backdrop_enabled {
+            "Fondo: Sí"
+        } else {
+            "Fondo: No"
+        })
+        .size(theme::fs(11.5)))
+        .padding([6, 12])
+        .style(theme::toggle_pill_style(self.ui_settings.backdrop_enabled))
+        .on_press(Message::ToggleBackdropEnabled);
+
+        let darkness_lbl = text(format!(
+            "Oscuridad del fondo ambiental: {}%",
+            (self.ui_settings.backdrop_darkness * 100.0).round() as i32
+        ))
+        .size(theme::fs(12.0))
+        .color(theme::TEXT_SECONDARY);
+        let darkness_slider = slider(
+            0.35_f32..=0.96_f32,
+            self.ui_settings.backdrop_darkness,
+            Message::SetBackdropDarkness,
+        )
+        .step(0.02_f32)
+        .style(theme::amber_slider_style);
+        let darkness_ctrl: Element<'_, Message> = if is_mobile {
+            column![
+                row![darkness_lbl.width(Length::Fill), bg_toggle]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                darkness_slider,
+            ]
+            .spacing(6)
+            .into()
+        } else {
+            row![darkness_lbl.width(Length::Fixed(230.0)), darkness_slider, bg_toggle]
+                .spacing(10)
+                .align_y(Alignment::Center)
+                .into()
+        };
+
+        let halo_lbl = text(format!(
+            "Intensidad de halos Obsidian: {}%",
+            (self.ui_settings.halo_intensity * 100.0).round() as i32
+        ))
+        .size(theme::fs(12.0))
+        .color(theme::TEXT_SECONDARY);
+        let halo_slider = slider(
+            0.0_f32..=1.0_f32,
+            self.ui_settings.halo_intensity,
+            Message::SetHaloIntensity,
+        )
+        .step(0.05_f32)
+        .style(theme::amber_slider_style);
+        let halo_ctrl: Element<'_, Message> = if is_mobile {
+            column![halo_lbl, halo_slider].spacing(6).into()
+        } else {
+            row![halo_lbl.width(Length::Fixed(230.0)), halo_slider]
+                .spacing(10)
+                .align_y(Alignment::Center)
+                .into()
+        };
+
+        let font_lbl = text(format!(
+            "Escala de texto: {}%",
+            (self.ui_settings.font_scale * 100.0).round() as i32
+        ))
+        .size(theme::fs(12.0))
+        .color(theme::TEXT_SECONDARY);
+        let font_slider = slider(
+            0.88_f32..=1.25_f32,
+            self.ui_settings.font_scale,
+            Message::SetFontScale,
+        )
+        .step(0.02_f32)
+        .style(theme::amber_slider_style);
+        let font_ctrl: Element<'_, Message> = if is_mobile {
+            column![font_lbl, font_slider].spacing(6).into()
+        } else {
+            row![font_lbl.width(Length::Fixed(230.0)), font_slider]
+                .spacing(10)
+                .align_y(Alignment::Center)
+                .into()
+        };
+
         container(
             column![
                 row![
@@ -675,83 +873,10 @@ impl AinsucaApp {
                 scrollable(accent_row).direction(scrollable::Direction::Horizontal(
                     scrollable::Scrollbar::hidden(),
                 )),
-                row![
-                    column![
-                        text("Estilo de superficies").size(theme::fs(11.5)).color(theme::TEXT_SECONDARY),
-                        card_row,
-                    ]
-                    .spacing(6),
-                    space::horizontal().width(16),
-                    column![
-                        text("Esquinas").size(theme::fs(11.5)).color(theme::TEXT_SECONDARY),
-                        radius_row,
-                    ]
-                    .spacing(6),
-                ]
-                .align_y(Alignment::Start),
-                row![
-                    text(format!(
-                        "Oscuridad del fondo ambiental: {}%",
-                        (self.ui_settings.backdrop_darkness * 100.0).round() as i32
-                    ))
-                    .size(theme::fs(12.0))
-                    .color(theme::TEXT_SECONDARY)
-                    .width(Length::Fixed(240.0)),
-                    slider(
-                        0.35_f32..=0.96_f32,
-                        self.ui_settings.backdrop_darkness,
-                        Message::SetBackdropDarkness,
-                    )
-                    .step(0.02_f32)
-                    .style(theme::amber_slider_style),
-                    button(text(if self.ui_settings.backdrop_enabled {
-                        "Fondo: Sí"
-                    } else {
-                        "Fondo: No"
-                    })
-                    .size(theme::fs(11.5)))
-                    .padding([6, 12])
-                    .style(theme::toggle_pill_style(self.ui_settings.backdrop_enabled))
-                    .on_press(Message::ToggleBackdropEnabled),
-                ]
-                .spacing(10)
-                .align_y(Alignment::Center),
-                row![
-                    text(format!(
-                        "Intensidad de halos Obsidian: {}%",
-                        (self.ui_settings.halo_intensity * 100.0).round() as i32
-                    ))
-                    .size(theme::fs(12.0))
-                    .color(theme::TEXT_SECONDARY)
-                    .width(Length::Fixed(240.0)),
-                    slider(
-                        0.0_f32..=1.0_f32,
-                        self.ui_settings.halo_intensity,
-                        Message::SetHaloIntensity,
-                    )
-                    .step(0.05_f32)
-                    .style(theme::amber_slider_style),
-                ]
-                .spacing(10)
-                .align_y(Alignment::Center),
-                row![
-                    text(format!(
-                        "Escala de texto: {}%",
-                        (self.ui_settings.font_scale * 100.0).round() as i32
-                    ))
-                    .size(theme::fs(12.0))
-                    .color(theme::TEXT_SECONDARY)
-                    .width(Length::Fixed(240.0)),
-                    slider(
-                        0.88_f32..=1.25_f32,
-                        self.ui_settings.font_scale,
-                        Message::SetFontScale,
-                    )
-                    .step(0.02_f32)
-                    .style(theme::amber_slider_style),
-                ]
-                .spacing(10)
-                .align_y(Alignment::Center),
+                surface_and_radius,
+                darkness_ctrl,
+                halo_ctrl,
+                font_ctrl,
                 text("Carpeta predeterminada para descargas de Streaming")
                     .size(theme::fs(12.0))
                     .color(theme::TEXT_SECONDARY),
@@ -905,11 +1030,83 @@ impl AinsucaApp {
     /// Overlay limpio para elegir destino al descargar una canción desde Streaming.
     pub(crate) fn view_download_modal(&self) -> Option<Element<'_, Message>> {
         let item = self.download_modal_item.as_ref()?;
-        let album_label = if item.meta.trim().is_empty() || item.meta.eq_ignore_ascii_case("MP3") {
+        let is_album_source = item.source == "MusicMP3" || item.source == "Archive.org";
+        let album_label = if !is_album_source
+            || item.meta.trim().is_empty()
+            || item.meta.eq_ignore_ascii_case("MP3")
+            || item.meta.to_lowercase().contains("itemprop=")
+        {
             "Singles".to_string()
         } else {
             item.meta.clone()
         };
+        let has_downloads_dir = !self.ui_settings.downloads_dir.trim().is_empty();
+        let has_music_dir = !self.ui_settings.music_dir.trim().is_empty();
+
+        let dl_btn: Element<'_, Message> = if has_downloads_dir {
+            button(
+                column![
+                    text("Guardar en Descargas").size(theme::fs(13.0)),
+                    text(truncate(&self.ui_settings.downloads_dir, 46))
+                        .size(theme::fs(10.5))
+                        .color(theme::TEXT_MUTED),
+                ]
+                .spacing(2),
+            )
+            .padding([11, 14])
+            .width(Length::Fill)
+            .style(theme::toggle_pill_style(false))
+            .on_press(Message::ConfirmDownload {
+                organize_in_library: false,
+            })
+            .into()
+        } else {
+            container(
+                text("Configura una carpeta de descargas en Ajustes.")
+                    .size(theme::fs(12.0))
+                    .color(theme::TEXT_MUTED),
+            )
+            .padding([10, 14])
+            .width(Length::Fill)
+            .style(theme::bento_card_style)
+            .into()
+        };
+
+        let org_btn: Element<'_, Message> = if has_music_dir {
+            button(
+                column![
+                    text("Organizar en Biblioteca (Artista / Álbum)")
+                        .size(theme::fs(13.0))
+                        .color(theme::INK_ON_LIGHT),
+                    text(format!(
+                        "{} / {}",
+                        truncate(&item.artist, 22),
+                        truncate(&album_label, 22)
+                    ))
+                    .size(theme::fs(10.5))
+                    .color(theme::INK_ON_LIGHT),
+                ]
+                .spacing(2),
+            )
+            .padding([11, 14])
+            .width(Length::Fill)
+            .style(theme::hero_cta_button_style)
+            .on_press(Message::ConfirmDownload {
+                organize_in_library: true,
+            })
+            .into()
+        } else {
+            container(
+                text("Configura una carpeta de música en Ajustes para organizar automáticamente.")
+                    .size(theme::fs(12.0))
+                    .color(theme::TEXT_MUTED),
+            )
+            .padding([10, 14])
+            .width(Length::Fill)
+            .style(theme::bento_card_style)
+            .into()
+        };
+
         let card = container(
             column![
                 row![
@@ -918,6 +1115,9 @@ impl AinsucaApp {
                         .size(theme::fs(16.0))
                         .color(theme::TEXT_PRIMARY)
                         .width(Length::Fill),
+                    text("Esc")
+                        .size(theme::fs(10.5))
+                        .color(theme::TEXT_MUTED),
                     button(icon(Icon::Close, 15.0, theme::TEXT_SECONDARY))
                         .padding(4)
                         .style(theme::ghost_icon_button_style)
@@ -931,42 +1131,8 @@ impl AinsucaApp {
                 text(format!("¿Dónde deseas guardar este archivo {}?", item.source))
                     .size(theme::fs(12.0))
                     .color(theme::TEXT_SECONDARY),
-                button(
-                    column![
-                        text("Guardar en Descargas").size(theme::fs(13.0)),
-                        text(truncate(&self.ui_settings.downloads_dir, 46))
-                            .size(theme::fs(10.5))
-                            .color(theme::TEXT_MUTED),
-                    ]
-                    .spacing(2),
-                )
-                .padding([11, 14])
-                .width(Length::Fill)
-                .style(theme::toggle_pill_style(false))
-                .on_press(Message::ConfirmDownload {
-                    organize_in_library: false,
-                }),
-                button(
-                    column![
-                        text("Organizar en Biblioteca (Artista / Álbum)")
-                            .size(theme::fs(13.0))
-                            .color(theme::INK_ON_LIGHT),
-                        text(format!(
-                            "{} / {}",
-                            truncate(&item.artist, 22),
-                            truncate(&album_label, 22)
-                        ))
-                        .size(theme::fs(10.5))
-                        .color(theme::INK_ON_LIGHT),
-                    ]
-                    .spacing(2),
-                )
-                .padding([11, 14])
-                .width(Length::Fill)
-                .style(theme::hero_cta_button_style)
-                .on_press(Message::ConfirmDownload {
-                    organize_in_library: true,
-                }),
+                dl_btn,
+                org_btn,
             ]
             .spacing(10),
         )
@@ -1031,8 +1197,8 @@ impl AinsucaApp {
                     .size(theme::fs(12.5))
                     .color(theme::TEXT_SECONDARY),
                 row![
-                    text_input("O crear nueva playlist…", &self.new_playlist_name)
-                        .on_input(Message::NewPlaylistNameChanged)
+                    text_input("O crear nueva playlist…", &self.picker_playlist_name)
+                        .on_input(Message::PickerPlaylistNameChanged)
                         .on_submit(Message::CreatePlaylistWithPickedTrack)
                         .padding([8, 11])
                         .size(theme::fs(12.5))

@@ -7,6 +7,7 @@ mod theme;
 mod ui_types;
 mod widgets;
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
@@ -27,8 +28,8 @@ use ainsuca_online::{
     MusicMp3Category, RADIO_CATEGORIES, RadioCategory, RadioStation, RichMediaInfo, StreamingItem,
     StreamingKind, StreamingSource, download_file_with_headers, fetch_archive_albums,
     fetch_archive_tracks, fetch_audius_tracks, fetch_discovery_suggestions, fetch_hearthis_tracks,
-    fetch_lrclib_candidates, fetch_lrclib_lyrics, fetch_musicmp3_album_tracks,
-    fetch_musicmp3_catalog, fetch_radio_browser, fetch_rich_media_info, format_lrc,
+    fetch_lrclib_candidates, fetch_lrclib_lyrics_with_duration, fetch_musicmp3_album_tracks,
+    fetch_musicmp3_catalog, fetch_radio_browser, fetch_rich_media_info, format_lrc, is_http_url,
     lyrics_from_raw_text,
 };
 use ainsuca_queue::{PlayQueue, RepeatMode};
@@ -169,6 +170,7 @@ enum BgEvent {
         result: Result<Vec<StreamingItem>, String>,
     },
     RemoteAlbumLoaded {
+        req_id: u64,
         album: StreamingItem,
         result: Result<Vec<StreamingItem>, String>,
     },
@@ -188,7 +190,16 @@ enum BgEvent {
         req_id: u64,
         data: DiscoverySuggestions,
     },
+    SuggestedPlaylistsReady {
+        req_id: u64,
+        items: Vec<SuggestedPlaylist>,
+    },
+    DuplicatesReady {
+        req_id: u64,
+        report: DuplicateReport,
+    },
     DownloadFinished {
+        key: String,
         title: String,
         dest: String,
         bytes: u64,
@@ -202,6 +213,7 @@ enum Message {
     Tick,
     Navigate(Page),
     OpenNowPlaying,
+    OpenLyrics,
     SetStageMode(StageMode),
     SeekMs(u64),
     SearchChanged(String),
@@ -266,6 +278,8 @@ enum Message {
     StampLyricTime,
     SaveLyrics,
     ResetSavedLyrics,
+    ConfirmResetSavedLyrics,
+    CancelResetLyrics,
     AdjustLyricsOffset(i64),
     ToggleInfoDrawer,
     RetryRichInfo,
@@ -294,11 +308,15 @@ enum Message {
     // Playlists y sugerencias
     SetQueueTab(QueueTab),
     NewPlaylistNameChanged(String),
+    QueueSaveNameChanged(String),
+    PickerPlaylistNameChanged(String),
     CreatePlaylist,
     SaveQueueAsPlaylist,
     SelectPlaylist(i64),
     RenamePlaylistInputChanged(String),
     RenameSelectedPlaylist,
+    RequestDeletePlaylist(i64),
+    CancelDeletePlaylist,
     DeleteSelectedPlaylist,
     PlaySelectedPlaylist,
     EnqueueSelectedPlaylist,
@@ -365,6 +383,8 @@ struct AinsucaApp {
     lyrics_viewport_h: f32,
     last_auto_scroll_y: f32,
     lyrics_manual_hold_ticks: u32,
+    ignore_scroll_ticks: u8,
+    confirm_reset_lyrics: bool,
     window_size: Size,
 
     // Personalización visual y rutas
@@ -395,13 +415,18 @@ struct AinsucaApp {
     selected_playlist_id: Option<i64>,
     selected_playlist_tracks: Vec<Track>,
     new_playlist_name: String,
+    queue_save_name: String,
+    picker_playlist_name: String,
     rename_playlist_input: String,
+    confirm_delete_playlist: Option<i64>,
     playlist_add_query: String,
     playlist_add_results: Vec<Track>,
     playlist_import_path: String,
     playlist_export_path: String,
     playlist_picker_track: Option<Track>,
     suggested_playlists: Vec<SuggestedPlaylist>,
+    suggested_req_id: u64,
+    duplicates_req_id: u64,
 
     // Descubrimiento desde streaming (modesto y ocultable)
     show_discovery: bool,
@@ -413,6 +438,12 @@ struct AinsucaApp {
     current_streaming_item: Option<StreamingItem>,
     download_modal_item: Option<StreamingItem>,
     active_downloads: usize,
+    downloading_keys: HashSet<String>,
+    playing_remote: bool,
+    last_error_seen: Option<String>,
+    toast_ticks: u32,
+    settings_dirty_ticks: u32,
+    search_dirty_ticks: u32,
 
     page: Page,
     search_query: String,
@@ -437,6 +468,7 @@ struct AinsucaApp {
     // Radio (Radio Browser + SomaFM)
     radio_category: RadioCategory,
     radio_query: String,
+    radio_stations_raw: Vec<RadioStation>,
     radio_stations: Vec<RadioStation>,
     radio_loading: bool,
     radio_error: Option<String>,
@@ -449,6 +481,7 @@ struct AinsucaApp {
     audius_genre: AudiusGenre,
     archive_cat: ArchiveCategory,
     streaming_query: String,
+    streaming_items_raw: Vec<StreamingItem>,
     streaming_items: Vec<StreamingItem>,
     streaming_loading: bool,
     streaming_error: Option<String>,
@@ -456,6 +489,7 @@ struct AinsucaApp {
     streaming_loaded_once: bool,
     selected_remote_album: Option<(StreamingItem, Vec<StreamingItem>)>,
     remote_album_loading: bool,
+    remote_album_req_id: u64,
 
     current_mood: Option<Moodbar>,
     last_transitions: u64,
@@ -577,6 +611,15 @@ fn strip_leading_lrc_tags(line: &str) -> &str {
     rest
 }
 
+impl Drop for AinsucaApp {
+    fn drop(&mut self) {
+        if let Some(flag) = &self.rg_cancel {
+            flag.store(true, Ordering::Relaxed);
+        }
+        self.flush_settings_and_session();
+    }
+}
+
 impl AinsucaApp {
     fn boot() -> (Self, Task<Message>) {
         let db_path = default_db_path();
@@ -584,9 +627,63 @@ impl AinsucaApp {
         let ui_settings = UiSettings::load_from_db(&db);
         theme::apply_settings(&ui_settings);
         let engine = EngineHandle::spawn_pipewire();
-        let volume = 0.85_f32;
-        let _ = engine.send(EngineCommand::SetVolume(volume));
-        let _ = engine.send(EngineCommand::SetReplayGainEnabled(true));
+
+        let saved_map = db.get_all_settings().unwrap_or_default();
+        let volume = saved_map
+            .get("session.volume")
+            .and_then(|v| v.parse::<f32>().ok())
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(0.0, 1.5))
+            .unwrap_or(0.85_f32);
+        let muted = saved_map
+            .get("session.muted")
+            .is_some_and(|v| v == "1" || v == "true");
+        let rg_enabled = saved_map
+            .get("session.rg_enabled")
+            .map(|v| v != "0" && v != "false")
+            .unwrap_or(true);
+        let preamp_db = saved_map
+            .get("session.preamp_db")
+            .and_then(|v| v.parse::<f32>().ok())
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(-12.0, 12.0))
+            .unwrap_or(0.0);
+        let mut eq_gains = [0.0_f32; EQ_BAND_COUNT];
+        let mut eq_preset_name = "Plano";
+        if let Some(raw_eq) = saved_map.get("session.eq_gains") {
+            let parsed: Vec<f32> = raw_eq
+                .split(',')
+                .filter_map(|s| s.trim().parse::<f32>().ok())
+                .filter(|v| v.is_finite())
+                .map(|v| v.clamp(-12.0, 12.0))
+                .collect();
+            if parsed.len() == EQ_BAND_COUNT {
+                eq_gains.copy_from_slice(&parsed);
+                eq_preset_name = EQ_PRESETS
+                    .iter()
+                    .find(|p| p.gains.iter().zip(eq_gains.iter()).all(|(a, b)| (a - b).abs() < 0.01))
+                    .map(|p| p.name)
+                    .unwrap_or("Personalizado");
+            }
+        }
+        let shuffle = saved_map
+            .get("session.shuffle")
+            .is_some_and(|v| v == "1" || v == "true");
+        let repeat_mode = match saved_map.get("session.repeat").map(String::as_str) {
+            Some("all") => RepeatMode::All,
+            Some("one") => RepeatMode::One,
+            _ => RepeatMode::Off,
+        };
+
+        let mut queue = PlayQueue::with_random_seed();
+        queue.set_shuffle(shuffle);
+        queue.set_repeat_mode(repeat_mode);
+
+        let effective_vol = if muted { 0.0 } else { volume };
+        let _ = engine.send(EngineCommand::SetVolume(effective_vol));
+        let _ = engine.send(EngineCommand::SetReplayGainEnabled(rg_enabled));
+        let _ = engine.send(EngineCommand::SetPreampDb(preamp_db));
+        let _ = engine.send(EngineCommand::SetEqGains(eq_gains));
         let (bg_tx, bg_rx) = mpsc::channel::<BgEvent>();
 
         let stats = db.stats().unwrap_or(LibraryStats {
@@ -613,7 +710,7 @@ impl AinsucaApp {
             db_path,
             db,
             engine,
-            queue: PlayQueue::default(),
+            queue,
             covers: CoverCache::new(),
             snap: PlaybackSnapshot::default(),
             now_playing: None,
@@ -641,6 +738,8 @@ impl AinsucaApp {
             lyrics_viewport_h: 420.0,
             last_auto_scroll_y: 0.0,
             lyrics_manual_hold_ticks: 0,
+            ignore_scroll_ticks: 0,
+            confirm_reset_lyrics: false,
             window_size: Size::new(1280.0, 820.0),
             ui_settings,
             rich_info: None,
@@ -663,13 +762,18 @@ impl AinsucaApp {
             selected_playlist_id: None,
             selected_playlist_tracks: Vec::new(),
             new_playlist_name: String::new(),
+            queue_save_name: String::new(),
+            picker_playlist_name: String::new(),
             rename_playlist_input: String::new(),
+            confirm_delete_playlist: None,
             playlist_add_query: String::new(),
             playlist_add_results: Vec::new(),
             playlist_import_path: String::new(),
             playlist_export_path: String::new(),
             playlist_picker_track: None,
             suggested_playlists: Vec::new(),
+            suggested_req_id: 0,
+            duplicates_req_id: 0,
             show_discovery: false,
             discovery: None,
             discovery_loading: false,
@@ -677,6 +781,12 @@ impl AinsucaApp {
             current_streaming_item: None,
             download_modal_item: None,
             active_downloads: 0,
+            downloading_keys: HashSet::new(),
+            playing_remote: false,
+            last_error_seen: None,
+            toast_ticks: 0,
+            settings_dirty_ticks: 0,
+            search_dirty_ticks: 0,
             page: start_page,
             search_query: String::new(),
             search_id: iced::widget::Id::unique(),
@@ -694,6 +804,7 @@ impl AinsucaApp {
             duplicates: None,
             radio_category: RadioCategory::Colombia,
             radio_query: String::new(),
+            radio_stations_raw: Vec::new(),
             radio_stations: Vec::new(),
             radio_loading: false,
             radio_error: None,
@@ -704,6 +815,7 @@ impl AinsucaApp {
             audius_genre: AudiusGenre::All,
             archive_cat: ArchiveCategory::Netlabels,
             streaming_query: String::new(),
+            streaming_items_raw: Vec::new(),
             streaming_items: Vec::new(),
             streaming_loading: false,
             streaming_error: None,
@@ -711,16 +823,17 @@ impl AinsucaApp {
             streaming_loaded_once: false,
             selected_remote_album: None,
             remote_album_loading: false,
+            remote_album_req_id: 0,
             current_mood: None,
             last_transitions: 0,
             last_eos: 0,
-            volume,
-            muted: false,
-            pre_mute_volume: volume,
-            rg_enabled: true,
-            preamp_db: 0.0,
-            eq_gains: [0.0; EQ_BAND_COUNT],
-            eq_preset_name: "Plano",
+            volume: effective_vol,
+            muted,
+            pre_mute_volume: volume.max(0.15),
+            rg_enabled,
+            preamp_db,
+            eq_gains,
+            eq_preset_name,
             scan_path_input: scan_init,
             scanning: false,
             rg_running: false,
@@ -733,26 +846,137 @@ impl AinsucaApp {
             toast: "Listo para reproducir".into(),
         };
 
-        app.reload_library_views();
-        app.reload_playlists();
+        app.reload_library_views(true);
+        app.reload_playlists(true);
         app.refresh_suggested_playlists();
         app.request_home_covers();
         (app, Task::none())
     }
 
-    fn reload_playlists(&mut self) {
+    fn set_toast(&mut self, msg: impl Into<String>) {
+        self.toast = msg.into();
+        self.toast_ticks = 60;
+    }
+
+    fn flush_settings_and_session(&mut self) {
+        self.settings_dirty_ticks = 0;
+        self.ui_settings.save_to_db(&mut self.db);
+        let repeat_str = match self.queue.repeat_mode() {
+            RepeatMode::Off => "off",
+            RepeatMode::All => "all",
+            RepeatMode::One => "one",
+        };
+        let eq_csv = self
+            .eq_gains
+            .iter()
+            .map(|v| format!("{v:.1}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let pairs: Vec<(&str, String)> = vec![
+            (
+                "session.volume",
+                format!(
+                    "{:.2}",
+                    if self.muted {
+                        self.pre_mute_volume
+                    } else {
+                        self.volume
+                    }
+                ),
+            ),
+            (
+                "session.muted",
+                if self.muted { "1" } else { "0" }.to_string(),
+            ),
+            (
+                "session.rg_enabled",
+                if self.rg_enabled { "1" } else { "0" }.to_string(),
+            ),
+            ("session.preamp_db", format!("{:.1}", self.preamp_db)),
+            ("session.eq_gains", eq_csv),
+            (
+                "session.shuffle",
+                if self.queue.is_shuffle() { "1" } else { "0" }.to_string(),
+            ),
+            ("session.repeat", repeat_str.to_string()),
+        ];
+        let _ = self.db.set_settings_batch(&pairs);
+    }
+
+    fn schedule_settings_save(&mut self) {
+        self.settings_dirty_ticks = 6;
+    }
+
+    fn unique_playlist_name(&self, base: &str) -> String {
+        let trimmed = base.trim();
+        let candidate = if trimmed.is_empty() {
+            "Playlist".to_string()
+        } else {
+            trimmed.to_string()
+        };
+        if !self
+            .playlists
+            .iter()
+            .any(|p| p.name.eq_ignore_ascii_case(&candidate))
+        {
+            return candidate;
+        }
+        for n in 2..=9999 {
+            let alt = format!("{candidate} ({n})");
+            if !self
+                .playlists
+                .iter()
+                .any(|p| p.name.eq_ignore_ascii_case(&alt))
+            {
+                return alt;
+            }
+        }
+        format!("{candidate} ({})", self.playlists.len() + 1)
+    }
+
+    fn apply_radio_sort(&mut self) {
+        self.radio_stations = self.radio_stations_raw.clone();
+        match self.radio_sort {
+            RadioSort::NameAsc => self
+                .radio_stations
+                .sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase())),
+            RadioSort::BitrateDesc => self
+                .radio_stations
+                .sort_by(|a, b| b.bitrate_kbps.cmp(&a.bitrate_kbps)),
+            RadioSort::Default => {}
+        }
+    }
+
+    fn apply_stream_sort(&mut self) {
+        self.streaming_items = self.streaming_items_raw.clone();
+        match self.stream_sort {
+            StreamSort::TitleAsc => self
+                .streaming_items
+                .sort_by(|a, b| a.title.to_lowercase().cmp(&b.title.to_lowercase())),
+            StreamSort::DurationDesc => self
+                .streaming_items
+                .sort_by(|a, b| b.duration_ms.unwrap_or(0).cmp(&a.duration_ms.unwrap_or(0))),
+            StreamSort::Relevance => {}
+        }
+    }
+
+    fn reload_playlists(&mut self, sync_rename_input: bool) {
         self.playlists = self.db.list_playlists().unwrap_or_default();
         if let Some(pid) = self.selected_playlist_id {
             if let Some(pl) = self.playlists.iter().find(|p| p.id == pid) {
                 self.selected_playlist_tracks =
                     self.db.get_playlist_tracks(pid).unwrap_or_default();
-                self.rename_playlist_input = pl.name.clone();
+                if sync_rename_input {
+                    self.rename_playlist_input = pl.name.clone();
+                }
                 if self.playlist_export_path.is_empty() {
                     self.playlist_export_path = self.default_export_path(&pl.name);
                 }
             } else {
                 self.selected_playlist_id = None;
                 self.selected_playlist_tracks.clear();
+                self.rename_playlist_input.clear();
+                self.confirm_delete_playlist = None;
             }
         }
     }
@@ -769,11 +993,38 @@ impl AinsucaApp {
     }
 
     fn refresh_suggested_playlists(&mut self) {
-        let all = self.db.list_tracks(None).unwrap_or_default();
-        self.suggested_playlists = suggest_playlists(&all);
+        self.suggested_req_id += 1;
+        let req_id = self.suggested_req_id;
+        let db_path = self.db_path.clone();
+        let tx = self.bg_tx.clone();
+        thread::spawn(move || {
+            let items = LibraryDb::open(&db_path)
+                .and_then(|db| db.list_tracks(None))
+                .map(|all| suggest_playlists(&all))
+                .unwrap_or_default();
+            let _ = tx.send(BgEvent::SuggestedPlaylistsReady { req_id, items });
+        });
+    }
+
+    fn start_duplicates_scan(&mut self) {
+        self.duplicates_req_id += 1;
+        let req_id = self.duplicates_req_id;
+        let db_path = self.db_path.clone();
+        let tx = self.bg_tx.clone();
+        thread::spawn(move || {
+            if let Ok(db) = LibraryDb::open(&db_path)
+                && let Ok(all) = db.list_tracks(None)
+            {
+                let report = find_duplicates(all);
+                let _ = tx.send(BgEvent::DuplicatesReady { req_id, report });
+            }
+        });
     }
 
     fn start_discovery(&mut self) {
+        if self.discovery_loading {
+            return;
+        }
         let mut seeds = Vec::new();
         if let Some(np) = &self.now_playing
             && !np.is_live
@@ -792,7 +1043,7 @@ impl AinsucaApp {
             }
         }
         if seeds.is_empty() {
-            self.toast = "Escanea música o reproduce un artista para sugerencias".into();
+            self.set_toast("Escanea música o reproduce un artista para sugerencias");
             return;
         }
         self.discovery_req_id += 1;
@@ -807,57 +1058,87 @@ impl AinsucaApp {
 
     fn start_download(&mut self, item: StreamingItem, organize_in_library: bool) {
         let Some(url) = item.stream_url.clone() else {
-            self.toast = "Esta canción no tiene enlace directo de descarga".into();
+            self.set_toast("Esta canción no tiene enlace directo de descarga");
             return;
         };
+        if !is_http_url(&url) {
+            self.set_toast("Enlace de descarga inválido o no permitido");
+            return;
+        }
+        let dl_key = format!("{}::{}", item.source, item.id);
+        if self.downloading_keys.contains(&dl_key) {
+            self.set_toast("Esta canción ya se está descargando");
+            return;
+        }
+        if organize_in_library && self.ui_settings.music_dir.trim().is_empty() {
+            self.set_toast("Configura tu carpeta de música en Ajustes");
+            return;
+        }
+        if !organize_in_library && self.ui_settings.downloads_dir.trim().is_empty() {
+            self.set_toast("Configura tu carpeta de descargas en Ajustes");
+            return;
+        }
+
         let artist_s = sanitize_filename(&item.artist, "Artista");
         let title_s = sanitize_filename(&item.title, "Cancion");
-        let album_raw = if item.meta.trim().is_empty() || item.meta.eq_ignore_ascii_case("MP3") {
+        let is_album_source = item.source == "MusicMP3" || item.source == "Archive.org";
+        let album_raw = if !is_album_source
+            || item.meta.trim().is_empty()
+            || item.meta.eq_ignore_ascii_case("MP3")
+            || item.meta.to_lowercase().contains("itemprop=")
+        {
             "Singles".to_string()
         } else {
             item.meta.clone()
         };
         let album_s = sanitize_filename(&album_raw, "Singles");
-        let dest = if organize_in_library && !self.ui_settings.music_dir.trim().is_empty() {
-            PathBuf::from(&self.ui_settings.music_dir)
-                .join(&artist_s)
-                .join(&album_s)
-                .join(format!("{title_s}.mp3"))
+        let (dest_dir, file_stem) = if organize_in_library {
+            (
+                PathBuf::from(self.ui_settings.music_dir.trim())
+                    .join(&artist_s)
+                    .join(&album_s),
+                title_s,
+            )
         } else {
-            PathBuf::from(&self.ui_settings.downloads_dir)
-                .join(format!("{artist_s} - {title_s}.mp3"))
+            (
+                PathBuf::from(self.ui_settings.downloads_dir.trim()),
+                format!("{artist_s} - {title_s}"),
+            )
         };
 
+        self.downloading_keys.insert(dl_key.clone());
         self.active_downloads += 1;
-        self.toast = format!("Descargando «{}»…", item.title);
+        self.set_toast(format!("Descargando «{}»…", item.title));
         let title = item.title;
         let referer = item.referer;
         let user_agent = item.user_agent;
         let db_path = self.db_path.clone();
-        let music_dir = PathBuf::from(&self.ui_settings.music_dir);
+        let music_dir = PathBuf::from(self.ui_settings.music_dir.trim());
         let tx = self.bg_tx.clone();
         thread::spawn(move || {
             let res = download_file_with_headers(
                 &url,
-                &dest,
+                &dest_dir,
+                &file_stem,
                 referer.as_deref(),
                 user_agent.as_deref(),
                 180 * 1024 * 1024,
             );
             match res {
-                Ok(bytes) => {
+                Ok((actual_dest, bytes)) => {
                     let mut indexed = false;
                     if organize_in_library
                         && music_dir.is_dir()
                         && let Ok(mut db) = LibraryDb::open(&db_path)
-                        && let Some(parent) = dest.parent()
+                        && let Some(parent) = actual_dest.parent()
                         && scan_directory(&mut db, parent, false).is_ok()
                     {
                         indexed = true;
                     }
                     let _ = tx.send(BgEvent::DownloadFinished {
+                        key: dl_key,
                         title,
-                        dest: dest.to_string_lossy().into_owned(),
+                        dest: actual_dest.to_string_lossy().into_owned(),
                         bytes,
                         indexed,
                         error: None,
@@ -865,8 +1146,9 @@ impl AinsucaApp {
                 }
                 Err(e) => {
                     let _ = tx.send(BgEvent::DownloadFinished {
+                        key: dl_key,
                         title,
-                        dest: dest.to_string_lossy().into_owned(),
+                        dest: dest_dir.join(&file_stem).to_string_lossy().into_owned(),
                         bytes: 0,
                         indexed: false,
                         error: Some(e.to_string()),
@@ -876,7 +1158,9 @@ impl AinsucaApp {
         });
     }
 
-    fn reload_library_views(&mut self) {
+    fn reload_library_views(&mut self, reset_visible: bool) {
+        let prev_albums_vis = self.albums_visible;
+        let prev_tracks_vis = self.tracks_visible;
         if let Ok(s) = self.db.stats() {
             self.stats = s;
         }
@@ -916,7 +1200,13 @@ impl AinsucaApp {
                 }
             }
             self.albums = a;
-            self.albums_visible = INITIAL_ALBUMS_SHOWN.min(self.albums.len());
+            self.albums_visible = if reset_visible {
+                INITIAL_ALBUMS_SHOWN.min(self.albums.len())
+            } else {
+                prev_albums_vis
+                    .max(INITIAL_ALBUMS_SHOWN)
+                    .min(self.albums.len())
+            };
         }
         let mut tracks = if q.is_empty() {
             self.db.list_tracks(None).unwrap_or_default()
@@ -966,7 +1256,13 @@ impl AinsucaApp {
             }
         }
         self.tracks = tracks;
-        self.tracks_visible = INITIAL_TRACKS_SHOWN.min(self.tracks.len());
+        self.tracks_visible = if reset_visible {
+            INITIAL_TRACKS_SHOWN.min(self.tracks.len())
+        } else {
+            prev_tracks_vis
+                .max(INITIAL_TRACKS_SHOWN)
+                .min(self.tracks.len())
+        };
         self.featured_tracks = self.db.list_top_tracks(8).unwrap_or_default();
 
         if let Ok(mut artists) = self.db.list_artist_summaries(q_opt) {
@@ -985,12 +1281,37 @@ impl AinsucaApp {
                 }
             }
             self.artists = artists;
+            if let Some(ref cur) = self.selected_artist.clone() {
+                if self.artists.iter().any(|a| &a.artist == cur) {
+                    self.artist_tracks = self.db.list_tracks_by_artist(cur).unwrap_or_default();
+                } else {
+                    self.selected_artist = None;
+                    self.artist_tracks.clear();
+                }
+            }
             if self.selected_artist.is_none()
                 && let Some(first) = self.artists.first()
             {
                 let name = first.artist.clone();
                 self.artist_tracks = self.db.list_tracks_by_artist(&name).unwrap_or_default();
                 self.selected_artist = Some(name);
+            }
+        }
+
+        if let Some((ref cur_alb, _)) = self.selected_album.clone() {
+            if let Some(updated) = self
+                .albums
+                .iter()
+                .find(|a| a.album == cur_alb.album && a.artist == cur_alb.artist)
+                .cloned()
+            {
+                let alb_tracks = self
+                    .db
+                    .list_tracks_by_album(&updated.album, &updated.artist)
+                    .unwrap_or_default();
+                self.selected_album = Some((updated, alb_tracks));
+            } else {
+                self.selected_album = None;
             }
         }
         self.request_visible_album_covers();
@@ -1055,6 +1376,9 @@ impl AinsucaApp {
     }
 
     fn sync_upcoming(&self) {
+        if self.playing_remote {
+            return;
+        }
         let next = self.queue.peek_next().map(track_to_play_item);
         let _ = self.engine.send(EngineCommand::SetUpcoming(next));
     }
@@ -1114,11 +1438,25 @@ impl AinsucaApp {
         self.lyrics_offset_ms = 0;
         self.lyrics_is_saved = false;
         self.lyrics_source_label.clear();
+        let dur_secs = self
+            .current_streaming_item
+            .as_ref()
+            .and_then(|s| s.duration_ms)
+            .or_else(|| {
+                if !self.playing_remote {
+                    self.queue.current().map(|t| t.duration_ms)
+                } else {
+                    self.snap.duration_ms
+                }
+            })
+            .filter(|&ms| ms > 0)
+            .map(|ms| ms / 1000);
         let title = np.title;
         let artist = np.artist;
         let tx = self.bg_tx.clone();
         thread::spawn(move || {
-            let res = fetch_lrclib_lyrics(&title, &artist).map_err(|e| e.to_string());
+            let res = fetch_lrclib_lyrics_with_duration(&title, &artist, dur_secs)
+                .map_err(|e| e.to_string());
             let _ = tx.send(BgEvent::LyricsLoaded {
                 req_id,
                 result: res,
@@ -1131,9 +1469,13 @@ impl AinsucaApp {
             return;
         };
         if np.is_live {
+            self.rich_info_req_id += 1;
             self.rich_info = None;
             self.rich_info_loading = false;
             self.rich_info_sig.clear();
+            return;
+        }
+        if !force && !self.show_info_drawer && !self.ui_settings.backdrop_enabled {
             return;
         }
         let sig = format!(
@@ -1212,6 +1554,7 @@ impl AinsucaApp {
                 self.ui_settings.font_scale,
             );
             self.last_auto_scroll_y = y;
+            self.ignore_scroll_ticks = 4;
             return operation::scroll_to(
                 self.lyrics_scroll_id.clone(),
                 scrollable::AbsoluteOffset {
@@ -1281,6 +1624,10 @@ impl AinsucaApp {
     fn set_now_playing(&mut self, meta: NowPlayingMeta) {
         let sig = lyrics_track_key(&meta.artist, &meta.title);
         if sig != self.lyrics_track_sig {
+            self.lyrics_req_id += 1;
+            self.lyrics_candidates_req_id += 1;
+            self.lyrics_loading = false;
+            self.lyrics_candidates_loading = false;
             self.lyrics_data = None;
             self.lyrics_error = None;
             self.lyrics_track_sig.clear();
@@ -1294,6 +1641,8 @@ impl AinsucaApp {
             self.lyrics_candidates.clear();
             self.lyrics_candidates_error = None;
             self.lyrics_manual_hold_ticks = 0;
+            self.ignore_scroll_ticks = 0;
+            self.confirm_reset_lyrics = false;
             self.last_auto_scroll_y = 0.0;
         }
         if !meta.is_remote {
@@ -1317,6 +1666,7 @@ impl AinsucaApp {
 
     fn play_current_from_queue(&mut self) {
         if let Some(track) = self.queue.current().cloned() {
+            self.playing_remote = false;
             let item = track_to_play_item(&track);
             let _ = self.engine.send(EngineCommand::PlayNow(item));
             self.sync_upcoming();
@@ -1339,7 +1689,7 @@ impl AinsucaApp {
                 is_live: false,
                 is_remote: false,
             });
-            self.toast = format!("{} — {}", track.artist, track.title);
+            self.set_toast(format!("{} — {}", track.artist, track.title));
         }
     }
 
@@ -1354,7 +1704,7 @@ impl AinsucaApp {
         self.queue.extend(items);
         let _ = self.queue.jump_to(start_idx.min(self.queue.len() - 1));
         if shuffle {
-            self.queue.set_shuffle(true);
+            self.queue.reshuffle();
         }
         self.play_current_from_queue();
     }
@@ -1416,6 +1766,8 @@ impl AinsucaApp {
     }
 
     fn load_remote_album(&mut self, album: StreamingItem) {
+        self.remote_album_req_id += 1;
+        let req_id = self.remote_album_req_id;
         self.remote_album_loading = true;
         let album_clone = album.clone();
         let tx = self.bg_tx.clone();
@@ -1432,6 +1784,7 @@ impl AinsucaApp {
             }
             .map_err(|e| e.to_string());
             let _ = tx.send(BgEvent::RemoteAlbumLoaded {
+                req_id,
                 album: album_clone,
                 result: res,
             });
@@ -1439,7 +1792,9 @@ impl AinsucaApp {
     }
 
     fn play_radio_station(&mut self, st: RadioStation) {
+        self.playing_remote = true;
         let item = PlayItem::from_stream(st.stream_url.clone(), None, None, true, None);
+        let _ = self.engine.send(EngineCommand::SetUpcoming(None));
         let _ = self.engine.send(EngineCommand::PlayNow(item));
         self.current_mood = None;
         self.current_streaming_item = None;
@@ -1476,6 +1831,7 @@ impl AinsucaApp {
         let Some(url) = item.stream_url.clone() else {
             return;
         };
+        self.playing_remote = true;
         let play = PlayItem::from_stream(
             url,
             item.referer.clone(),
@@ -1483,6 +1839,7 @@ impl AinsucaApp {
             false,
             item.duration_ms,
         );
+        let _ = self.engine.send(EngineCommand::SetUpcoming(None));
         let _ = self.engine.send(EngineCommand::PlayNow(play));
         self.current_mood = None;
         self.current_streaming_item = Some(item.clone());
@@ -1596,8 +1953,10 @@ impl AinsucaApp {
             let targets_arc = Arc::new(targets);
 
             let mut saved = 0usize;
+            let mut db_errors = 0usize;
             let mut batch: Vec<(i64, f64, f64)> = Vec::with_capacity(25);
             let mut db_opt = LibraryDb::open(&db_path).ok();
+            let batch_size = if total < 50 { 1 } else { 25 };
 
             thread::scope(|s| {
                 for _ in 0..workers {
@@ -1640,11 +1999,18 @@ impl AinsucaApp {
 
                 for item in res_rx {
                     batch.push(item);
-                    if batch.len() >= 25 {
-                        if let Some(ref mut db) = db_opt
-                            && let Ok(n) = db.update_replaygain_batch(&batch)
-                        {
-                            saved += n;
+                    if batch.len() >= batch_size {
+                        if let Some(ref mut db) = db_opt {
+                            match db.update_replaygain_batch(&batch) {
+                                Ok(n) => saved += n,
+                                Err(_) => {
+                                    db_errors += batch.len();
+                                    cancel.store(true, Ordering::Relaxed);
+                                }
+                            }
+                        } else {
+                            db_errors += batch.len();
+                            cancel.store(true, Ordering::Relaxed);
                         }
                         batch.clear();
                         let _ = tx.send(BgEvent::RgProgress {
@@ -1656,16 +2022,20 @@ impl AinsucaApp {
                 }
             });
 
-            if !batch.is_empty()
-                && let Some(ref mut db) = db_opt
-                && let Ok(n) = db.update_replaygain_batch(&batch)
-            {
-                saved += n;
+            if !batch.is_empty() {
+                if let Some(ref mut db) = db_opt {
+                    match db.update_replaygain_batch(&batch) {
+                        Ok(n) => saved += n,
+                        Err(_) => db_errors += batch.len(),
+                    }
+                } else {
+                    db_errors += batch.len();
+                }
             }
             let _ = tx.send(BgEvent::RgDone {
                 saved,
                 total,
-                errors: errs.load(Ordering::Relaxed),
+                errors: errs.load(Ordering::Relaxed) + db_errors,
                 canceled: cancel.load(Ordering::Relaxed),
             });
         });
@@ -1689,15 +2059,15 @@ impl AinsucaApp {
                 } => {
                     self.scanning = false;
                     if let Some(err) = error {
-                        self.toast = format!("Error al escanear: {err}");
+                        self.set_toast(format!("Error al escanear: {err}"));
                     } else {
-                        self.reload_library_views();
+                        self.reload_library_views(false);
                         self.request_home_covers();
                         self.refresh_suggested_playlists();
                         self.duplicates = None;
-                        self.toast = format!(
+                        self.set_toast(format!(
                             "Escaneo listo ({elapsed_ms} ms): +{added} act., {skipped} sin cambios"
-                        );
+                        ));
                     }
                 }
                 BgEvent::RgProgress { done, total, saved } => {
@@ -1714,12 +2084,13 @@ impl AinsucaApp {
                     self.rg_running = false;
                     self.rg_cancel = None;
                     self.rg_saved = saved;
-                    self.reload_library_views();
-                    self.toast = if canceled {
-                        format!("ReplayGain pausado: {saved} guardadas")
+                    self.reload_library_views(false);
+                    let msg = if canceled {
+                        format!("ReplayGain detenido: {saved} guardadas ({errors} errores)")
                     } else {
                         format!("ReplayGain listo: {saved}/{total} ({errors} omitidas)")
                     };
+                    self.set_toast(msg);
                 }
                 BgEvent::RadioLoaded { req_id, result } => {
                     if req_id != self.radio_req_id {
@@ -1734,7 +2105,8 @@ impl AinsucaApp {
                                         .request_url(format!("rad:{}", st.id), url.clone());
                                 }
                             }
-                            self.radio_stations = stations;
+                            self.radio_stations_raw = stations;
+                            self.apply_radio_sort();
                             self.radio_error = None;
                         }
                         Err(e) => self.radio_error = Some(e),
@@ -1753,20 +2125,28 @@ impl AinsucaApp {
                                         .request_url(format!("str:{}", it.id), url.clone());
                                 }
                             }
-                            self.streaming_items = items;
+                            self.streaming_items_raw = items;
+                            self.apply_stream_sort();
                             self.streaming_error = None;
                         }
                         Err(e) => self.streaming_error = Some(e),
                     }
                 }
-                BgEvent::RemoteAlbumLoaded { album, result } => {
+                BgEvent::RemoteAlbumLoaded {
+                    req_id,
+                    album,
+                    result,
+                } => {
+                    if req_id != self.remote_album_req_id {
+                        continue;
+                    }
                     self.remote_album_loading = false;
                     match result {
                         Ok(tracks) => {
                             self.selected_remote_album = Some((album, tracks));
                         }
                         Err(e) => {
-                            self.toast = format!("Error cargando álbum remoto: {e}");
+                            self.set_toast(format!("Error cargando álbum remoto: {e}"));
                         }
                     }
                 }
@@ -1852,24 +2232,39 @@ impl AinsucaApp {
                     self.discovery_loading = false;
                     self.discovery = Some(data);
                 }
+                BgEvent::SuggestedPlaylistsReady { req_id, items } => {
+                    if req_id != self.suggested_req_id {
+                        continue;
+                    }
+                    self.suggested_playlists = items;
+                }
+                BgEvent::DuplicatesReady { req_id, report } => {
+                    if req_id != self.duplicates_req_id {
+                        continue;
+                    }
+                    self.duplicates = Some(report);
+                }
                 BgEvent::DownloadFinished {
+                    key,
                     title,
                     dest,
                     bytes,
                     indexed,
                     error,
                 } => {
+                    self.downloading_keys.remove(&key);
                     self.active_downloads = self.active_downloads.saturating_sub(1);
                     if let Some(err) = error {
-                        self.toast = format!("Error descargando «{title}»: {err}");
+                        self.set_toast(format!("Error descargando «{title}»: {err}"));
                     } else {
                         let mb = bytes as f64 / 1_048_576.0;
                         if indexed {
-                            self.reload_library_views();
+                            self.duplicates = None;
+                            self.reload_library_views(false);
                             self.refresh_suggested_playlists();
-                            self.toast = format!("Descargada e indexada ({mb:.1} MiB): {title}");
+                            self.set_toast(format!("Descargada e indexada ({mb:.1} MiB): {title}"));
                         } else {
-                            self.toast = format!("Descargada ({mb:.1} MiB): {dest}");
+                            self.set_toast(format!("Descargada ({mb:.1} MiB): {dest}"));
                         }
                     }
                 }
@@ -1885,35 +2280,68 @@ impl AinsucaApp {
                 if self.snap.state == PlaybackState::Playing {
                     self.pulse_phase += 0.16;
                 }
+                if self.toast_ticks > 0 {
+                    self.toast_ticks -= 1;
+                }
+                if self.settings_dirty_ticks > 0 {
+                    self.settings_dirty_ticks -= 1;
+                    if self.settings_dirty_ticks == 0 {
+                        self.flush_settings_and_session();
+                    }
+                }
+                if self.search_dirty_ticks > 0 {
+                    self.search_dirty_ticks -= 1;
+                    if self.search_dirty_ticks == 0 {
+                        self.selected_album = None;
+                        self.reload_library_views(true);
+                    }
+                }
+                if self.ignore_scroll_ticks > 0 {
+                    self.ignore_scroll_ticks -= 1;
+                }
                 if self.lyrics_manual_hold_ticks > 0 {
                     self.lyrics_manual_hold_ticks -= 1;
                     if self.lyrics_manual_hold_ticks == 0 {
                         self.last_active_lyric_idx = None;
                     }
                 }
+                if self.snap.last_error != self.last_error_seen {
+                    self.last_error_seen = self.snap.last_error.clone();
+                    if let Some(ref err) = self.last_error_seen {
+                        self.set_toast(format!("Audio: {err}"));
+                    }
+                }
                 if self.snap.auto_transitions > self.last_transitions {
                     let delta = self.snap.auto_transitions - self.last_transitions;
                     self.last_transitions = self.snap.auto_transitions;
-                    for _ in 0..delta {
-                        if let Some(t) = self.queue.advance().cloned() {
-                            let _ = self.db.increment_play_count(t.id);
-                            self.request_track_cover(&t);
-                            self.request_backdrop_for_track(&t);
-                            self.set_now_playing(NowPlayingMeta {
-                                title: t.title.clone(),
-                                artist: t.artist.clone(),
-                                album: t.album.clone(),
-                                subtitle: format!("{} · {}", t.artist, t.album),
-                                badge: t.format.to_uppercase(),
-                                cover_key: Some(format!("alb:{}::{}", t.artist, t.album)),
-                                cover_fallback: t.album.clone(),
-                                is_live: false,
-                                is_remote: false,
-                            });
+                    if !self.playing_remote {
+                        for _ in 0..delta {
+                            if let Some(t) = self.queue.advance().cloned() {
+                                let _ = self.db.increment_play_count(t.id);
+                                self.request_track_cover(&t);
+                                self.request_backdrop_for_track(&t);
+                                let rg_label = match (self.rg_enabled, t.rg_track_gain_db) {
+                                    (true, Some(g)) => {
+                                        format!("{} · RG {g:+.1} dB", t.format.to_uppercase())
+                                    }
+                                    _ => t.format.to_uppercase(),
+                                };
+                                self.set_now_playing(NowPlayingMeta {
+                                    title: t.title.clone(),
+                                    artist: t.artist.clone(),
+                                    album: t.album.clone(),
+                                    subtitle: format!("{} · {}", t.artist, t.album),
+                                    badge: rg_label,
+                                    cover_key: Some(format!("alb:{}::{}", t.artist, t.album)),
+                                    cover_fallback: t.album.clone(),
+                                    is_live: false,
+                                    is_remote: false,
+                                });
+                            }
                         }
+                        self.load_current_mood();
+                        self.sync_upcoming();
                     }
-                    self.load_current_mood();
-                    self.sync_upcoming();
                 }
                 if self.snap.eos_events > self.last_eos {
                     self.last_eos = self.snap.eos_events;
@@ -1933,8 +2361,7 @@ impl AinsucaApp {
                     Page::Home => self.request_home_covers(),
                     Page::Albums => self.request_visible_album_covers(),
                     Page::Duplicates if self.duplicates.is_none() => {
-                        let all = self.db.list_tracks(None).unwrap_or_default();
-                        self.duplicates = Some(find_duplicates(all));
+                        self.start_duplicates_scan();
                     }
                     Page::Radio if !self.radio_loaded_once => self.load_radio(),
                     Page::Streaming if !self.streaming_loaded_once => self.load_streaming(),
@@ -1958,6 +2385,16 @@ impl AinsucaApp {
                         return self.maybe_autoscroll_lyrics();
                     }
                 }
+            }
+            Message::OpenLyrics => {
+                if self.page != Page::NowPlaying {
+                    self.prev_page = self.page;
+                    self.page = Page::NowPlaying;
+                }
+                self.stage_mode = StageMode::Lyrics;
+                self.ensure_lyrics_loaded(false);
+                self.last_active_lyric_idx = None;
+                return self.maybe_autoscroll_lyrics();
             }
             Message::SetStageMode(mode) => {
                 self.stage_mode = mode;
@@ -2022,10 +2459,12 @@ impl AinsucaApp {
             Message::StampLyricTime => {
                 let cur_line = self.lyrics_editor_content.cursor().position.line;
                 let text_now = self.lyrics_editor_content.text();
-                let mut lines: Vec<String> = text_now.lines().map(ToString::to_string).collect();
+                let mut lines: Vec<String> = text_now.split('\n').map(ToString::to_string).collect();
                 if cur_line < lines.len() {
                     let body = strip_leading_lrc_tags(&lines[cur_line]).to_string();
-                    let ts = format_lrc_timestamp(self.snap.position_ms);
+                    let compensated_ms =
+                        (self.snap.position_ms as i64 - self.lyrics_offset_ms).max(0) as u64;
+                    let ts = format_lrc_timestamp(compensated_ms);
                     lines[cur_line] = format!("{ts} {body}");
                     let next_line = (cur_line + 1).min(lines.len().saturating_sub(1));
                     self.lyrics_editor_content = text_editor::Content::with_text(&lines.join("\n"));
@@ -2040,6 +2479,10 @@ impl AinsucaApp {
             }
             Message::SaveLyrics => {
                 let raw = self.lyrics_editor_content.text();
+                if raw.trim().is_empty() {
+                    self.set_toast("La letra no puede estar vacía");
+                    return Task::none();
+                }
                 let (title, artist) = self
                     .now_playing
                     .as_ref()
@@ -2051,36 +2494,50 @@ impl AinsucaApp {
                 self.lyrics_source_label = "Guardada".into();
                 self.lyrics_error = None;
                 self.lyrics_editing = false;
+                self.confirm_reset_lyrics = false;
                 self.last_active_lyric_idx = None;
-                self.toast = "Letra y tiempos guardados localmente".into();
+                self.set_toast("Letra y tiempos guardados localmente");
                 return self.maybe_autoscroll_lyrics();
             }
             Message::ResetSavedLyrics => {
+                self.confirm_reset_lyrics = true;
+            }
+            Message::CancelResetLyrics => {
+                self.confirm_reset_lyrics = false;
+            }
+            Message::ConfirmResetSavedLyrics => {
+                self.confirm_reset_lyrics = false;
                 if let Some(np) = &self.now_playing {
                     let key = lyrics_track_key(&np.artist, &np.title);
-                    let _ = self.db.delete_lyrics(&key);
+                    if let Err(e) = self.db.delete_lyrics(&key) {
+                        self.set_toast(format!("Error eliminando letra guardada: {e}"));
+                        return Task::none();
+                    }
                 }
                 self.lyrics_is_saved = false;
                 self.lyrics_offset_ms = 0;
                 self.lyrics_editing = false;
                 self.lyrics_search_open = false;
                 self.ensure_lyrics_loaded(true);
-                self.toast = "Restableciendo letra desde LRCLIB…".into();
+                self.set_toast("Restableciendo letra desde LRCLIB…");
             }
             Message::AdjustLyricsOffset(delta_ms) => {
+                let prev = self.lyrics_offset_ms;
                 if delta_ms == 0 {
                     self.lyrics_offset_ms = 0;
                 } else {
                     self.lyrics_offset_ms = (self.lyrics_offset_ms + delta_ms).clamp(-15_000, 15_000);
                 }
-                let raw = self.current_lyrics_raw_text();
-                if !raw.is_empty() {
-                    let src = if self.lyrics_source_label.contains("elegida") {
-                        "lrclib-manual"
-                    } else {
-                        "user"
-                    };
-                    self.persist_current_lyrics(&raw, src);
+                if self.lyrics_offset_ms != prev {
+                    let raw = self.current_lyrics_raw_text();
+                    if !raw.is_empty() {
+                        let src = if self.lyrics_source_label.contains("elegida") {
+                            "lrclib-manual"
+                        } else {
+                            "user"
+                        };
+                        self.persist_current_lyrics(&raw, src);
+                    }
                 }
                 self.last_active_lyric_idx = None;
                 return self.maybe_autoscroll_lyrics();
@@ -2096,6 +2553,11 @@ impl AinsucaApp {
             Message::RetryRichInfo => self.ensure_rich_info_loaded(true),
             Message::WindowResized(sz) => {
                 self.window_size = sz;
+                if sz.width < 700.0 && (self.lyrics_viewport_h - 420.0).abs() < 1.0 {
+                    self.lyrics_viewport_h = 300.0;
+                } else if sz.width >= 700.0 && (self.lyrics_viewport_h - 300.0).abs() < 1.0 {
+                    self.lyrics_viewport_h = 420.0;
+                }
                 self.last_active_lyric_idx = None;
                 return self.maybe_autoscroll_lyrics();
             }
@@ -2103,6 +2565,9 @@ impl AinsucaApp {
                 let h = vp.bounds().height;
                 if h > 60.0 {
                     self.lyrics_viewport_h = h;
+                }
+                if self.ignore_scroll_ticks > 0 {
+                    return Task::none();
                 }
                 let y = vp.absolute_offset().y;
                 if (y - self.last_auto_scroll_y).abs() > 48.0 {
@@ -2112,103 +2577,92 @@ impl AinsucaApp {
             Message::SetThemePreset(p) => {
                 self.ui_settings.theme_preset = p;
                 theme::apply_settings(&self.ui_settings);
-                self.ui_settings.save_to_db(&self.db);
+                self.schedule_settings_save();
             }
             Message::SetAccentPreset(a) => {
                 self.ui_settings.accent_preset = a;
                 theme::apply_settings(&self.ui_settings);
-                self.ui_settings.save_to_db(&self.db);
+                self.schedule_settings_save();
             }
             Message::SetCardStyle(c) => {
                 self.ui_settings.card_style = c;
                 theme::apply_settings(&self.ui_settings);
-                self.ui_settings.save_to_db(&self.db);
+                self.schedule_settings_save();
             }
             Message::SetCornerRadius(r) => {
                 self.ui_settings.corner_radius = r;
                 theme::apply_settings(&self.ui_settings);
-                self.ui_settings.save_to_db(&self.db);
+                self.schedule_settings_save();
             }
             Message::SetFontScale(v) => {
                 self.ui_settings.font_scale = v.clamp(0.88, 1.25);
                 theme::apply_settings(&self.ui_settings);
-                self.ui_settings.save_to_db(&self.db);
+                self.schedule_settings_save();
                 self.last_active_lyric_idx = None;
             }
             Message::SetBackdropDarkness(v) => {
                 self.ui_settings.backdrop_darkness = v.clamp(0.35, 0.96);
-                theme::apply_settings(&self.ui_settings);
-                self.ui_settings.save_to_db(&self.db);
+                self.schedule_settings_save();
             }
             Message::SetHaloIntensity(v) => {
                 self.ui_settings.halo_intensity = v.clamp(0.0, 1.0);
                 theme::apply_settings(&self.ui_settings);
-                self.ui_settings.save_to_db(&self.db);
+                self.schedule_settings_save();
             }
             Message::ToggleBackdropEnabled => {
                 self.ui_settings.backdrop_enabled = !self.ui_settings.backdrop_enabled;
-                self.ui_settings.save_to_db(&self.db);
+                if self.ui_settings.backdrop_enabled
+                    && self.rich_info.is_none()
+                    && !self.rich_info_loading
+                {
+                    self.ensure_rich_info_loaded(false);
+                }
+                self.schedule_settings_save();
             }
             Message::ResetAppearance => {
                 self.ui_settings.reset_appearance();
                 theme::apply_settings(&self.ui_settings);
-                self.ui_settings.save_to_db(&self.db);
+                self.schedule_settings_save();
                 self.last_active_lyric_idx = None;
-                self.toast = "Apariencia restablecida".into();
+                self.set_toast("Apariencia restablecida");
             }
             Message::DownloadsPathChanged(p) => {
                 self.ui_settings.downloads_dir = p;
-                self.ui_settings.save_to_db(&self.db);
+                self.schedule_settings_save();
             }
             Message::SetAlbumSort(s) => {
                 self.album_sort = s;
-                self.reload_library_views();
+                self.reload_library_views(true);
             }
             Message::SetAlbumFilter(f) => {
                 self.album_filter = f;
-                self.reload_library_views();
+                self.reload_library_views(true);
             }
             Message::SetTrackSort(s) => {
                 self.track_sort = s;
-                self.reload_library_views();
+                self.reload_library_views(true);
             }
             Message::SetTrackFilter(f) => {
                 self.track_filter = f;
-                self.reload_library_views();
+                self.reload_library_views(true);
             }
             Message::SetArtistSort(s) => {
                 self.artist_sort = s;
-                self.reload_library_views();
+                self.reload_library_views(true);
             }
             Message::SetRadioSort(s) => {
                 self.radio_sort = s;
-                match s {
-                    RadioSort::NameAsc => self
-                        .radio_stations
-                        .sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase())),
-                    RadioSort::BitrateDesc => self
-                        .radio_stations
-                        .sort_by(|a, b| b.bitrate_kbps.cmp(&a.bitrate_kbps)),
-                    RadioSort::Default => {}
-                }
+                self.apply_radio_sort();
             }
             Message::SetStreamFilter(f) => self.stream_filter = f,
             Message::SetStreamSort(s) => {
                 self.stream_sort = s;
-                match s {
-                    StreamSort::TitleAsc => self
-                        .streaming_items
-                        .sort_by(|a, b| a.title.to_lowercase().cmp(&b.title.to_lowercase())),
-                    StreamSort::DurationDesc => self
-                        .streaming_items
-                        .sort_by(|a, b| b.duration_ms.unwrap_or(0).cmp(&a.duration_ms.unwrap_or(0))),
-                    StreamSort::Relevance => {}
-                }
+                self.apply_stream_sort();
             }
             Message::SetQueueTab(tab) => {
                 self.queue_tab = tab;
                 match tab {
-                    QueueTab::Playlists => self.reload_playlists(),
+                    QueueTab::Playlists => self.reload_playlists(false),
                     QueueTab::Suggested if self.suggested_playlists.is_empty() => {
                         self.refresh_suggested_playlists();
                     }
@@ -2216,52 +2670,64 @@ impl AinsucaApp {
                 }
             }
             Message::NewPlaylistNameChanged(s) => self.new_playlist_name = s,
+            Message::QueueSaveNameChanged(s) => self.queue_save_name = s,
+            Message::PickerPlaylistNameChanged(s) => self.picker_playlist_name = s,
             Message::CreatePlaylist => {
-                let name = self.new_playlist_name.trim().to_string();
-                if name.is_empty() {
-                    self.toast = "Escribe un nombre para la playlist".into();
+                let raw = self.new_playlist_name.trim().to_string();
+                if raw.is_empty() {
+                    self.set_toast("Escribe un nombre para la playlist");
                 } else {
+                    let name = self.unique_playlist_name(&raw);
                     match self.db.create_playlist(&name, None) {
                         Ok(pid) => {
                             self.new_playlist_name.clear();
                             self.selected_playlist_id = Some(pid);
+                            self.confirm_delete_playlist = None;
                             self.playlist_export_path = self.default_export_path(&name);
-                            self.reload_playlists();
-                            self.toast = format!("Playlist creada: {name}");
+                            self.reload_playlists(true);
+                            self.set_toast(format!("Playlist creada: {name}"));
                         }
-                        Err(e) => self.toast = format!("No se pudo crear: {e}"),
+                        Err(e) => self.set_toast(format!("No se pudo crear: {e}")),
                     }
                 }
             }
             Message::SaveQueueAsPlaylist => {
                 let items = self.queue.ordered_items();
                 if items.is_empty() {
-                    self.toast = "La cola está vacía".into();
+                    self.set_toast("La cola está vacía");
                 } else {
-                    let name = if self.new_playlist_name.trim().is_empty() {
-                        format!("Cola guardada ({})", self.playlists.len() + 1)
+                    let base = if self.queue_save_name.trim().is_empty() {
+                        "Cola guardada".to_string()
                     } else {
-                        self.new_playlist_name.trim().to_string()
+                        self.queue_save_name.trim().to_string()
                     };
+                    let name = self.unique_playlist_name(&base);
                     match self.db.create_playlist(&name, Some("Guardada desde la cola")) {
                         Ok(pid) => {
                             let ids: Vec<i64> = items.into_iter().map(|t| t.id).collect();
-                            let _ = self.db.add_tracks_to_playlist(pid, &ids);
-                            self.new_playlist_name.clear();
+                            if let Err(e) = self.db.add_tracks_to_playlist(pid, &ids) {
+                                self.set_toast(format!("Error añadiendo pistas: {e}"));
+                            } else {
+                                self.set_toast(format!("Cola guardada en «{name}»"));
+                            }
+                            self.queue_save_name.clear();
                             self.selected_playlist_id = Some(pid);
+                            self.confirm_delete_playlist = None;
                             self.playlist_export_path = self.default_export_path(&name);
-                            self.reload_playlists();
+                            self.reload_playlists(true);
                             self.queue_tab = QueueTab::Playlists;
-                            self.toast = format!("Cola guardada en «{name}»");
                         }
-                        Err(e) => self.toast = format!("Error guardando playlist: {e}"),
+                        Err(e) => self.set_toast(format!("Error guardando playlist: {e}")),
                     }
                 }
             }
             Message::SelectPlaylist(pid) => {
                 self.selected_playlist_id = Some(pid);
+                self.confirm_delete_playlist = None;
                 self.playlist_export_path.clear();
-                self.reload_playlists();
+                self.playlist_add_query.clear();
+                self.playlist_add_results.clear();
+                self.reload_playlists(true);
             }
             Message::RenamePlaylistInputChanged(s) => self.rename_playlist_input = s,
             Message::RenameSelectedPlaylist => {
@@ -2271,21 +2737,40 @@ impl AinsucaApp {
                         match self.db.rename_playlist(pid, &new_name) {
                             Ok(()) => {
                                 self.playlist_export_path = self.default_export_path(&new_name);
-                                self.reload_playlists();
-                                self.toast = format!("Renombrada a «{new_name}»");
+                                self.reload_playlists(true);
+                                self.set_toast(format!("Renombrada a «{new_name}»"));
                             }
-                            Err(e) => self.toast = format!("Error renombrando: {e}"),
+                            Err(e) => self.set_toast(format!("Error renombrando: {e}")),
                         }
                     }
                 }
             }
+            Message::RequestDeletePlaylist(pid) => {
+                self.confirm_delete_playlist = if self.confirm_delete_playlist == Some(pid) {
+                    None
+                } else {
+                    Some(pid)
+                };
+            }
+            Message::CancelDeletePlaylist => {
+                self.confirm_delete_playlist = None;
+            }
             Message::DeleteSelectedPlaylist => {
                 if let Some(pid) = self.selected_playlist_id {
-                    let _ = self.db.delete_playlist(pid);
-                    self.selected_playlist_id = None;
-                    self.selected_playlist_tracks.clear();
-                    self.reload_playlists();
-                    self.toast = "Playlist eliminada".into();
+                    match self.db.delete_playlist(pid) {
+                        Ok(()) => {
+                            self.selected_playlist_id = None;
+                            self.selected_playlist_tracks.clear();
+                            self.rename_playlist_input.clear();
+                            self.playlist_add_query.clear();
+                            self.playlist_add_results.clear();
+                            self.playlist_export_path.clear();
+                            self.confirm_delete_playlist = None;
+                            self.reload_playlists(true);
+                            self.set_toast("Playlist eliminada");
+                        }
+                        Err(e) => self.set_toast(format!("Error eliminando playlist: {e}")),
+                    }
                 }
             }
             Message::PlaySelectedPlaylist => {
@@ -2297,7 +2782,7 @@ impl AinsucaApp {
                 self.queue
                     .extend(self.selected_playlist_tracks.iter().cloned());
                 self.sync_upcoming();
-                self.toast = format!("{n} canciones añadidas a la cola");
+                self.set_toast(format!("{n} canciones añadidas a la cola"));
             }
             Message::PlayPlaylistFrom(idx) => {
                 let items = self.selected_playlist_tracks.clone();
@@ -2307,22 +2792,28 @@ impl AinsucaApp {
                 if let Some(pid) = self.selected_playlist_id
                     && idx > 0
                 {
-                    let _ = self.db.move_track_in_playlist(pid, idx, idx - 1);
-                    self.reload_playlists();
+                    if let Err(e) = self.db.move_track_in_playlist(pid, idx, idx - 1) {
+                        self.set_toast(format!("Error moviendo canción: {e}"));
+                    }
+                    self.reload_playlists(false);
                 }
             }
             Message::MovePlaylistTrackDown(idx) => {
                 if let Some(pid) = self.selected_playlist_id
                     && idx + 1 < self.selected_playlist_tracks.len()
                 {
-                    let _ = self.db.move_track_in_playlist(pid, idx, idx + 1);
-                    self.reload_playlists();
+                    if let Err(e) = self.db.move_track_in_playlist(pid, idx, idx + 1) {
+                        self.set_toast(format!("Error moviendo canción: {e}"));
+                    }
+                    self.reload_playlists(false);
                 }
             }
             Message::RemovePlaylistTrack(idx) => {
                 if let Some(pid) = self.selected_playlist_id {
-                    let _ = self.db.remove_track_from_playlist(pid, idx);
-                    self.reload_playlists();
+                    if let Err(e) = self.db.remove_track_from_playlist(pid, idx) {
+                        self.set_toast(format!("Error quitando canción: {e}"));
+                    }
+                    self.reload_playlists(false);
                 }
             }
             Message::PlaylistAddQueryChanged(q) => {
@@ -2335,45 +2826,51 @@ impl AinsucaApp {
             }
             Message::AddTrackToSelectedPlaylist(tid) => {
                 if let Some(pid) = self.selected_playlist_id {
-                    let _ = self.db.add_track_to_playlist(pid, tid);
-                    self.reload_playlists();
-                    self.toast = "Canción añadida a la playlist".into();
+                    match self.db.add_track_to_playlist(pid, tid) {
+                        Ok(true) => {
+                            self.reload_playlists(false);
+                            self.set_toast("Canción añadida a la playlist");
+                        }
+                        Ok(false) => {
+                            self.set_toast("Esa canción ya está en la playlist");
+                        }
+                        Err(e) => self.set_toast(format!("Error añadiendo canción: {e}")),
+                    }
                 }
             }
             Message::PlaylistImportPathChanged(p) => self.playlist_import_path = p,
             Message::ImportPlaylistFile => {
                 let path = PathBuf::from(self.playlist_import_path.trim());
                 if !path.is_file() {
-                    self.toast = "El archivo de playlist no existe".into();
+                    self.set_toast("El archivo de playlist no existe");
                 } else {
                     let all = self.db.list_tracks(None).unwrap_or_default();
                     match import_playlist_file(&path, &all) {
                         Ok(imp) => {
-                            let mut pl_name = imp.name.clone();
-                            if self
-                                .playlists
-                                .iter()
-                                .any(|p| p.name.eq_ignore_ascii_case(&pl_name))
-                            {
-                                pl_name = format!("{pl_name} (imp)");
-                            }
+                            let pl_name = self.unique_playlist_name(&imp.name);
                             match self.db.create_playlist(&pl_name, Some("Importada")) {
                                 Ok(pid) => {
-                                    let _ = self.db.add_tracks_to_playlist(pid, &imp.track_ids);
+                                    if let Err(e) =
+                                        self.db.add_tracks_to_playlist(pid, &imp.track_ids)
+                                    {
+                                        self.set_toast(format!("Error añadiendo pistas: {e}"));
+                                    } else {
+                                        self.set_toast(format!(
+                                            "Importada «{pl_name}»: {} pistas ({} omitidas)",
+                                            imp.track_ids.len(),
+                                            imp.skipped
+                                        ));
+                                    }
                                     self.selected_playlist_id = Some(pid);
+                                    self.confirm_delete_playlist = None;
                                     self.playlist_import_path.clear();
                                     self.playlist_export_path = self.default_export_path(&pl_name);
-                                    self.reload_playlists();
-                                    self.toast = format!(
-                                        "Importada «{pl_name}»: {} pistas ({} omitidas)",
-                                        imp.track_ids.len(),
-                                        imp.skipped
-                                    );
+                                    self.reload_playlists(true);
                                 }
-                                Err(e) => self.toast = format!("Error creando playlist: {e}"),
+                                Err(e) => self.set_toast(format!("Error creando playlist: {e}")),
                             }
                         }
-                        Err(e) => self.toast = format!("Error importando archivo: {e}"),
+                        Err(e) => self.set_toast(format!("Error importando archivo: {e}")),
                     }
                 }
             }
@@ -2389,40 +2886,56 @@ impl AinsucaApp {
                     };
                     match export_playlist_m3u8(&out_path, &pl.name, &self.selected_playlist_tracks) {
                         Ok(()) => {
-                            self.toast = format!("Exportada a {}", out_path.display());
+                            self.set_toast(format!("Exportada a {}", out_path.display()));
                         }
-                        Err(e) => self.toast = format!("Error exportando M3U8: {e}"),
+                        Err(e) => self.set_toast(format!("Error exportando M3U8: {e}")),
                     }
                 }
             }
             Message::OpenPlaylistPicker(track) => {
                 self.playlist_picker_track = Some(track);
-                self.reload_playlists();
+                self.picker_playlist_name.clear();
+                self.reload_playlists(false);
             }
             Message::ClosePlaylistPicker => self.playlist_picker_track = None,
             Message::PickPlaylistForTrack(pid) => {
                 if let Some(t) = self.playlist_picker_track.take() {
-                    let _ = self.db.add_track_to_playlist(pid, t.id);
-                    self.reload_playlists();
-                    self.toast = format!("Añadida «{}» a playlist", t.title);
+                    match self.db.add_track_to_playlist(pid, t.id) {
+                        Ok(true) => {
+                            self.reload_playlists(false);
+                            self.set_toast(format!("Añadida «{}» a playlist", t.title));
+                        }
+                        Ok(false) => {
+                            self.set_toast(format!("«{}» ya estaba en esa playlist", t.title));
+                        }
+                        Err(e) => self.set_toast(format!("Error añadiendo canción: {e}")),
+                    }
                 }
             }
             Message::CreatePlaylistWithPickedTrack => {
-                let name = self.new_playlist_name.trim().to_string();
+                let raw = self.picker_playlist_name.trim().to_string();
                 if let Some(t) = self.playlist_picker_track.clone()
-                    && !name.is_empty()
-                    && let Ok(pid) = self.db.create_playlist(&name, None)
+                    && !raw.is_empty()
                 {
-                    let _ = self.db.add_track_to_playlist(pid, t.id);
-                    self.new_playlist_name.clear();
-                    self.playlist_picker_track = None;
-                    self.reload_playlists();
-                    self.toast = format!("Creada «{name}» con «{}»", t.title);
+                    let name = self.unique_playlist_name(&raw);
+                    match self.db.create_playlist(&name, None) {
+                        Ok(pid) => {
+                            if let Err(e) = self.db.add_track_to_playlist(pid, t.id) {
+                                self.set_toast(format!("Error añadiendo canción: {e}"));
+                            } else {
+                                self.set_toast(format!("Creada «{name}» con «{}»", t.title));
+                            }
+                            self.picker_playlist_name.clear();
+                            self.playlist_picker_track = None;
+                            self.reload_playlists(false);
+                        }
+                        Err(e) => self.set_toast(format!("Error creando playlist: {e}")),
+                    }
                 }
             }
             Message::RefreshSuggestedPlaylists => {
                 self.refresh_suggested_playlists();
-                self.toast = "Playlists sugeridas actualizadas".into();
+                self.set_toast("Actualizando playlists sugeridas…");
             }
             Message::PlaySuggestedPlaylist(idx) => {
                 if let Some(sp) = self.suggested_playlists.get(idx).cloned() {
@@ -2433,26 +2946,27 @@ impl AinsucaApp {
                 if let Some(sp) = self.suggested_playlists.get(idx) {
                     self.queue.extend(sp.tracks.iter().cloned());
                     self.sync_upcoming();
-                    self.toast = format!("Sugerida añadida a cola: {}", sp.name);
+                    self.set_toast(format!("Sugerida añadida a cola: {}", sp.name));
                 }
             }
             Message::SaveSuggestedPlaylist(idx) => {
                 if let Some(sp) = self.suggested_playlists.get(idx).cloned() {
-                    let mut name = sp.name.clone();
-                    if self
-                        .playlists
-                        .iter()
-                        .any(|p| p.name.eq_ignore_ascii_case(&name))
-                    {
-                        name = format!("{name} ({})", self.playlists.len() + 1);
-                    }
-                    if let Ok(pid) = self.db.create_playlist(&name, Some(&sp.reason)) {
-                        let ids: Vec<i64> = sp.tracks.iter().map(|t| t.id).collect();
-                        let _ = self.db.add_tracks_to_playlist(pid, &ids);
-                        self.selected_playlist_id = Some(pid);
-                        self.reload_playlists();
-                        self.queue_tab = QueueTab::Playlists;
-                        self.toast = format!("Guardada «{name}»");
+                    let name = self.unique_playlist_name(&sp.name);
+                    match self.db.create_playlist(&name, Some(&sp.reason)) {
+                        Ok(pid) => {
+                            let ids: Vec<i64> = sp.tracks.iter().map(|t| t.id).collect();
+                            if let Err(e) = self.db.add_tracks_to_playlist(pid, &ids) {
+                                self.set_toast(format!("Error guardando pistas: {e}"));
+                            } else {
+                                self.set_toast(format!("Guardada «{name}»"));
+                            }
+                            self.selected_playlist_id = Some(pid);
+                            self.confirm_delete_playlist = None;
+                            self.playlist_export_path = self.default_export_path(&name);
+                            self.reload_playlists(true);
+                            self.queue_tab = QueueTab::Playlists;
+                        }
+                        Err(e) => self.set_toast(format!("Error creando playlist: {e}")),
                     }
                 }
             }
@@ -2465,6 +2979,7 @@ impl AinsucaApp {
             Message::RefreshDiscovery => self.start_discovery(),
             Message::SearchInStreaming(q) => {
                 self.streaming_source = StreamingSource::MusicMp3;
+                self.stream_filter = StreamFilter::All;
                 self.streaming_query = q;
                 self.show_discovery = false;
                 self.prev_page = Page::Streaming;
@@ -2498,14 +3013,17 @@ impl AinsucaApp {
                 Page::Streaming => self.streaming_query = q,
                 _ => {
                     self.search_query = q;
-                    self.selected_album = None;
-                    self.reload_library_views();
+                    self.search_dirty_ticks = 3;
                 }
             },
             Message::SubmitSearch => match self.page {
                 Page::Radio => self.load_radio(),
                 Page::Streaming => self.load_streaming(),
-                _ => {}
+                _ => {
+                    self.search_dirty_ticks = 0;
+                    self.selected_album = None;
+                    self.reload_library_views(true);
+                }
             },
             Message::AlbumsScrolled(vp) => {
                 if self.albums_visible < self.albums.len() && vp.relative_offset().y >= 0.80 {
@@ -2629,13 +3147,24 @@ impl AinsucaApp {
             }
             Message::ClearQueue => {
                 self.queue.clear();
+                self.playing_remote = false;
+                self.current_streaming_item = None;
+                self.lyrics_req_id += 1;
+                self.lyrics_candidates_req_id += 1;
+                self.rich_info_req_id += 1;
+                self.lyrics_loading = false;
+                self.lyrics_candidates_loading = false;
+                self.rich_info_loading = false;
+                self.confirm_reset_lyrics = false;
                 let _ = self.engine.send(EngineCommand::Stop);
                 self.current_mood = None;
                 self.now_playing = None;
                 self.lyrics_data = None;
+                self.lyrics_track_sig.clear();
                 self.lyrics_editing = false;
                 self.lyrics_search_open = false;
                 self.rich_info = None;
+                self.rich_info_sig.clear();
                 self.preferred_backdrop_key = None;
                 self.fallback_backdrop_key = None;
             }
@@ -2690,7 +3219,11 @@ impl AinsucaApp {
                     let _ = self.engine.send(EngineCommand::Resume);
                 }
                 PlaybackState::Stopped => {
-                    if self.queue.current().is_some() {
+                    if self.playing_remote {
+                        if let Some(item) = self.current_streaming_item.clone() {
+                            self.play_streaming_track(item);
+                        }
+                    } else if self.queue.current().is_some() {
                         self.play_current_from_queue();
                     } else if !self.tracks.is_empty() {
                         self.play_collection(self.tracks.clone(), 0);
@@ -2698,15 +3231,23 @@ impl AinsucaApp {
                 }
             },
             Message::NextTrack => {
-                if self.queue.advance().is_some() {
+                if self.playing_remote {
+                    let _ = self.engine.send(EngineCommand::Stop);
+                } else if self.queue.advance().is_some() {
                     self.play_current_from_queue();
                 } else {
                     let _ = self.engine.send(EngineCommand::Stop);
                 }
             }
             Message::PrevTrack => {
-                if self.snap.position_ms > 3_000 {
+                if self.snap.is_live {
+                    return Task::none();
+                }
+                if self.snap.position_ms > 3_000 || self.playing_remote {
                     let _ = self.engine.send(EngineCommand::SeekMs(0));
+                    self.snap.position_ms = 0;
+                    self.lyrics_manual_hold_ticks = 0;
+                    self.last_active_lyric_idx = None;
                 } else if self.queue.previous().is_some() {
                     self.play_current_from_queue();
                 }
@@ -2718,6 +3259,7 @@ impl AinsucaApp {
                     let target = ((dur as f32) * ratio.clamp(0.0, 1.0)) as u64;
                     let _ = self.engine.send(EngineCommand::SeekMs(target));
                     self.snap.position_ms = target;
+                    self.lyrics_manual_hold_ticks = 0;
                     self.last_active_lyric_idx = None;
                     return self.maybe_autoscroll_lyrics();
                 }
@@ -2725,7 +3267,11 @@ impl AinsucaApp {
             Message::VolumeChanged(v) => {
                 self.volume = v.clamp(0.0, 1.5);
                 self.muted = self.volume <= 0.001;
+                if !self.muted {
+                    self.pre_mute_volume = self.volume;
+                }
                 let _ = self.engine.send(EngineCommand::SetVolume(self.volume));
+                self.schedule_settings_save();
             }
             Message::ToggleMute => {
                 if self.muted {
@@ -2737,11 +3283,13 @@ impl AinsucaApp {
                     self.volume = 0.0;
                 }
                 let _ = self.engine.send(EngineCommand::SetVolume(self.volume));
+                self.schedule_settings_save();
             }
             Message::ToggleShuffle => {
                 let next = !self.queue.is_shuffle();
                 self.queue.set_shuffle(next);
                 self.sync_upcoming();
+                self.schedule_settings_save();
             }
             Message::CycleRepeat => {
                 let next = match self.queue.repeat_mode() {
@@ -2751,33 +3299,47 @@ impl AinsucaApp {
                 };
                 self.queue.set_repeat_mode(next);
                 self.sync_upcoming();
+                self.schedule_settings_save();
             }
             Message::ToggleReplayGain => {
                 self.rg_enabled = !self.rg_enabled;
                 let _ = self
                     .engine
                     .send(EngineCommand::SetReplayGainEnabled(self.rg_enabled));
+                if !self.playing_remote
+                    && let Some(t) = self.queue.current()
+                    && let Some(ref mut np) = self.now_playing
+                {
+                    np.badge = match (self.rg_enabled, t.rg_track_gain_db) {
+                        (true, Some(g)) => format!("{} · RG {g:+.1} dB", t.format.to_uppercase()),
+                        _ => t.format.to_uppercase(),
+                    };
+                }
+                self.schedule_settings_save();
             }
             Message::PreampChanged(db) => {
                 self.preamp_db = db.clamp(-12.0, 12.0);
                 let _ = self.engine.send(EngineCommand::SetPreampDb(self.preamp_db));
+                self.schedule_settings_save();
             }
             Message::EqBandChanged(idx, db) => {
                 self.eq_gains[idx] = db.clamp(-12.0, 12.0);
                 self.eq_preset_name = "Personalizado";
                 let _ = self.engine.send(EngineCommand::SetEqGains(self.eq_gains));
+                self.schedule_settings_save();
             }
             Message::ApplyEqPreset(idx) => {
                 if let Some(p) = EQ_PRESETS.get(idx) {
                     self.eq_gains = p.gains;
                     self.eq_preset_name = p.name;
                     let _ = self.engine.send(EngineCommand::SetEqGains(self.eq_gains));
+                    self.schedule_settings_save();
                 }
             }
             Message::ScanPathChanged(p) => {
                 self.scan_path_input = p.clone();
                 self.ui_settings.music_dir = p;
-                self.ui_settings.save_to_db(&self.db);
+                self.schedule_settings_save();
             }
             Message::StartScan => self.start_scan(),
             Message::StartReplayGain => self.start_replaygain_batch(),
@@ -2787,19 +3349,59 @@ impl AinsucaApp {
                 }
             }
             Message::RefreshDuplicates => {
-                let all = self.db.list_tracks(None).unwrap_or_default();
-                self.duplicates = Some(find_duplicates(all));
+                self.duplicates = None;
+                self.start_duplicates_scan();
             }
             Message::KeyPressed(key, mods) => {
+                if matches!(key, keyboard::Key::Named(keyboard::key::Named::Escape)) {
+                    if self.download_modal_item.take().is_some()
+                        || self.playlist_picker_track.take().is_some()
+                    {
+                        return Task::none();
+                    }
+                    if self.confirm_delete_playlist.take().is_some() {
+                        return Task::none();
+                    }
+                    if self.confirm_reset_lyrics {
+                        self.confirm_reset_lyrics = false;
+                        return Task::none();
+                    }
+                    if self.lyrics_search_open {
+                        self.lyrics_search_open = false;
+                        return Task::none();
+                    }
+                    if self.lyrics_editing {
+                        self.lyrics_editing = false;
+                        self.last_active_lyric_idx = None;
+                        return self.maybe_autoscroll_lyrics();
+                    }
+                    if self.show_info_drawer {
+                        self.show_info_drawer = false;
+                        return Task::none();
+                    }
+                    if self.show_discovery {
+                        self.show_discovery = false;
+                        return Task::none();
+                    }
+                    if self.selected_remote_album.take().is_some()
+                        || self.selected_album.take().is_some()
+                    {
+                        return Task::none();
+                    }
+                }
                 if mods.command() {
                     match key {
                         keyboard::Key::Character(ref c) if c.eq_ignore_ascii_case("f") => {
                             return iced::widget::operation::focus(self.search_id.clone());
                         }
-                        keyboard::Key::Named(keyboard::key::Named::ArrowRight) => {
+                        keyboard::Key::Named(keyboard::key::Named::ArrowRight)
+                            if !self.lyrics_editing =>
+                        {
                             return self.update(Message::NextTrack);
                         }
-                        keyboard::Key::Named(keyboard::key::Named::ArrowLeft) => {
+                        keyboard::Key::Named(keyboard::key::Named::ArrowLeft)
+                            if !self.lyrics_editing =>
+                        {
                             return self.update(Message::PrevTrack);
                         }
                         _ => {}
@@ -2811,7 +3413,23 @@ impl AinsucaApp {
     }
 
     fn subscription(&self) -> Subscription<Message> {
-        let ticks = time::every(Duration::from_millis(66)).map(|_| Message::Tick);
+        let active = self.snap.state == PlaybackState::Playing
+            || self.scanning
+            || self.rg_running
+            || self.active_downloads > 0
+            || self.radio_loading
+            || self.streaming_loading
+            || self.remote_album_loading
+            || self.lyrics_loading
+            || self.lyrics_candidates_loading
+            || self.rich_info_loading
+            || self.discovery_loading
+            || self.toast_ticks > 0
+            || self.settings_dirty_ticks > 0
+            || self.search_dirty_ticks > 0
+            || self.ignore_scroll_ticks > 0;
+        let interval = if active { 66 } else { 250 };
+        let ticks = time::every(Duration::from_millis(interval)).map(|_| Message::Tick);
         let keys = keyboard::listen().filter_map(|event| match event {
             keyboard::Event::KeyPressed { key, modifiers, .. } => {
                 Some(Message::KeyPressed(key, modifiers))
@@ -2887,13 +3505,13 @@ impl AinsucaApp {
             Page::Streaming => self.view_streaming(grid_cols, is_mobile),
             Page::Queue => self.view_queue_and_playlists(is_mobile),
             Page::Eq => self.view_eq(is_mobile),
-            Page::Duplicates => self.view_duplicates(),
+            Page::Duplicates => self.view_duplicates(is_mobile),
             Page::Settings => self.view_settings(is_mobile),
         };
 
         let main_shell = container(
             column![
-                self.view_top_pills(is_mobile),
+                self.view_top_pills(is_mobile, width),
                 container(content)
                     .width(Length::Fill)
                     .height(Length::Fill)
@@ -2924,7 +3542,7 @@ impl AinsucaApp {
                 .spacing(16)
                 .width(Length::Fill)
                 .height(Length::Fill);
-            let player = self.view_floating_player();
+            let player = self.view_floating_player(width < 940.0);
             container(
                 column![upper, player]
                     .spacing(12)
@@ -2950,22 +3568,48 @@ impl AinsucaApp {
             None
         };
 
-        let mut layers = stack![backdrop];
-        if let Some(handle) = ambient_handle {
-            layers = layers.push(
+        let mut layers = if let Some(handle) = ambient_handle {
+            stack![
                 img_widget(handle.clone())
                     .width(Length::Fill)
                     .height(Length::Fill)
                     .content_fit(ContentFit::Cover),
-            );
-            layers = layers.push(
                 container(space::vertical().height(Length::Fill))
                     .width(Length::Fill)
                     .height(Length::Fill)
                     .style(theme::scrim_overlay_style(self.ui_settings.backdrop_darkness)),
+            ]
+        } else {
+            stack![backdrop]
+        };
+        layers = layers.push(foreground);
+        if self.active_downloads > 0 || self.toast_ticks > 0 {
+            let label = if self.active_downloads > 0 {
+                format!("Descargas activas: {} · {}", self.active_downloads, truncate(&self.toast, 46))
+            } else {
+                truncate(&self.toast, 68)
+            };
+            let badge = container(
+                text(label)
+                    .size(theme::fs(11.5))
+                    .color(theme::TEXT_PRIMARY),
+            )
+            .padding([7, 14])
+            .style(theme::info_drawer_style);
+            layers = layers.push(
+                container(badge)
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .align_x(iced::alignment::Horizontal::Center)
+                    .align_y(iced::alignment::Vertical::Bottom)
+                    .padding(iced::Padding {
+                        top: 0.0,
+                        right: 12.0,
+                        bottom: if is_mobile { 92.0 } else { 116.0 },
+                        left: 12.0,
+                    }),
             );
         }
-        layers = layers.push(foreground);
         if let Some(modal) = self.view_download_modal() {
             layers = layers.push(modal);
         }
@@ -3082,7 +3726,8 @@ impl AinsucaApp {
         .into()
     }
 
-    fn view_top_pills(&self, is_mobile: bool) -> Element<'_, Message> {
+    fn view_top_pills(&self, is_mobile: bool, width: f32) -> Element<'_, Message> {
+        let is_compact = width < 960.0;
         let (search_val, search_placeholder) = match self.page {
             Page::Radio => (&self.radio_query, "Buscar emisora (Enter)…"),
             Page::Streaming => (&self.streaming_query, "Buscar música o álbum (Enter)…"),
@@ -3107,6 +3752,8 @@ impl AinsucaApp {
         .padding([0, 10])
         .width(if is_mobile {
             Length::Fill
+        } else if is_compact {
+            Length::Fixed(190.0)
         } else {
             Length::Fixed(264.0)
         })
@@ -3278,16 +3925,21 @@ impl AinsucaApp {
         .padding([8, 14])
         .style(theme::glass_chip_style);
 
-        row![
-            left_pills,
-            space::horizontal().width(Length::Fill),
+        let left_scroll = scrollable(left_pills).direction(scrollable::Direction::Horizontal(
+            scrollable::Scrollbar::hidden(),
+        ));
+
+        let mut bar = row![
+            container(left_scroll).width(Length::Fill),
             search,
-            status_chip,
         ]
         .spacing(10)
         .padding([16, 22])
-        .align_y(Alignment::Center)
-        .into()
+        .align_y(Alignment::Center);
+        if !is_compact {
+            bar = bar.push(status_chip);
+        }
+        bar.into()
     }
 
     /// Escenario centrado "En reproducción" con fondo ambiental difuminado, Portada, Visuales, Letras e Info.
@@ -3688,12 +4340,29 @@ impl AinsucaApp {
                 );
         }
         if self.lyrics_is_saved && !self.lyrics_editing {
-            tools = tools.push(
-                button(text("Restablecer").size(11).color(theme::TEXT_MUTED))
-                    .padding([5, 9])
-                    .style(theme::ghost_icon_button_style)
-                    .on_press(Message::ResetSavedLyrics),
-            );
+            if self.confirm_reset_lyrics {
+                tools = tools
+                    .push(text("¿Restablecer?").size(11).color(theme::ACCENT_CORAL))
+                    .push(
+                        button(text("Cancelar").size(11))
+                            .padding([5, 8])
+                            .style(theme::ghost_icon_button_style)
+                            .on_press(Message::CancelResetLyrics),
+                    )
+                    .push(
+                        button(text("Sí, restablecer").size(11).color(theme::ACCENT_CORAL))
+                            .padding([5, 8])
+                            .style(theme::toggle_pill_style(false))
+                            .on_press(Message::ConfirmResetSavedLyrics),
+                    );
+            } else {
+                tools = tools.push(
+                    button(text("Restablecer").size(11).color(theme::TEXT_MUTED))
+                        .padding([5, 9])
+                        .style(theme::ghost_icon_button_style)
+                        .on_press(Message::ResetSavedLyrics),
+                );
+            }
         }
 
         let source_caption = if !self.lyrics_source_label.is_empty() {
@@ -4094,7 +4763,11 @@ impl AinsucaApp {
         .spacing(10);
         for t in self.featured_tracks.iter().take(4) {
             let key = format!("alb:{}::{}", t.artist, t.album);
-            let bar_pct = if t.mood_path.is_some() { 0.72_f32 } else { 0.35_f32 };
+            let meta_line = if t.play_count > 0 {
+                format!("{} · {} rep.", truncate(&t.artist, 18), t.play_count)
+            } else {
+                format!("{} · {}", truncate(&t.artist, 18), t.format.to_uppercase())
+            };
             continuar = continuar.push(
                 button(
                     row![
@@ -4103,13 +4776,15 @@ impl AinsucaApp {
                             text(truncate(&t.title, 22))
                                 .size(13)
                                 .color(theme::TEXT_PRIMARY),
-                            text(truncate(&t.artist, 22))
+                            text(meta_line)
                                 .size(11)
                                 .color(theme::TEXT_MUTED),
-                            iced::widget::progress_bar(0.0..=1.0, bar_pct),
                         ]
                         .spacing(3)
                         .width(Length::Fill),
+                        text(format_ms(t.duration_ms))
+                            .size(11)
+                            .color(theme::TEXT_SECONDARY),
                     ]
                     .spacing(10)
                     .align_y(Alignment::Center),
@@ -4818,7 +5493,12 @@ impl AinsucaApp {
                     .on_press(Message::SetArtistSort(s)),
             );
         }
-        let mut left_list = column![sort_row].spacing(4);
+        let mut left_list = column![
+            scrollable(sort_row).direction(scrollable::Direction::Horizontal(
+                scrollable::Scrollbar::hidden(),
+            )),
+        ]
+        .spacing(4);
         for a in &self.artists {
             let active = self.selected_artist.as_deref() == Some(a.artist.as_str());
             left_list = left_list.push(
@@ -4980,32 +5660,62 @@ impl AinsucaApp {
             );
         }
 
-        let header = row![
-            column![
-                text("Radio en vivo")
-                    .size(theme::fs(if is_mobile { 18.0 } else { 22.0 }))
-                    .color(theme::TEXT_PRIMARY),
-                text("Radio Browser API & SomaFM")
-                    .size(12)
-                    .color(theme::TEXT_SECONDARY),
+        let reload_btn = button(
+            row![
+                icon(Icon::Refresh, 14.0, theme::TEXT_PRIMARY),
+                text("Recargar").size(12),
             ]
-            .spacing(2),
-            space::horizontal().width(Length::Fill),
-            r_sort,
-            button(
+            .spacing(6)
+            .align_y(Alignment::Center),
+        )
+        .padding([7, 12])
+        .style(theme::toggle_pill_style(false))
+        .on_press(Message::ReloadRadio);
+
+        let r_sort_scroll = scrollable(r_sort).direction(scrollable::Direction::Horizontal(
+            scrollable::Scrollbar::hidden(),
+        ));
+
+        let header: Element<'_, Message> = if is_mobile {
+            column![
                 row![
-                    icon(Icon::Refresh, 14.0, theme::TEXT_PRIMARY),
-                    text("Recargar").size(12),
+                    column![
+                        text("Radio en vivo")
+                            .size(theme::fs(18.0))
+                            .color(theme::TEXT_PRIMARY),
+                        text("Radio Browser API & SomaFM")
+                            .size(11.5)
+                            .color(theme::TEXT_SECONDARY),
+                    ]
+                    .spacing(2)
+                    .width(Length::Fill),
+                    reload_btn,
                 ]
-                .spacing(6)
-                .align_y(Alignment::Center)
-            )
-            .padding([7, 12])
-            .style(theme::toggle_pill_style(false))
-            .on_press(Message::ReloadRadio),
-        ]
-        .spacing(10)
-        .align_y(Alignment::Center);
+                .spacing(8)
+                .align_y(Alignment::Center),
+                r_sort_scroll,
+            ]
+            .spacing(8)
+            .into()
+        } else {
+            row![
+                column![
+                    text("Radio en vivo")
+                        .size(theme::fs(22.0))
+                        .color(theme::TEXT_PRIMARY),
+                    text("Radio Browser API & SomaFM")
+                        .size(12)
+                        .color(theme::TEXT_SECONDARY),
+                ]
+                .spacing(2),
+                space::horizontal().width(Length::Fill),
+                r_sort_scroll,
+                reload_btn,
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center)
+            .into()
+        };
 
         let body: Element<'_, Message> = if self.radio_loading {
             container(
@@ -5271,7 +5981,11 @@ impl AinsucaApp {
                             .on_press(Message::SelectArchiveCategory(c)),
                     );
                 }
-                r.into()
+                scrollable(r)
+                    .direction(scrollable::Direction::Horizontal(
+                        scrollable::Scrollbar::hidden(),
+                    ))
+                    .into()
             }
             StreamingSource::HearThis => text("Sets, mezclas y música independiente popular")
                 .size(12)
@@ -5554,65 +6268,77 @@ impl AinsucaApp {
         .into()
     }
 
-    fn view_duplicates(&self) -> Element<'_, Message> {
+    fn view_duplicates(&self, is_mobile: bool) -> Element<'_, Message> {
         let Some(report) = &self.duplicates else {
             return container(
                 text("Analizando duplicados…")
-                    .size(15)
+                    .size(theme::fs(15.0))
                     .color(theme::TEXT_MUTED),
             )
             .padding(24)
             .into();
         };
         let mb = report.total_reclaimable_bytes as f64 / 1_048_576.0;
-        let header = row![
-            column![
-                row![
-                    icon(Icon::Duplicates, 20.0, theme::accent_light()),
-                    text("Duplicados detectados (solo lectura)")
-                        .size(20)
-                        .color(theme::TEXT_PRIMARY),
-                ]
-                .spacing(10)
-                .align_y(Alignment::Center),
-                text(format!(
-                    "{} grupos · {} archivos redundantes · {:.1} MiB ({:.2} GiB) recuperables",
-                    report.duplicate_group_count,
-                    report.redundant_file_count,
-                    mb,
-                    mb / 1024.0
-                ))
-                .size(12)
-                .color(theme::accent_light()),
+        let recalc_btn = button(
+            row![
+                icon(Icon::Refresh, 14.0, theme::TEXT_PRIMARY),
+                text("Recalcular").size(theme::fs(12.0)),
             ]
-            .spacing(3),
-            space::horizontal().width(Length::Fill),
-            button(
-                row![
-                    icon(Icon::Refresh, 14.0, theme::TEXT_PRIMARY),
-                    text("Recalcular").size(12)
-                ]
-                .spacing(6)
-                .align_y(Alignment::Center)
-            )
-            .padding([8, 14])
-            .style(theme::toggle_pill_style(false))
-            .on_press(Message::RefreshDuplicates),
+            .spacing(6)
+            .align_y(Alignment::Center),
+        )
+        .padding([8, 14])
+        .style(theme::toggle_pill_style(false))
+        .on_press(Message::RefreshDuplicates);
+
+        let title_col = column![
+            row![
+                icon(Icon::Duplicates, 20.0, theme::accent_light()),
+                text(if is_mobile {
+                    "Duplicados (lectura)"
+                } else {
+                    "Duplicados detectados (solo lectura)"
+                })
+                .size(theme::fs(if is_mobile { 17.0 } else { 20.0 }))
+                .color(theme::TEXT_PRIMARY),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+            text(format!(
+                "{} grupos · {} redundantes · {:.1} MiB ({:.2} GiB)",
+                report.duplicate_group_count,
+                report.redundant_file_count,
+                mb,
+                mb / 1024.0
+            ))
+            .size(theme::fs(11.5))
+            .color(theme::accent_light()),
         ]
-        .align_y(Alignment::Center);
+        .spacing(3);
+
+        let header: Element<'_, Message> = if is_mobile {
+            column![title_col, recalc_btn].spacing(8).into()
+        } else {
+            row![title_col, space::horizontal().width(Length::Fill), recalc_btn]
+                .align_y(Alignment::Center)
+                .into()
+        };
 
         let mut list = column![].spacing(10);
         for g in &report.groups {
             let mut inner = column![row![
-                text(format!("{} — {}", g.artist, g.title))
-                    .size(14)
-                    .color(theme::TEXT_PRIMARY)
-                    .width(Length::Fill),
+                text(truncate(
+                    &format!("{} — {}", g.artist, g.title),
+                    if is_mobile { 26 } else { 64 }
+                ))
+                .size(theme::fs(13.5))
+                .color(theme::TEXT_PRIMARY)
+                .width(Length::Fill),
                 text(format!(
                     "{:.1} MiB",
                     g.reclaimable_bytes as f64 / 1_048_576.0
                 ))
-                .size(12)
+                .size(theme::fs(11.5))
                 .color(theme::accent_light()),
             ]]
             .spacing(6);
@@ -5624,31 +6350,38 @@ impl AinsucaApp {
                 } else {
                     theme::TEXT_MUTED
                 };
-                inner = inner.push(
-                    row![
-                        container(
-                            text(if keep { "CONSERVAR" } else { "REDUND." })
-                                .size(9)
-                                .color(badge_color)
-                        )
-                        .padding([2, 8])
-                        .style(theme::pill_container_style(badge_color)),
-                        text(format!(
-                            "{} · {}k · {:.1} MiB",
-                            t.format.to_uppercase(),
-                            t.bitrate_kbps.unwrap_or(0),
-                            t.file_size as f64 / 1_048_576.0
-                        ))
-                        .size(11)
-                        .color(theme::TEXT_SECONDARY),
-                        text(truncate(&t.path, 60))
-                            .size(11)
-                            .color(theme::TEXT_MUTED)
-                            .width(Length::Fill),
+                let badge = container(
+                    text(if keep { "CONSERVAR" } else { "REDUND." })
+                        .size(9)
+                        .color(badge_color),
+                )
+                .padding([2, 8])
+                .style(theme::pill_container_style(badge_color));
+                let meta = text(format!(
+                    "{} · {}k · {:.1} MiB",
+                    t.format.to_uppercase(),
+                    t.bitrate_kbps.unwrap_or(0),
+                    t.file_size as f64 / 1_048_576.0
+                ))
+                .size(theme::fs(11.0))
+                .color(theme::TEXT_SECONDARY);
+                let path_txt = text(truncate(&t.path, if is_mobile { 36 } else { 60 }))
+                    .size(theme::fs(10.5))
+                    .color(theme::TEXT_MUTED);
+                let item_row: Element<'_, Message> = if is_mobile {
+                    column![
+                        row![badge, meta].spacing(8).align_y(Alignment::Center),
+                        path_txt,
                     ]
-                    .spacing(8)
-                    .align_y(Alignment::Center),
-                );
+                    .spacing(3)
+                    .into()
+                } else {
+                    row![badge, meta, path_txt.width(Length::Fill)]
+                        .spacing(8)
+                        .align_y(Alignment::Center)
+                        .into()
+                };
+                inner = inner.push(item_row);
             }
             list = list.push(
                 container(inner)
@@ -5903,7 +6636,7 @@ impl AinsucaApp {
             .into()
     }
 
-    fn view_floating_player(&self) -> Element<'_, Message> {
+    fn view_floating_player(&self, compact: bool) -> Element<'_, Message> {
         let left_inner: Element<'_, Message> = if let Some(meta) = &self.now_playing {
             let badge_color = if meta.is_live {
                 theme::ACCENT_CORAL
@@ -6069,9 +6802,9 @@ impl AinsucaApp {
                     theme::TEXT_SECONDARY
                 }
             ))
-            .padding(7)
+            .padding(if compact { 5 } else { 7 })
             .style(theme::ghost_icon_button_style)
-            .on_press(Message::Navigate(Page::NowPlaying)),
+            .on_press(Message::OpenLyrics),
             button(icon(
                 Icon::Expand,
                 16.0,
@@ -6081,7 +6814,7 @@ impl AinsucaApp {
                     theme::TEXT_SECONDARY
                 }
             ))
-            .padding(7)
+            .padding(if compact { 5 } else { 7 })
             .style(theme::ghost_icon_button_style)
             .on_press(Message::OpenNowPlaying),
             button(icon(
@@ -6093,7 +6826,7 @@ impl AinsucaApp {
                     theme::TEXT_SECONDARY
                 }
             ))
-            .padding(7)
+            .padding(if compact { 5 } else { 7 })
             .style(theme::ghost_icon_button_style)
             .on_press(Message::Navigate(Page::Eq)),
             button(icon(
@@ -6105,12 +6838,12 @@ impl AinsucaApp {
                 17.0,
                 theme::TEXT_PRIMARY
             ))
-            .padding(7)
+            .padding(if compact { 5 } else { 7 })
             .style(theme::ghost_icon_button_style)
             .on_press(Message::ToggleMute),
-            slider(0.0..=1.2, self.volume, Message::VolumeChanged)
+            slider(0.0..=1.5, self.volume, Message::VolumeChanged)
                 .step(0.02_f32)
-                .width(92)
+                .width(if compact { 60 } else { 92 })
                 .style(theme::amber_slider_style),
             text(format!("{:>3}%", (self.volume * 100.0).round() as i32))
                 .size(11)

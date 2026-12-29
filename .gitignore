@@ -1,6 +1,5 @@
 # Rust
 /target
-Cargo.lock
 
 # Base de datos local y cachés de prueba
 *.db

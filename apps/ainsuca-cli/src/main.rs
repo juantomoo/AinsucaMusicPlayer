@@ -138,7 +138,12 @@ fn parse_eq(raw: &str) -> Result<[f32; EQ_BAND_COUNT]> {
         anyhow::bail!("EQ debe tener exactamente {EQ_BAND_COUNT} bandas");
     }
     let mut arr = [0.0_f32; EQ_BAND_COUNT];
-    arr.copy_from_slice(&parts);
+    for (dst, val) in arr.iter_mut().zip(parts.into_iter()) {
+        if !val.is_finite() || !(-12.0..=12.0).contains(&val) {
+            anyhow::bail!("cada banda EQ debe ser finita y estar entre -12 y +12 dB (recibido: {val})");
+        }
+        *dst = val;
+    }
     Ok(arr)
 }
 
@@ -164,23 +169,28 @@ fn run_batch_replaygain(db: &mut LibraryDb, all: bool, limit: Option<usize>, job
     let started = Instant::now();
     let cursor = AtomicUsize::new(0);
     let done = AtomicUsize::new(0);
-    let saved = AtomicUsize::new(0);
+    let abort = std::sync::atomic::AtomicBool::new(false);
     let (res_tx, res_rx) = std::sync::mpsc::channel::<(i64, f64, f64)>();
     let errors: Mutex<Vec<String>> = Mutex::new(Vec::new());
     let targets_arc = Arc::new(targets);
 
     let mut total_updated = 0usize;
     let mut pending_batch: Vec<(i64, f64, f64)> = Vec::with_capacity(25);
+    let mut db_error: Option<anyhow::Error> = None;
 
     thread::scope(|s| {
         for _ in 0..workers {
             let targets_ref = Arc::clone(&targets_arc);
             let cursor_ref = &cursor;
             let done_ref = &done;
+            let abort_ref = &abort;
             let tx = res_tx.clone();
             let errors_ref = &errors;
             s.spawn(move || {
                 loop {
+                    if abort_ref.load(Ordering::Relaxed) {
+                        break;
+                    }
                     let idx = cursor_ref.fetch_add(1, Ordering::Relaxed);
                     if idx >= total {
                         break;
@@ -199,13 +209,13 @@ fn run_batch_replaygain(db: &mut LibraryDb, all: bool, limit: Option<usize>, job
                         Ok(_) => {
                             errors_ref
                                 .lock()
-                                .unwrap()
+                                .unwrap_or_else(|e| e.into_inner())
                                 .push(format!("{path_str}: LUFS no finito (silencio)"));
                         }
                         Err(e) => {
                             errors_ref
                                 .lock()
-                                .unwrap()
+                                .unwrap_or_else(|e| e.into_inner())
                                 .push(format!("{path_str}: {e}"));
                         }
                     }
@@ -218,21 +228,33 @@ fn run_batch_replaygain(db: &mut LibraryDb, all: bool, limit: Option<usize>, job
         for entry in res_rx {
             pending_batch.push(entry);
             if pending_batch.len() >= 25 {
-                let u = db.update_replaygain_batch(&pending_batch)?;
-                total_updated += u;
-                saved.store(total_updated, Ordering::Relaxed);
-                pending_batch.clear();
-                let n = done.load(Ordering::Relaxed);
-                eprintln!("  Progreso: {n}/{total} (guardadas en DB: {total_updated})");
+                match db.update_replaygain_batch(&pending_batch) {
+                    Ok(u) => {
+                        total_updated += u;
+                        pending_batch.clear();
+                        let n = done.load(Ordering::Relaxed);
+                        eprintln!("  Progreso: {n}/{total} (guardadas en DB: {total_updated})");
+                    }
+                    Err(e) => {
+                        abort.store(true, Ordering::Relaxed);
+                        db_error = Some(e.into());
+                        break;
+                    }
+                }
             }
         }
-        Ok::<(), anyhow::Error>(())
-    })?;
+    });
+
+    if let Some(err) = db_error {
+        return Err(err);
+    }
 
     if !pending_batch.is_empty() {
         total_updated += db.update_replaygain_batch(&pending_batch)?;
     }
-    let errs = errors.into_inner().unwrap();
+    let errs = errors
+        .into_inner()
+        .unwrap_or_else(|e| e.into_inner());
 
     println!(
         "Completado en {:.2} s — guardadas: {total_updated}/{total}",
@@ -242,6 +264,9 @@ fn run_batch_replaygain(db: &mut LibraryDb, all: bool, limit: Option<usize>, job
         println!("Omitidas por error ({}):", errs.len());
         for err in errs.iter().take(5) {
             println!("  - {err}");
+        }
+        if errs.len() > 5 {
+            println!("  ... y {} más", errs.len() - 5);
         }
     }
     Ok(())
@@ -376,19 +401,19 @@ fn main() -> Result<()> {
             json,
         } => {
             let target_path = Path::new(&target);
-            let (label, mood_path) = if target_path.is_file() {
+                let (label, mood_path) = if target_path.is_file() {
                 (target.clone(), target_path.to_path_buf())
             } else {
                 let db = LibraryDb::open(&db_path)?;
                 let results = db.search(&target, 5)?;
-                let track = results
+                let (track, mp) = results
                     .into_iter()
-                    .find(|t| t.mood_path.is_some())
+                    .find_map(|t| t.mood_path.clone().map(|m| (t, PathBuf::from(m))))
                     .with_context(|| format!("no se encontró pista con .mood para \"{target}\""))?;
-                let mp = PathBuf::from(track.mood_path.as_ref().unwrap());
                 (format!("{} — {}", track.artist, track.title), mp)
             };
 
+            let width = width.max(1);
             let mood = Moodbar::from_path(&mood_path)?;
             if json {
                 let compact = mood.downsample(width);
@@ -439,9 +464,33 @@ fn main() -> Result<()> {
             let ordered: Vec<PathBuf> = queue.ordered_items().into_iter().cloned().collect();
 
             let db_opt = if replaygain {
-                LibraryDb::open(&db_path).ok()
+                match LibraryDb::open(&db_path) {
+                    Ok(db) => Some(db),
+                    Err(e) => {
+                        eprintln!("Advertencia: no se pudo abrir DB para ReplayGain ({e})");
+                        None
+                    }
+                }
             } else {
                 None
+            };
+
+            let resolve_item = |path: PathBuf| -> PlayItem {
+                if let Some(db) = db_opt.as_ref() {
+                    let key_path = path.canonicalize().unwrap_or_else(|_| path.clone());
+                    if let Ok(Some(t)) = db.get_track_by_path(&key_path.to_string_lossy()) {
+                        return PlayItem {
+                            path: key_path,
+                            rg_gain_db: t.rg_track_gain_db,
+                            rg_peak: t.rg_track_peak,
+                            is_live: false,
+                            referer: None,
+                            user_agent: None,
+                            duration_hint_ms: Some(t.duration_ms),
+                        };
+                    }
+                }
+                PlayItem::from_path(path)
             };
 
             let engine = EngineHandle::spawn_pipewire();
@@ -451,38 +500,42 @@ fn main() -> Result<()> {
                 engine.send(EngineCommand::SetEqGains(parse_eq(&eq_raw)?))?;
             }
 
-            if replaygain && ordered.len() == 1 {
-                let path = ordered[0].clone();
-                let item = if let Some(db) = db_opt.as_ref()
-                    && let Ok(Some(t)) = db.get_track_by_path(&path.to_string_lossy())
-                {
-                    PlayItem {
-                        path,
-                        rg_gain_db: t.rg_track_gain_db,
-                        rg_peak: t.rg_track_peak,
-                        is_live: false,
-                        referer: None,
-                        user_agent: None,
-                        duration_hint_ms: Some(t.duration_ms),
-                    }
-                } else {
-                    PlayItem::from_path(path)
-                };
-                engine.send(EngineCommand::PlayNow(item))?;
-            } else {
-                engine.send(EngineCommand::Play(ordered))?;
+            let mut cli_items: Vec<PlayItem> = ordered.into_iter().map(resolve_item).collect();
+            let mut next_idx = 0usize;
+            if let Some(first) = cli_items.first().cloned() {
+                next_idx = 1;
+                engine.send(EngineCommand::PlayNow(first))?;
+                if let Some(second) = cli_items.get(next_idx).cloned() {
+                    engine.send(EngineCommand::SetUpcoming(Some(second)))?;
+                }
             }
 
             if let Some(s) = seek_secs {
-                thread::sleep(Duration::from_millis(80));
+                let wait_start = Instant::now();
+                while wait_start.elapsed() < Duration::from_secs(2) {
+                    let st = engine.snapshot();
+                    if st.state == PlaybackState::Playing || st.last_error.is_some() {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(25));
+                }
                 engine.send(EngineCommand::SeekMs(s * 1000))?;
             }
 
             let started = Instant::now();
             let mut last_path: Option<PathBuf> = None;
+            let mut last_transitions = 0u64;
+            let mut had_error: Option<String> = None;
             loop {
                 thread::sleep(Duration::from_millis(200));
                 let snap = engine.snapshot();
+                if snap.auto_transitions > last_transitions {
+                    let delta = (snap.auto_transitions - last_transitions) as usize;
+                    last_transitions = snap.auto_transitions;
+                    next_idx = next_idx.saturating_add(delta);
+                    let upcoming = cli_items.get(next_idx).cloned();
+                    let _ = engine.send(EngineCommand::SetUpcoming(upcoming));
+                }
                 if snap.current_path != last_path {
                     if let Some(p) = &snap.current_path {
                         let rg_info = snap
@@ -501,8 +554,11 @@ fn main() -> Result<()> {
                     }
                     last_path = snap.current_path.clone();
                 }
+                if let Some(err) = snap.last_error.clone() {
+                    had_error = Some(err);
+                }
                 if snap.state == PlaybackState::Stopped
-                    && started.elapsed() > Duration::from_millis(500)
+                    && (had_error.is_some() || started.elapsed() > Duration::from_millis(500))
                 {
                     break;
                 }
@@ -513,7 +569,11 @@ fn main() -> Result<()> {
                     break;
                 }
             }
+            cli_items.clear();
             engine.join();
+            if let Some(err) = had_error {
+                anyhow::bail!("error de reproducción: {err}");
+            }
         }
         Commands::Tui => {
             let db = LibraryDb::open(&db_path)?;

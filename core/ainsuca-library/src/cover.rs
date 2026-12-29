@@ -26,8 +26,10 @@ pub fn extract_cover_bytes(audio_path: &Path, external_cover: Option<&str>) -> O
     }
 
     if let Some(ext_path) = external_cover {
+        const MAX_COVER_BYTES: u64 = 16 * 1024 * 1024;
         let p = Path::new(ext_path);
         if p.is_file()
+            && fs::metadata(p).is_ok_and(|m| m.len() > 0 && m.len() <= MAX_COVER_BYTES)
             && let Ok(bytes) = fs::read(p)
             && !bytes.is_empty()
         {

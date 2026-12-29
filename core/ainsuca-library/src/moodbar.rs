@@ -34,6 +34,17 @@ impl Moodbar {
     }
 
     pub fn from_path(path: &Path) -> Result<Self> {
+        let meta = fs::metadata(path).map_err(|source| LibraryError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        if meta.len() != MOODBAR_BYTES as u64 {
+            return Err(LibraryError::InvalidMoodbar {
+                path: path.to_path_buf(),
+                expected: MOODBAR_BYTES,
+                actual: meta.len() as usize,
+            });
+        }
         let bytes = fs::read(path).map_err(|source| LibraryError::Io {
             path: path.to_path_buf(),
             source,

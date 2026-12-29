@@ -79,7 +79,7 @@ impl PipeWireCatSink {
             ])
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
-            .stderr(Stdio::inherit())
+            .stderr(Stdio::null())
             .spawn()
             .map_err(|e| AudioError::Sink(format!("no se pudo iniciar pw-cat: {e}")))?;
 

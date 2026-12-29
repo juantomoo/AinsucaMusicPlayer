@@ -1,8 +1,10 @@
+use std::sync::OnceLock;
 use iced::widget::svg::{self, Svg};
 use iced::{Color, Length, Theme};
 
 /// Íconos vectoriales nítidos embebidos (cero dependencia de glifos/emojis de fuentes).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(usize)]
 pub enum Icon {
     Home,
     Albums,
@@ -98,7 +100,57 @@ impl Icon {
 }
 
 pub fn icon<'a>(kind: Icon, size: f32, color: Color) -> Svg<'a, Theme> {
-    let handle = svg::Handle::from_memory(kind.markup().as_bytes());
+    static HANDLES: OnceLock<Vec<svg::Handle>> = OnceLock::new();
+    let handles = HANDLES.get_or_init(|| {
+        const ALL: [Icon; 42] = [
+            Icon::Home,
+            Icon::Albums,
+            Icon::Tracks,
+            Icon::Artists,
+            Icon::Radio,
+            Icon::Stream,
+            Icon::Queue,
+            Icon::Eq,
+            Icon::Duplicates,
+            Icon::Settings,
+            Icon::Search,
+            Icon::Play,
+            Icon::Pause,
+            Icon::Prev,
+            Icon::Next,
+            Icon::Shuffle,
+            Icon::Repeat,
+            Icon::RepeatOne,
+            Icon::VolumeHigh,
+            Icon::VolumeMute,
+            Icon::Plus,
+            Icon::PlayNext,
+            Icon::ArrowUp,
+            Icon::ArrowDown,
+            Icon::ArrowLeft,
+            Icon::Close,
+            Icon::Trash,
+            Icon::Undo,
+            Icon::Redo,
+            Icon::Refresh,
+            Icon::Disc,
+            Icon::Lyrics,
+            Icon::Visuals,
+            Icon::Expand,
+            Icon::Info,
+            Icon::Edit,
+            Icon::Check,
+            Icon::Download,
+            Icon::ListPlus,
+            Icon::Sparkles,
+            Icon::Import,
+            Icon::Export,
+        ];
+        ALL.iter()
+            .map(|ic| svg::Handle::from_memory(ic.markup().as_bytes()))
+            .collect()
+    });
+    let handle = handles[kind as usize].clone();
     Svg::new(handle)
         .width(Length::Fixed(size))
         .height(Length::Fixed(size))

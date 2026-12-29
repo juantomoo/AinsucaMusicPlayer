@@ -114,14 +114,14 @@ impl<Message> Program<Message> for ObsidianBackdrop {
             return vec![frame.into_geometry()];
         }
 
-        // 48 capas finas con caída cuadrática: difuminado continuo sin anillos discretos.
+        // 24 capas finas con caída cuadrática: difuminado suave con bajo costo de GPU.
         let amber_c = Point::new(w * 0.24, h * 0.12);
         let amber_r = w.max(h) * 0.56;
-        let layers = 48usize;
+        let layers = 24usize;
         for step in (1..=layers).rev() {
             let t = step as f32 / layers as f32;
             let falloff = (1.0 - t) * (1.0 - t);
-            let alpha = 0.0036 * st.halo_intensity * (0.35 + falloff * 1.45);
+            let alpha = 0.0068 * st.halo_intensity * (0.35 + falloff * 1.45);
             frame.fill(
                 &Path::circle(amber_c, amber_r * t),
                 Color {
@@ -133,10 +133,10 @@ impl<Message> Program<Message> for ObsidianBackdrop {
 
         let violet_c = Point::new(w * 0.84, h * 0.86);
         let violet_r = w.max(h) * 0.50;
-        for step in (1..=40).rev() {
-            let t = step as f32 / 40.0;
+        for step in (1..=20).rev() {
+            let t = step as f32 / 20.0;
             let falloff = (1.0 - t) * (1.0 - t);
-            let alpha = 0.0026 * st.halo_intensity * (0.30 + falloff * 1.40);
+            let alpha = 0.0050 * st.halo_intensity * (0.30 + falloff * 1.40);
             frame.fill(
                 &Path::circle(violet_c, violet_r * t),
                 Color {
@@ -181,11 +181,15 @@ impl<'a, Message> Program<Message> for AudioVisualizer<'a> {
         // Orbe armónico central que respira con la energía real de la pista.
         let base_r = w.min(h) * 0.22;
         let ring_r = base_r * (1.0 + peak * 0.34);
-        for step in (1..=18).rev() {
-            let t = step as f32 / 18.0;
+        let ac = theme::accent();
+        for step in (1..=14).rev() {
+            let t = step as f32 / 14.0;
             frame.fill(
                 &Path::circle(center, ring_r * (0.7 + t * 0.9)),
-                Color::from_rgba(0.961, 0.620, 0.043, 0.009 * (1.1 - t * 0.85) * (0.4 + peak)),
+                Color {
+                    a: 0.011 * (1.1 - t * 0.85) * (0.4 + peak),
+                    ..ac
+                },
             );
         }
 
@@ -211,9 +215,9 @@ impl<'a, Message> Program<Message> for AudioVisualizer<'a> {
             let p2 = Point::new(center.x + angle.cos() * outer, center.y + angle.sin() * outer);
             let mix = bar_idx as f32 / SPECTRUM_BARS as f32;
             let color = Color::from_rgba(
-                0.961 * (1.0 - mix) + 0.204 * mix,
-                0.620 * (1.0 - mix) + 0.827 * mix,
-                0.043 * (1.0 - mix) + 0.600 * mix,
+                ac.r * (1.0 - mix) + 0.204 * mix,
+                ac.g * (1.0 - mix) + 0.827 * mix,
+                ac.b * (1.0 - mix) + 0.600 * mix,
                 0.45 + mag * 0.55,
             );
             frame.stroke(
@@ -241,9 +245,9 @@ impl<'a, Message> Program<Message> for AudioVisualizer<'a> {
             let x = start_x + i as f32 * step + (step - bar_w) * 0.5;
             let mix = i as f32 / SPECTRUM_BARS as f32;
             let c = Color::from_rgba(
-                0.961 * (1.0 - mix) + 0.204 * mix,
-                0.620 * (1.0 - mix) + 0.827 * mix,
-                0.043 * (1.0 - mix) + 0.600 * mix,
+                ac.r * (1.0 - mix) + 0.204 * mix,
+                ac.g * (1.0 - mix) + 0.827 * mix,
+                ac.b * (1.0 - mix) + 0.600 * mix,
                 0.40 + mag * 0.55,
             );
             frame.fill(
@@ -369,8 +373,12 @@ impl<'a, Message> Program<Message> for MoodbarSeekBar<'a, Message> {
                 let bar_h = (h * (0.20 + wave * 0.72)).clamp(3.0, h - 2.0);
                 let x = i as f32 * step + (step - bar_w) * 0.5;
                 let y = (h - bar_h) * 0.5;
+                let ac = theme::accent();
                 let color = if i % 2 == 0 {
-                    Color::from_rgba(0.961, 0.620, 0.043, 0.35 + wave * 0.60)
+                    Color {
+                        a: 0.35 + wave * 0.60,
+                        ..ac
+                    }
                 } else {
                     Color::from_rgba(0.204, 0.827, 0.600, 0.30 + wave * 0.55)
                 };

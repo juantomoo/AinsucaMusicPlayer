@@ -160,12 +160,12 @@ impl EngineHandle {
         let worker = thread::Builder::new()
             .name("ainsuca-audio".into())
             .spawn(move || run_engine(rx, snap_clone, sink_factory))
-            .expect("no se pudo crear el hilo de audio");
+            .ok();
 
         Self {
             tx,
             snapshot,
-            worker: Some(worker),
+            worker,
         }
     }
 
@@ -174,7 +174,10 @@ impl EngineHandle {
     }
 
     pub fn snapshot(&self) -> PlaybackSnapshot {
-        self.snapshot.lock().unwrap().clone()
+        self.snapshot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     pub fn join(mut self) {
@@ -310,7 +313,7 @@ fn run_engine<F>(
                        transitions: u64,
                        eos: u64,
                        err: &Option<String>| {
-        let mut guard = snap.lock().unwrap();
+        let mut guard = snap.lock().unwrap_or_else(|e| e.into_inner());
         guard.state = state;
         guard.volume = vol;
         guard.replaygain_enabled = rg_on;
@@ -526,12 +529,18 @@ fn run_engine<F>(
                     if let Some(deck) = active_deck.as_mut() {
                         match &mut deck.reader {
                             MediaReader::Local(d) => {
-                                let _ = d.seek_to_ms(ms);
+                                if let Err(e) = d.seek_to_ms(ms) {
+                                    last_error = Some(e.to_string());
+                                }
                             }
                             MediaReader::Stream(_) if !deck.item.is_live => {
                                 let item = deck.item.clone();
-                                if let Ok(new_deck) = open_deck(item, ms) {
-                                    active_deck = Some(new_deck);
+                                match open_deck(item, ms) {
+                                    Ok(new_deck) => {
+                                        active_deck = Some(new_deck);
+                                        last_error = None;
+                                    }
+                                    Err(e) => last_error = Some(e.to_string()),
                                 }
                             }
                             MediaReader::Stream(_) => {}
@@ -550,7 +559,11 @@ fn run_engine<F>(
                     }
                 }
                 EngineCommand::SetVolume(v) => {
-                    volume = v.clamp(0.0, 2.0);
+                    volume = if v.is_finite() {
+                        v.clamp(0.0, 2.0)
+                    } else {
+                        volume
+                    };
                     update_snap(
                         &snapshot,
                         state,
@@ -597,7 +610,13 @@ fn run_engine<F>(
                 EngineCommand::Next => {
                     active_deck = standby_deck.take().or_else(|| {
                         let next = upcoming_hint.take().or_else(|| playlist.pop_front())?;
-                        open_deck(next, 0).ok()
+                        match open_deck(next, 0) {
+                            Ok(d) => Some(d),
+                            Err(e) => {
+                                last_error = Some(e.to_string());
+                                None
+                            }
+                        }
                     });
                     if let Some(deck) = &active_deck {
                         if ensure_sink(
@@ -690,34 +709,69 @@ fn run_engine<F>(
                     chunk.sample_rate,
                 );
                 if let Some(s) = sink.as_mut()
-                    && s.write_f32(&chunk.samples).is_err()
+                    && let Err(e) = s.write_f32(&chunk.samples)
                 {
                     state = PlaybackState::Stopped;
                     active_deck = None;
                     sink = None;
-                    last_error = Some("error escribiendo en la salida de audio".into());
+                    last_error = Some(e.to_string());
                 }
                 {
-                    let mut guard = snapshot.lock().unwrap();
+                    let mut guard = snapshot.lock().unwrap_or_else(|e| e.into_inner());
                     guard.visualizer = viz;
+                    guard.state = state;
+                    guard.volume = volume;
+                    guard.replaygain_enabled = replaygain_enabled;
+                    guard.preamp_db = preamp_db;
+                    guard.auto_transitions = auto_transitions;
+                    guard.eos_events = eos_events;
+                    guard.last_error = last_error.clone();
+                    if let Some(d) = &active_deck {
+                        guard.current_path = Some(d.item.path.clone());
+                        guard.position_ms = d.reader.position_ms();
+                        guard.duration_ms = d.reader.duration_ms().or(d.item.duration_hint_ms);
+                        guard.sample_rate = d.reader.sample_rate();
+                        guard.channels = d.reader.channels();
+                        guard.is_live = d.item.is_live;
+                        guard.is_remote = d.item.is_remote();
+                        guard.applied_rg_db = if replaygain_enabled && !d.item.is_remote() {
+                            d.item.rg_gain_db
+                        } else {
+                            None
+                        };
+                    } else {
+                        guard.current_path = None;
+                        guard.position_ms = 0;
+                        guard.duration_ms = None;
+                        guard.is_live = false;
+                        guard.is_remote = false;
+                        guard.applied_rg_db = None;
+                    }
                 }
-                update_snap(
-                    &snapshot,
-                    state,
-                    &active_deck,
-                    volume,
-                    replaygain_enabled,
-                    preamp_db,
-                    auto_transitions,
-                    eos_events,
-                    &last_error,
-                );
             }
-            Ok(None) | Err(_) => {
-                let next_deck = standby_deck.take().or_else(|| {
-                    let next = upcoming_hint.take().or_else(|| playlist.pop_front())?;
-                    open_deck(next, 0).ok()
-                });
+            res @ (Ok(None) | Err(_)) => {
+                let was_remote = active_deck
+                    .as_ref()
+                    .is_some_and(|d| d.item.is_remote());
+                if let Err(e) = res {
+                    last_error = Some(e.to_string());
+                }
+                // No saltar automáticamente de Radio/Streaming a la vieja cola local al terminar o fallar.
+                let next_deck = if was_remote {
+                    standby_deck = None;
+                    None
+                } else {
+                    standby_deck.take().or_else(|| {
+                        let next = upcoming_hint.take().or_else(|| playlist.pop_front())?;
+                        match open_deck(next, 0) {
+                            Ok(d) => Some(d),
+                            Err(e) => {
+                                last_error = Some(e.to_string());
+                                None
+                            }
+                        }
+                    })
+                };
                 if let Some(nd) = next_deck {
                     if ensure_sink(
                         &mut sink,

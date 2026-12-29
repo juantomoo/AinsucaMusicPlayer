@@ -116,16 +116,37 @@ fn parse_lrc_timestamp(tag: &str) -> Option<u64> {
     Some(mins * 60_000 + (secs * 1000.0).round() as u64)
 }
 
+fn is_metadata_paren(content: &str) -> bool {
+    let low = content.to_lowercase();
+    const TAGS: &[&str] = &[
+        "feat", "ft.", "remaster", "live", "edit", "version", "mix", "mono", "stereo", "bonus",
+        "deluxe", "acoustic", "official", "audio", "video", "lyrics", "lyric", "hd", "4k",
+        "explicit", "clean", "radio", "album", "original", "demo",
+    ];
+    if TAGS.iter().any(|t| low.contains(t)) {
+        return true;
+    }
+    let digits_only = low.trim();
+    digits_only.len() == 4 && digits_only.chars().all(|c| c.is_ascii_digit())
+}
+
 fn clean_term(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
-    let mut depth = 0usize;
-    for ch in s.chars() {
-        match ch {
-            '(' | '[' => depth += 1,
-            ')' | ']' => depth = depth.saturating_sub(1),
-            _ if depth == 0 => out.push(ch),
-            _ => {}
+    let chars: Vec<char> = s.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '(' || chars[i] == '[' {
+            let close = if chars[i] == '(' { ')' } else { ']' };
+            if let Some(rel_end) = chars[i + 1..].iter().position(|&c| c == close) {
+                let inner: String = chars[i + 1..i + 1 + rel_end].iter().collect();
+                if is_metadata_paren(&inner) {
+                    i += rel_end + 2;
+                    continue;
+                }
+            }
         }
+        out.push(chars[i]);
+        i += 1;
     }
     out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
@@ -169,6 +190,15 @@ fn record_to_result(rec: LrcLibRecord) -> LyricsResult {
 
 /// Busca letras en LRCLIB siguiendo la estrategia en cascada (solo si `artist` y `title` son fiables).
 pub fn fetch_lrclib_lyrics(title: &str, artist: &str) -> Result<LyricsResult> {
+    fetch_lrclib_lyrics_with_duration(title, artist, None)
+}
+
+/// Igual que `fetch_lrclib_lyrics`, priorizando coincidencias cercanas a `duration_secs`.
+pub fn fetch_lrclib_lyrics_with_duration(
+    title: &str,
+    artist: &str,
+    duration_secs: Option<u64>,
+) -> Result<LyricsResult> {
     let clean_title = clean_term(title);
     let clean_artist = clean_term(artist);
 
@@ -191,7 +221,7 @@ pub fn fetch_lrclib_lyrics(title: &str, artist: &str) -> Result<LyricsResult> {
             url_encode(&clean_artist)
         );
         if let Ok(list) = get_json::<Vec<LrcLibRecord>>(&search_fields)
-            && let Some(best) = pick_best(list, &clean_artist)
+            && let Some(best) = pick_best(list, &clean_artist, duration_secs)
         {
             return Ok(record_to_result(best));
         }
@@ -201,7 +231,7 @@ pub fn fetch_lrclib_lyrics(title: &str, artist: &str) -> Result<LyricsResult> {
             url_encode(&format!("{clean_artist} {clean_title}"))
         );
         if let Ok(list) = get_json::<Vec<LrcLibRecord>>(&search_q)
-            && let Some(best) = pick_best(list, &clean_artist)
+            && let Some(best) = pick_best(list, &clean_artist, duration_secs)
         {
             return Ok(record_to_result(best));
         }
@@ -213,7 +243,7 @@ pub fn fetch_lrclib_lyrics(title: &str, artist: &str) -> Result<LyricsResult> {
             url_encode(&clean_title)
         );
         if let Ok(list) = get_json::<Vec<LrcLibRecord>>(&search_title)
-            && let Some(best) = pick_best(list, &clean_artist)
+            && let Some(best) = pick_best(list, &clean_artist, duration_secs)
         {
             return Ok(record_to_result(best));
         }
@@ -240,7 +270,11 @@ pub fn fetch_lrclib_candidates(query: &str) -> Result<Vec<LyricsResult>> {
     Ok(results)
 }
 
-fn pick_best(list: Vec<LrcLibRecord>, wanted_artist: &str) -> Option<LrcLibRecord> {
+fn pick_best(
+    list: Vec<LrcLibRecord>,
+    wanted_artist: &str,
+    duration_secs: Option<u64>,
+) -> Option<LrcLibRecord> {
     let wanted = wanted_artist.to_lowercase();
     let mut scored: Vec<(u8, LrcLibRecord)> = list
         .into_iter()
@@ -258,7 +292,20 @@ fn pick_best(list: Vec<LrcLibRecord>, wanted_artist: &str) -> Option<LrcLibRecor
                         al.contains(&wanted) || wanted.contains(&al)
                     })
                     .unwrap_or(false);
-            let score = (art_match as u8) * 2 + (has_sync as u8);
+            let dur_bonus = match (duration_secs, r.duration) {
+                (Some(target), Some(cand)) if cand.is_finite() && cand > 0.0 => {
+                    let diff = (cand.round() as u64).abs_diff(target);
+                    if diff <= 3 {
+                        3
+                    } else if diff <= 10 {
+                        1
+                    } else {
+                        0
+                    }
+                }
+                _ => 0,
+            };
+            let score = (art_match as u8) * 4 + dur_bonus + (has_sync as u8) * 2;
             (score, r)
         })
         .collect();

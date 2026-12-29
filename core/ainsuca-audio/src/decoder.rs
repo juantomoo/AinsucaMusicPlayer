@@ -137,18 +137,31 @@ impl TrackDecoder {
             )
             .map_err(|e| AudioError::Decode(format!("error al buscar posición: {e}")))?;
         self.decoder.reset();
-        self.frames_decoded = (target_ms * self.info.sample_rate as u64) / 1000;
-        let _ = seeked;
+        let actual_ms = self
+            .format
+            .default_track(TrackType::Audio)
+            .and_then(|t| t.time_base)
+            .and_then(|tb| tb.calc_time(seeked.actual_ts))
+            .map(|t| t.as_millis().max(0) as u64)
+            .unwrap_or(target_ms);
+        self.frames_decoded = (actual_ms * self.info.sample_rate as u64) / 1000;
         Ok(())
     }
 
     /// Devuelve el siguiente bloque PCM `f32` entrelazado, o `Ok(None)` al llegar al EOF.
     pub fn next_chunk(&mut self) -> Result<Option<DecodedChunk>> {
+        const MAX_CONSECUTIVE_ERRS: u32 = 128;
+        let mut consecutive_errs = 0u32;
+        let mut consecutive_resets = 0u32;
         loop {
             let packet = match self.format.next_packet() {
                 Ok(Some(pkt)) => pkt,
                 Ok(None) => return Ok(None),
                 Err(SymphoniaError::ResetRequired) => {
+                    consecutive_resets += 1;
+                    if consecutive_resets > MAX_CONSECUTIVE_ERRS {
+                        return Err(AudioError::Decode("demasiados reinicios de flujo".into()));
+                    }
                     self.decoder.reset();
                     continue;
                 }
@@ -165,9 +178,29 @@ impl TrackDecoder {
             }
 
             let decoded = match self.decoder.decode(&packet) {
-                Ok(buf) => buf,
-                Err(SymphoniaError::DecodeError(_)) => continue,
-                Err(SymphoniaError::IoError(_)) => continue,
+                Ok(buf) => {
+                    consecutive_errs = 0;
+                    consecutive_resets = 0;
+                    buf
+                }
+                Err(SymphoniaError::DecodeError(msg)) => {
+                    consecutive_errs += 1;
+                    if consecutive_errs > MAX_CONSECUTIVE_ERRS {
+                        return Err(AudioError::Decode(format!(
+                            "archivo corrupto o ilegible: {msg}"
+                        )));
+                    }
+                    continue;
+                }
+                Err(SymphoniaError::IoError(err)) => {
+                    consecutive_errs += 1;
+                    if consecutive_errs > MAX_CONSECUTIVE_ERRS {
+                        return Err(AudioError::Decode(format!(
+                            "errores de lectura repetidos: {err}"
+                        )));
+                    }
+                    continue;
+                }
                 Err(err) => return Err(AudioError::Decode(err.to_string())),
             };
 

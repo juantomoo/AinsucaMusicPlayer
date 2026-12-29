@@ -1,3 +1,5 @@
+use std::collections::VecDeque;
+
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -37,9 +39,9 @@ pub struct PlayQueue<T: Clone> {
     cursor: Option<usize>,
     shuffle: bool,
     repeat: RepeatMode,
-    history: Vec<T>,
+    history: VecDeque<T>,
     max_history: usize,
-    undo_stack: Vec<Snapshot<T>>,
+    undo_stack: VecDeque<Snapshot<T>>,
     redo_stack: Vec<Snapshot<T>>,
     max_undo: usize,
     rng_state: u64,
@@ -59,13 +61,21 @@ impl<T: Clone> PlayQueue<T> {
             cursor: None,
             shuffle: false,
             repeat: RepeatMode::Off,
-            history: Vec::new(),
+            history: VecDeque::new(),
             max_history: 200,
-            undo_stack: Vec::new(),
+            undo_stack: VecDeque::new(),
             redo_stack: Vec::new(),
             max_undo: 50,
             rng_state: if seed == 0 { 0x9E37_79B9_7F4A_7C15 } else { seed },
         }
+    }
+
+    pub fn with_random_seed() -> Self {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0xA1E5_0CA1_2026_0001);
+        Self::new(nanos ^ 0x9E37_79B9_7F4A_7C15)
     }
 
     fn next_u64(&mut self) -> u64 {
@@ -87,9 +97,9 @@ impl<T: Clone> PlayQueue<T> {
             repeat: self.repeat,
         };
         if self.undo_stack.len() >= self.max_undo {
-            self.undo_stack.remove(0);
+            self.undo_stack.pop_front();
         }
-        self.undo_stack.push(snap);
+        self.undo_stack.push_back(snap);
         self.redo_stack.clear();
     }
 
@@ -102,7 +112,7 @@ impl<T: Clone> PlayQueue<T> {
     }
 
     pub fn undo(&mut self) -> bool {
-        let Some(prev) = self.undo_stack.pop() else {
+        let Some(prev) = self.undo_stack.pop_back() else {
             return false;
         };
         let current = Snapshot {
@@ -128,7 +138,7 @@ impl<T: Clone> PlayQueue<T> {
             shuffle: self.shuffle,
             repeat: self.repeat,
         };
-        self.undo_stack.push(current);
+        self.undo_stack.push_back(current);
         self.apply_snapshot(next);
         true
     }
@@ -159,8 +169,8 @@ impl<T: Clone> PlayQueue<T> {
         self.items.get(item_idx)
     }
 
-    pub fn history(&self) -> &[T] {
-        &self.history
+    pub fn history(&self) -> Vec<&T> {
+        self.history.iter().collect()
     }
 
     pub fn ordered_items(&self) -> Vec<&T> {
@@ -267,7 +277,16 @@ impl<T: Clone> PlayQueue<T> {
             });
         }
         self.cursor = Some(pos);
-        Ok(self.current().expect("posición válida"))
+        self.current().ok_or(QueueError::IndexOutOfRange {
+            index: pos,
+            len: self.order.len(),
+        })
+    }
+
+    /// Reaplica la mezcla Fisher-Yates preservando la pista actual (útil tras `clear()` + `extend()`).
+    pub fn reshuffle(&mut self) {
+        self.shuffle = false;
+        self.set_shuffle(true);
     }
 
     pub fn set_shuffle(&mut self, enabled: bool) {
@@ -318,16 +337,13 @@ impl<T: Clone> PlayQueue<T> {
 
     fn record_history(&mut self, item: T) {
         if self.history.len() >= self.max_history {
-            self.history.remove(0);
+            self.history.pop_front();
         }
-        self.history.push(item);
+        self.history.push_back(item);
     }
 
     pub fn advance(&mut self) -> Option<&T> {
         let pos = self.cursor?;
-        if let Some(cur) = self.current().cloned() {
-            self.record_history(cur);
-        }
         let next_pos = match self.repeat {
             RepeatMode::One => pos,
             RepeatMode::Off => {
@@ -339,6 +355,9 @@ impl<T: Clone> PlayQueue<T> {
             }
             RepeatMode::All => (pos + 1) % self.order.len(),
         };
+        if let Some(cur) = self.current().cloned() {
+            self.record_history(cur);
+        }
         self.cursor = Some(next_pos);
         self.current()
     }
@@ -389,7 +408,7 @@ mod tests {
         assert_eq!(q.ordered_items(), vec![&1, &99, &2, &3]);
 
         assert_eq!(q.advance(), Some(&99));
-        assert_eq!(q.history(), &[1]);
+        assert_eq!(q.history(), vec![&1]);
 
         q.set_repeat_mode(RepeatMode::One);
         assert_eq!(q.peek_next(), Some(&99));

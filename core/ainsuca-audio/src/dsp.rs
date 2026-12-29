@@ -31,13 +31,20 @@ pub fn compute_replaygain_multiplier(
     preamp_db: f64,
     prevent_clipping: bool,
 ) -> f32 {
+    if !gain_db.is_finite() || !preamp_db.is_finite() {
+        return 1.0;
+    }
     let mut mult = 10.0_f64.powf((gain_db + preamp_db) / 20.0);
     if prevent_clipping
         && let Some(peak) = peak_linear
+        && peak.is_finite()
         && peak > 0.0
         && mult * peak > 1.0
     {
         mult = 1.0 / peak;
+    }
+    if !mult.is_finite() {
+        return 1.0;
     }
     mult.clamp(0.0, 4.0) as f32
 }
@@ -58,7 +65,7 @@ pub fn measure_file_loudness(path: &Path) -> Result<LoudnessReport> {
     let mut total_frames: u64 = 0;
     while let Some(chunk) = decoder.next_chunk()? {
         let ch = chunk.channels as usize;
-        if ch == 0 {
+        if ch == 0 || chunk.channels != channels || chunk.sample_rate != sample_rate {
             continue;
         }
         total_frames += (chunk.samples.len() / ch) as u64;
@@ -184,7 +191,11 @@ impl GraphicEq {
 
     pub fn set_gains(&mut self, gains_db: [f32; EQ_BAND_COUNT]) {
         for (dst, src) in self.gains_db.iter_mut().zip(gains_db.iter()) {
-            *dst = src.clamp(-12.0, 12.0);
+            *dst = if src.is_finite() {
+                src.clamp(-12.0, 12.0)
+            } else {
+                0.0
+            };
         }
         self.recompute();
     }
@@ -218,9 +229,12 @@ impl GraphicEq {
             return;
         }
 
-        for frame in samples.chunks_exact_mut(ch) {
+        for frame in samples.chunks_mut(ch) {
             for (c_idx, sample) in frame.iter_mut().enumerate() {
                 let mut x = *sample as f64 * gain as f64;
+                if !x.is_finite() {
+                    x = 0.0;
+                }
                 for band in 0..EQ_BAND_COUNT {
                     if self.gains_db[band].abs() <= 0.05 {
                         continue;
@@ -235,7 +249,13 @@ impl GraphicEq {
 
 #[inline]
 fn soft_limit(x: f32) -> f32 {
-    if x > 1.0 || x < -1.0 { x.tanh() } else { x }
+    if !x.is_finite() {
+        0.0
+    } else if x > 1.0 || x < -1.0 {
+        x.tanh()
+    } else {
+        x
+    }
 }
 
 #[cfg(test)]

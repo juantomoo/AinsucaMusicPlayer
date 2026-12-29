@@ -283,7 +283,14 @@ pub fn scan_directory(db: &mut LibraryDb, root: &Path, prune_missing: bool) -> R
         let parent = path.parent().unwrap_or(root);
         let dir_index = dir_cache
             .entry(parent.to_path_buf())
-            .or_insert_with(|| build_dir_index(parent, parent == root));
+            .or_insert_with(|| {
+                // Solo ignora imágenes en la raíz cuando hay subdirectorios (evita perder cover.jpg al escanear un álbum suelto).
+                let has_subdirs = parent == root
+                    && fs::read_dir(root)
+                        .ok()
+                        .is_some_and(|it| it.flatten().any(|e| e.path().is_dir()));
+                build_dir_index(parent, has_subdirs)
+            });
 
         let track = extract_track_input(path, file_size, mtime_secs, dir_index);
         pending_batch.push(track);
@@ -298,10 +305,9 @@ pub fn scan_directory(db: &mut LibraryDb, root: &Path, prune_missing: bool) -> R
     }
 
     if prune_missing {
-        let root_prefix = root.to_string_lossy();
         let stale: Vec<String> = existing_fp
             .keys()
-            .filter(|p| p.starts_with(root_prefix.as_ref()) && !seen_paths.contains(*p))
+            .filter(|p| Path::new(p.as_str()).starts_with(root) && !seen_paths.contains(*p))
             .cloned()
             .collect();
         if !stale.is_empty() {

@@ -33,23 +33,54 @@ pub fn export_playlist_m3u8(path: &Path, name: &str, tracks: &[Track]) -> Result
             source,
         })?;
     }
+    let clean_name: String = name
+        .chars()
+        .filter(|&c| c != '\r' && c != '\n')
+        .collect();
     let mut out = String::with_capacity(tracks.len() * 120 + 64);
     out.push_str("#EXTM3U\n");
-    out.push_str(&format!("#PLAYLIST:{name}\n"));
+    out.push_str(&format!("#PLAYLIST:{clean_name}\n"));
     for t in tracks {
         let secs = (t.duration_ms / 1000) as i64;
-        out.push_str(&format!("#EXTINF:{secs},{} - {}\n", t.artist, t.title));
+        let a: String = t.artist.chars().filter(|&c| c != '\r' && c != '\n').collect();
+        let ti: String = t.title.chars().filter(|&c| c != '\r' && c != '\n').collect();
+        out.push_str(&format!("#EXTINF:{secs},{a} - {ti}\n"));
         out.push_str(&t.path);
         out.push('\n');
     }
-    fs::write(path, out).map_err(|source| LibraryError::Io {
-        path: path.to_path_buf(),
+    let tmp = path.with_extension(format!(
+        "{}.tmp",
+        path.extension().and_then(|s| s.to_str()).unwrap_or("m3u8")
+    ));
+    fs::write(&tmp, out).map_err(|source| LibraryError::Io {
+        path: tmp.clone(),
         source,
+    })?;
+    fs::rename(&tmp, path).map_err(|source| {
+        let _ = fs::remove_file(&tmp);
+        LibraryError::Io {
+            path: path.to_path_buf(),
+            source,
+        }
     })
 }
 
 /// Importa una playlist `.m3u`, `.m3u8` o `.pls` emparejando cada entrada con pistas en `library`.
 pub fn import_playlist_file(path: &Path, library: &[Track]) -> Result<ImportedPlaylist> {
+    const MAX_PLAYLIST_BYTES: u64 = 10 * 1024 * 1024;
+    let meta = fs::metadata(path).map_err(|source| LibraryError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    if meta.len() > MAX_PLAYLIST_BYTES {
+        return Err(LibraryError::Io {
+            path: path.to_path_buf(),
+            source: std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "el archivo de playlist excede 10 MiB",
+            ),
+        });
+    }
     let raw = fs::read_to_string(path).map_err(|source| LibraryError::Io {
         path: path.to_path_buf(),
         source,
@@ -83,6 +114,8 @@ pub fn import_playlist_file(path: &Path, library: &[Track]) -> Result<ImportedPl
     let mut entries: Vec<String> = Vec::new();
     let mut extinf_hints: Vec<Option<(String, String)>> = Vec::new();
     let mut pending_hint: Option<(String, String)> = None;
+    let mut pls_files: Vec<(usize, String)> = Vec::new();
+    let mut pls_titles: HashMap<usize, (String, String)> = HashMap::new();
 
     for line in raw.lines() {
         let trimmed = line.trim().trim_start_matches('\u{feff}');
@@ -91,15 +124,16 @@ pub fn import_playlist_file(path: &Path, library: &[Track]) -> Result<ImportedPl
         }
         if is_pls {
             if let Some(rest) = trimmed.strip_prefix("Title")
-                && let Some((_, val)) = rest.split_once('=')
+                && let Some((idx_s, val)) = rest.split_once('=')
+                && let Ok(idx) = idx_s.trim().parse::<usize>()
                 && let Some((a, t)) = val.split_once(" - ")
             {
-                pending_hint = Some((a.trim().to_string(), t.trim().to_string()));
+                pls_titles.insert(idx, (a.trim().to_string(), t.trim().to_string()));
             } else if let Some(rest) = trimmed.strip_prefix("File")
-                && let Some((_, val)) = rest.split_once('=')
+                && let Some((idx_s, val)) = rest.split_once('=')
+                && let Ok(idx) = idx_s.trim().parse::<usize>()
             {
-                entries.push(val.trim().to_string());
-                extinf_hints.push(pending_hint.take());
+                pls_files.push((idx, val.trim().to_string()));
             }
             continue;
         }
@@ -124,6 +158,14 @@ pub fn import_playlist_file(path: &Path, library: &[Track]) -> Result<ImportedPl
         }
         entries.push(trimmed.to_string());
         extinf_hints.push(pending_hint.take());
+    }
+
+    if is_pls {
+        pls_files.sort_by_key(|(idx, _)| *idx);
+        for (idx, file) in pls_files {
+            entries.push(file);
+            extinf_hints.push(pls_titles.remove(&idx));
+        }
     }
 
     let mut track_ids = Vec::new();

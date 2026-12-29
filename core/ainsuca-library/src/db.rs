@@ -126,10 +126,23 @@ impl LibraryDb {
     }
 
     fn init(conn: Connection) -> Result<Self> {
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.execute_batch(SCHEMA_SQL)?;
+        // Deduplica entradas heredadas antes de asegurar unicidad `(playlist_id, track_id)`.
+        let _ = conn.execute(
+            "DELETE FROM playlist_tracks WHERE rowid NOT IN (\
+                SELECT MIN(rowid) FROM playlist_tracks GROUP BY playlist_id, track_id\
+             )",
+            [],
+        );
+        let _ = conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_playlist_tracks_unique \
+             ON playlist_tracks(playlist_id, track_id)",
+            [],
+        );
         Ok(Self { conn })
     }
 
@@ -396,6 +409,21 @@ impl LibraryDb {
         Ok(())
     }
 
+    pub fn set_settings_batch(&mut self, pairs: &[(&str, String)]) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        {
+            let mut stmt = tx.prepare_cached(
+                "INSERT INTO app_settings (key, value) VALUES (?1, ?2) \
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            )?;
+            for (k, v) in pairs {
+                stmt.execute(params![k, v])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn get_all_settings(&self) -> Result<HashMap<String, String>> {
         let mut stmt = self.conn.prepare("SELECT key, value FROM app_settings")?;
         let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
@@ -615,17 +643,19 @@ impl LibraryDb {
         Ok(())
     }
 
-    pub fn add_track_to_playlist(&self, playlist_id: i64, track_id: i64) -> Result<()> {
-        let next_pos: i64 = self.conn.query_row(
+    pub fn add_track_to_playlist(&mut self, playlist_id: i64, track_id: i64) -> Result<bool> {
+        let tx = self.conn.transaction()?;
+        let next_pos: i64 = tx.query_row(
             "SELECT COALESCE(MAX(position) + 1, 0) FROM playlist_tracks WHERE playlist_id = ?1",
             params![playlist_id],
             |r| r.get(0),
         )?;
-        self.conn.execute(
-            "INSERT INTO playlist_tracks (playlist_id, position, track_id) VALUES (?1, ?2, ?3)",
+        let inserted = tx.execute(
+            "INSERT OR IGNORE INTO playlist_tracks (playlist_id, position, track_id) VALUES (?1, ?2, ?3)",
             params![playlist_id, next_pos, track_id],
         )?;
-        Ok(())
+        tx.commit()?;
+        Ok(inserted > 0)
     }
 
     pub fn add_tracks_to_playlist(&mut self, playlist_id: i64, track_ids: &[i64]) -> Result<usize> {
@@ -638,12 +668,13 @@ impl LibraryDb {
         let mut added = 0usize;
         {
             let mut stmt = tx.prepare_cached(
-                "INSERT INTO playlist_tracks (playlist_id, position, track_id) VALUES (?1, ?2, ?3)",
+                "INSERT OR IGNORE INTO playlist_tracks (playlist_id, position, track_id) VALUES (?1, ?2, ?3)",
             )?;
             for &tid in track_ids {
-                stmt.execute(params![playlist_id, next_pos, tid])?;
-                next_pos += 1;
-                added += 1;
+                if stmt.execute(params![playlist_id, next_pos, tid])? > 0 {
+                    next_pos += 1;
+                    added += 1;
+                }
             }
         }
         tx.commit()?;
@@ -658,10 +689,13 @@ impl LibraryDb {
         )?;
         {
             let mut stmt = tx.prepare_cached(
-                "INSERT INTO playlist_tracks (playlist_id, position, track_id) VALUES (?1, ?2, ?3)",
+                "INSERT OR IGNORE INTO playlist_tracks (playlist_id, position, track_id) VALUES (?1, ?2, ?3)",
             )?;
-            for (i, &tid) in track_ids.iter().enumerate() {
-                stmt.execute(params![playlist_id, i as i64, tid])?;
+            let mut pos = 0i64;
+            for &tid in track_ids {
+                if stmt.execute(params![playlist_id, pos, tid])? > 0 {
+                    pos += 1;
+                }
             }
         }
         tx.commit()?;

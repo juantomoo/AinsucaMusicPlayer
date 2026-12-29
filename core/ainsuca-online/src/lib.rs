@@ -5,10 +5,10 @@ pub mod musicmp3;
 pub mod radio;
 pub mod streaming;
 
-pub use http::{OnlineError, Result, download_bytes, download_file_with_headers};
+pub use http::{OnlineError, Result, download_bytes, download_file_with_headers, is_http_url};
 pub use lyrics::{
-    LyricCue, LyricsResult, fetch_lrclib_candidates, fetch_lrclib_lyrics, format_lrc,
-    lyrics_from_raw_text, parse_lrc,
+    LyricCue, LyricsResult, fetch_lrclib_candidates, fetch_lrclib_lyrics,
+    fetch_lrclib_lyrics_with_duration, format_lrc, lyrics_from_raw_text, parse_lrc,
 };
 pub use metadata::{
     DiscoverySuggestions, RichMediaInfo, SuggestedAlbum, SuggestedArtist, SuggestedTrack,

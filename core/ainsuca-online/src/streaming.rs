@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::http::{Result, decode_html_entities, get_json, url_encode};
+use crate::http::{Result, decode_html_entities, get_json, is_http_url, url_encode};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StreamingSource {
@@ -214,7 +214,7 @@ pub fn fetch_hearthis_tracks(query: Option<&str>, limit: usize) -> Result<Vec<St
     let items = list
         .into_iter()
         .filter_map(|t| {
-            let stream_url = t.stream_url.filter(|u| !u.is_empty())?;
+            let stream_url = t.stream_url.filter(|u| is_http_url(u))?;
             let id_str = t
                 .id
                 .map(|v| match v {
@@ -228,7 +228,7 @@ pub fn fetch_hearthis_tracks(query: Option<&str>, limit: usize) -> Result<Vec<St
                 .user
                 .and_then(|u| u.username)
                 .unwrap_or_else(|| "HearThis".into());
-            let art = t.artwork_url.or(t.thumb).filter(|u| !u.is_empty());
+            let art = t.artwork_url.or(t.thumb).filter(|u| is_http_url(u));
             Some(StreamingItem {
                 id: format!("hearthis:{id_str}"),
                 source: "HearThis".into(),
@@ -280,8 +280,13 @@ pub fn fetch_archive_albums(
     limit: usize,
 ) -> Result<Vec<StreamingItem>> {
     let q = if let Some(search) = query.map(str::trim).filter(|s| !s.is_empty()) {
+        let escaped: String = search
+            .chars()
+            .filter(|c| !matches!(c, '"' | '(' | ')' | '[' | ']' | '{' | '}' | '\\' | '*' | '?'))
+            .collect();
+        let escaped = escaped.trim();
         format!(
-            "(title:({search}) OR creator:({search}) OR subject:({search})) AND (mediatype:audio OR mediatype:etree) AND format:\"VBR MP3\""
+            "(title:({escaped}) OR creator:({escaped}) OR subject:({escaped})) AND (mediatype:audio OR mediatype:etree) AND format:\"VBR MP3\""
         )
     } else {
         match cat {
@@ -367,7 +372,12 @@ pub fn fetch_archive_tracks(identifier: &str) -> Result<Vec<StreamingItem>> {
         .into_iter()
         .filter_map(|f| {
             let name = f.name?;
-            if !name.to_ascii_lowercase().ends_with(".mp3") {
+            let lower = name.to_ascii_lowercase();
+            let supported_ext = [".mp3", ".flac", ".ogg", ".opus", ".m4a"]
+                .iter()
+                .find(|ext| lower.ends_with(**ext))
+                .copied()?;
+            if name.split('/').any(|seg| seg == "..") {
                 return None;
             }
             let encoded_name = name
@@ -380,13 +390,9 @@ pub fn fetch_archive_tracks(identifier: &str) -> Result<Vec<StreamingItem>> {
                 url_encode(identifier),
                 encoded_name
             );
-            let fallback_title = name
-                .rsplit('/')
-                .next()
-                .unwrap_or(&name)
-                .trim_end_matches(".mp3")
-                .trim_end_matches(".MP3")
-                .replace('_', " ");
+            let file_only = name.rsplit('/').next().unwrap_or(&name);
+            let stem_len = file_only.len().saturating_sub(supported_ext.len());
+            let fallback_title = file_only[..stem_len].replace('_', " ");
             let title = decode_html_entities(&f.title.unwrap_or(fallback_title));
             let artist = decode_html_entities(
                 &f.artist

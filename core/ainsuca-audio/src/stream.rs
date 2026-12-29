@@ -18,6 +18,7 @@ pub struct FfmpegStreamReader {
     child: Child,
     stdout: Option<ChildStdout>,
     byte_buf: Vec<u8>,
+    rem_buf: Vec<u8>,
     frames_decoded: u64,
 }
 
@@ -30,8 +31,24 @@ impl FfmpegStreamReader {
         duration_ms: Option<u64>,
         start_ms: u64,
     ) -> Result<Self> {
+        let trimmed_url = url.trim();
+        if (!trimmed_url.starts_with("http://") && !trimmed_url.starts_with("https://"))
+            || trimmed_url.bytes().any(|b| b <= b' ' || b == 0x7f)
+        {
+            return Err(AudioError::Decode(
+                "URL de streaming inválida o esquema no permitido".into(),
+            ));
+        }
+
         let mut cmd = Command::new("ffmpeg");
-        cmd.args(["-hide_banner", "-loglevel", "error", "-nostdin"]);
+        cmd.args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-nostdin",
+            "-rw_timeout",
+            "12000000",
+        ]);
         if is_live {
             cmd.args([
                 "-reconnect",
@@ -45,19 +62,29 @@ impl FfmpegStreamReader {
             let secs = format!("{:.3}", start_ms as f64 / 1000.0);
             cmd.args(["-ss", &secs]);
         }
-        if let Some(ref_url) = referer
-            && !ref_url.is_empty()
-        {
-            cmd.args(["-headers", &format!("Referer: {ref_url}\r\n")]);
+        if let Some(ref_url) = referer {
+            let clean_ref: String = ref_url
+                .chars()
+                .filter(|&c| c != '\r' && c != '\n' && c != '\0')
+                .collect();
+            let clean_ref = clean_ref.trim();
+            if !clean_ref.is_empty() {
+                cmd.args(["-headers", &format!("Referer: {clean_ref}\r\n")]);
+            }
         }
-        let ua = user_agent
-            .filter(|s| !s.is_empty())
-            .unwrap_or("Ainsuca/0.1 (OpenSource Music Player; Linux)");
+        let clean_ua = user_agent
+            .map(|s| {
+                s.chars()
+                    .filter(|&c| c != '\r' && c != '\n' && c != '\0')
+                    .collect::<String>()
+            })
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "Ainsuca/0.1 (OpenSource Music Player; Linux)".into());
         cmd.args([
             "-user_agent",
-            ua,
+            &clean_ua,
             "-i",
-            url,
+            trimmed_url,
             "-vn",
             "-sn",
             "-dn",
@@ -84,12 +111,13 @@ impl FfmpegStreamReader {
             .ok_or_else(|| AudioError::Decode("ffmpeg no expuso stdout".into()))?;
 
         Ok(Self {
-            url: url.to_string(),
+            url: trimmed_url.to_string(),
             is_live,
             duration_ms,
             child,
             stdout: Some(stdout),
             byte_buf: vec![0u8; CHUNK_BYTES],
+            rem_buf: Vec::with_capacity(16),
             frames_decoded: (start_ms * STREAM_RATE as u64) / 1000,
         })
     }
@@ -123,14 +151,17 @@ impl FfmpegStreamReader {
             .stdout
             .as_mut()
             .ok_or_else(|| AudioError::Decode("stream cerrado".into()))?;
-        let mut filled = 0usize;
+        let mut filled = self.rem_buf.len().min(self.byte_buf.len());
+        if filled > 0 {
+            self.byte_buf[..filled].copy_from_slice(&self.rem_buf[..filled]);
+            self.rem_buf.clear();
+        }
         while filled < self.byte_buf.len() {
             match stdout.read(&mut self.byte_buf[filled..]) {
                 Ok(0) => break,
                 Ok(n) => {
                     filled += n;
-                    // Para radio en vivo entregamos apenas tengamos un bloque completo o >= 8 KB
-                    if filled >= 8192 && filled.is_multiple_of(8) {
+                    if filled >= 8192 {
                         break;
                     }
                 }
@@ -138,7 +169,11 @@ impl FfmpegStreamReader {
                 Err(e) => return Err(AudioError::Decode(format!("error leyendo stream: {e}"))),
             }
         }
-        let usable = filled - (filled % 4);
+        let frame_bytes = (STREAM_CHANNELS as usize) * 4;
+        let usable = filled - (filled % frame_bytes);
+        if usable < filled {
+            self.rem_buf.extend_from_slice(&self.byte_buf[usable..filled]);
+        }
         if usable == 0 {
             return Ok(None);
         }

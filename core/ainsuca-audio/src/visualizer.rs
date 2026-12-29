@@ -70,7 +70,11 @@ impl SpectrumAnalyzer {
             for c in 0..ch {
                 sum += samples[base + c];
             }
-            let mono = sum / ch as f32;
+            let mono = if sum.is_finite() {
+                sum / ch as f32
+            } else {
+                0.0
+            };
             let a = mono.abs();
             if a > peak {
                 peak = a;
@@ -104,8 +108,16 @@ impl SpectrumAnalyzer {
             // Compensación suave de agudos + compresión logarítmica para lectura visual natural.
             let tilt = 1.0 + (i as f32 / SPECTRUM_BARS as f32) * 1.4;
             let level = (1.0 + (mag * tilt * 10.0)).ln() / 2.6;
-            let clamped = level.clamp(0.0, 1.0);
-            let prev = self.smoothed[i];
+            let clamped = if level.is_finite() {
+                level.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let prev = if self.smoothed[i].is_finite() {
+                self.smoothed[i]
+            } else {
+                0.0
+            };
             let next = if clamped > prev {
                 prev * 0.35 + clamped * 0.65
             } else {

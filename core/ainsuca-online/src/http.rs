@@ -1,12 +1,17 @@
 use std::fs;
 use std::io::{self, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use thiserror::Error;
 use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
 
 pub const USER_AGENT: &str = "Ainsuca/0.1 (OpenSource Music Player; Linux)";
+const MAX_JSON_BYTES: usize = 8 * 1024 * 1024;
+const MAX_TEXT_BYTES: usize = 4 * 1024 * 1024;
+static PART_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Error)]
 pub enum OnlineError {
@@ -22,54 +27,129 @@ pub enum OnlineError {
 
 pub type Result<T> = std::result::Result<T, OnlineError>;
 
-/// Configura `ureq 3.6` explícitamente con `TlsProvider::NativeTls` + `RootCerts::PlatformVerifier`
-/// (OpenSSL y almacén de certificados del sistema / `SSL_CERT_FILE`), evitando el error
-/// `provider Rustls requires feature: rustls`.
-pub fn build_agent() -> ureq::Agent {
-    let tls = TlsConfig::builder()
-        .provider(TlsProvider::NativeTls)
-        .root_certs(RootCerts::PlatformVerifier)
-        .build();
-    ureq::Agent::config_builder()
-        .tls_config(tls)
-        .timeout_global(Some(Duration::from_secs(12)))
-        .timeout_connect(Some(Duration::from_secs(6)))
-        .user_agent(USER_AGENT)
-        .http_status_as_error(true)
-        .build()
-        .into()
+/// Configura `ureq 3.6` con `TlsProvider::NativeTls` + `RootCerts::PlatformVerifier`
+/// y reutiliza un solo pool HTTP/TLS global para consultas ligeras.
+fn shared_agent() -> &'static ureq::Agent {
+    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    AGENT.get_or_init(|| {
+        let tls = TlsConfig::builder()
+            .provider(TlsProvider::NativeTls)
+            .root_certs(RootCerts::PlatformVerifier)
+            .build();
+        ureq::Agent::config_builder()
+            .tls_config(tls)
+            .timeout_global(Some(Duration::from_secs(12)))
+            .timeout_connect(Some(Duration::from_secs(6)))
+            .max_redirects(5)
+            .user_agent(USER_AGENT)
+            .http_status_as_error(true)
+            .build()
+            .into()
+    })
+}
+
+fn shared_download_agent() -> &'static ureq::Agent {
+    static DL_AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    DL_AGENT.get_or_init(|| {
+        let tls = TlsConfig::builder()
+            .provider(TlsProvider::NativeTls)
+            .root_certs(RootCerts::PlatformVerifier)
+            .build();
+        ureq::Agent::config_builder()
+            .tls_config(tls)
+            .timeout_global(Some(Duration::from_secs(180)))
+            .timeout_connect(Some(Duration::from_secs(10)))
+            .max_redirects(5)
+            .user_agent(USER_AGENT)
+            .http_status_as_error(true)
+            .build()
+            .into()
+    })
+}
+
+/// Comprueba que una URL use estrictamente `http://` o `https://` y no contenga caracteres de control.
+pub fn is_http_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.bytes().any(|b| b <= b' ' || b == 0x7f) {
+        return false;
+    }
+    let Some(rest) = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+    else {
+        return false;
+    };
+    let host_port = rest.split(['/', '?', '#']).next().unwrap_or("");
+    !host_port.is_empty() && !host_port.starts_with('@')
+}
+
+/// Limpia valores de cabeceras HTTP para impedir inyección CRLF.
+pub fn sanitize_header_value(raw: &str) -> Option<String> {
+    let cleaned: String = raw
+        .chars()
+        .filter(|&c| c != '\r' && c != '\n' && c != '\0')
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
 }
 
 pub fn get_json<T: serde::de::DeserializeOwned>(url: &str) -> Result<T> {
-    let agent = build_agent();
-    let mut resp = agent
+    if !is_http_url(url) {
+        return Err(OnlineError::Http("URL inválida o esquema no permitido".into()));
+    }
+    let resp = shared_agent()
         .get(url)
         .header("Accept", "application/json")
         .call()
         .map_err(|e| OnlineError::Http(e.to_string()))?;
-    resp.body_mut()
-        .read_json::<T>()
-        .map_err(|e| OnlineError::Json(e.to_string()))
+    let mut buf = Vec::new();
+    resp.into_body()
+        .into_reader()
+        .take((MAX_JSON_BYTES + 1) as u64)
+        .read_to_end(&mut buf)
+        .map_err(|e| OnlineError::Http(e.to_string()))?;
+    if buf.len() > MAX_JSON_BYTES {
+        return Err(OnlineError::Json("respuesta JSON excede límite seguro (8 MiB)".into()));
+    }
+    serde_json::from_slice(&buf).map_err(|e| OnlineError::Json(e.to_string()))
 }
 
 pub fn get_text_with_referer(url: &str, referer: Option<&str>) -> Result<String> {
-    let agent = build_agent();
-    let mut req = agent
-        .get(url)
-        .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
-        .header("Accept-Language", "en-US,en;q=0.9");
-    if let Some(r) = referer {
-        req = req.header("Referer", r);
+    if !is_http_url(url) {
+        return Err(OnlineError::Http("URL inválida o esquema no permitido".into()));
     }
-    let mut resp = req.call().map_err(|e| OnlineError::Http(e.to_string()))?;
-    resp.body_mut()
-        .read_to_string()
-        .map_err(|e| OnlineError::Http(e.to_string()))
+    let mut req = shared_agent()
+        .get(url)
+        .header(
+            "Accept",
+            "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        )
+        .header("Accept-Language", "en-US,en;q=0.9");
+    if let Some(r) = referer.and_then(sanitize_header_value) {
+        req = req.header("Referer", &r);
+    }
+    let resp = req.call().map_err(|e| OnlineError::Http(e.to_string()))?;
+    let mut buf = Vec::new();
+    resp.into_body()
+        .into_reader()
+        .take((MAX_TEXT_BYTES + 1) as u64)
+        .read_to_end(&mut buf)
+        .map_err(|e| OnlineError::Http(e.to_string()))?;
+    if buf.len() > MAX_TEXT_BYTES {
+        return Err(OnlineError::Http("respuesta HTML excede límite seguro (4 MiB)".into()));
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
 pub fn download_bytes(url: &str, max_bytes: usize) -> Result<Vec<u8>> {
-    let agent = build_agent();
-    let resp = agent
+    if !is_http_url(url) {
+        return Err(OnlineError::Http("URL inválida o esquema no permitido".into()));
+    }
+    let resp = shared_agent()
         .get(url)
         .call()
         .map_err(|e| OnlineError::Http(e.to_string()))?;
@@ -82,48 +162,101 @@ pub fn download_bytes(url: &str, max_bytes: usize) -> Result<Vec<u8>> {
     Ok(buf)
 }
 
-/// Descarga un stream/archivo de audio a disco usando `.part` temporal y renombrado atómico.
-/// Respeta `Referer` y `User-Agent` (indispensable para fuentes como MusicMP3 y HearThis.at).
+fn infer_audio_ext(content_type: Option<&str>, url: &str) -> &'static str {
+    if let Some(ct) = content_type {
+        let lower = ct.to_ascii_lowercase();
+        if lower.contains("flac") {
+            return "flac";
+        }
+        if lower.contains("ogg") || lower.contains("vorbis") {
+            return "ogg";
+        }
+        if lower.contains("opus") {
+            return "opus";
+        }
+        if lower.contains("mp4") || lower.contains("aac") || lower.contains("m4a") {
+            return "m4a";
+        }
+        if lower.contains("wav") || lower.contains("wave") {
+            return "wav";
+        }
+        if lower.contains("mpeg") || lower.contains("mp3") {
+            return "mp3";
+        }
+    }
+    let path_part = url.split(['?', '#']).next().unwrap_or(url).to_ascii_lowercase();
+    for ext in ["flac", "ogg", "opus", "m4a", "aac", "wav", "mp3"] {
+        if path_part.ends_with(&format!(".{ext}")) {
+            return ext;
+        }
+    }
+    "mp3"
+}
+
+fn unique_dest_path(dir: &Path, stem: &str, ext: &str) -> PathBuf {
+    let candidate = dir.join(format!("{stem}.{ext}"));
+    if !candidate.exists() {
+        return candidate;
+    }
+    for n in 2..=9999 {
+        let alt = dir.join(format!("{stem} ({n}).{ext}"));
+        if !alt.exists() {
+            return alt;
+        }
+    }
+    let id = PART_COUNTER.fetch_add(1, Ordering::Relaxed);
+    dir.join(format!("{stem}-{id}.{ext}"))
+}
+
+/// Descarga un archivo de audio a `dest_dir/<file_stem>.<ext>` usando un `.part` único
+/// y renombrado atómico sin sobrescribir archivos existentes.
+/// Respeta `Referer`/`User-Agent`, rechaza respuestas HTML/JSON/XML y detecta extensión real.
 pub fn download_file_with_headers(
     url: &str,
-    dest_path: &Path,
+    dest_dir: &Path,
+    file_stem: &str,
     referer: Option<&str>,
     user_agent: Option<&str>,
     max_bytes: u64,
-) -> Result<u64> {
-    if let Some(parent) = dest_path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent).map_err(|e| OnlineError::Http(e.to_string()))?;
+) -> Result<(PathBuf, u64)> {
+    if !is_http_url(url) {
+        return Err(OnlineError::Http("URL inválida o esquema no permitido".into()));
     }
-    let tls = TlsConfig::builder()
-        .provider(TlsProvider::NativeTls)
-        .root_certs(RootCerts::PlatformVerifier)
-        .build();
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .tls_config(tls)
-        .timeout_global(Some(Duration::from_secs(180)))
-        .timeout_connect(Some(Duration::from_secs(10)))
-        .user_agent(user_agent.unwrap_or(USER_AGENT))
-        .http_status_as_error(true)
-        .build()
-        .into();
+    fs::create_dir_all(dest_dir).map_err(|e| OnlineError::Http(e.to_string()))?;
 
-    let mut req = agent.get(url);
-    if let Some(r) = referer {
-        req = req.header("Referer", r);
+    let mut req = shared_download_agent().get(url);
+    if let Some(r) = referer.and_then(sanitize_header_value) {
+        req = req.header("Referer", &r);
+    }
+    if let Some(ua) = user_agent.and_then(sanitize_header_value) {
+        req = req.header("User-Agent", &ua);
     }
     let resp = req.call().map_err(|e| OnlineError::Http(e.to_string()))?;
 
-    let part_path = dest_path.with_extension(format!(
-        "{}.part",
-        dest_path
-            .extension()
-            .and_then(|s| s.to_str())
-            .unwrap_or("mp3")
-    ));
+    let ct = resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .map(ToString::to_string);
+    if let Some(ref c) = ct {
+        let lower = c.to_ascii_lowercase();
+        if lower.contains("text/html")
+            || lower.contains("text/plain")
+            || lower.contains("application/json")
+            || lower.contains("application/xml")
+        {
+            return Err(OnlineError::Http(format!(
+                "el servidor devolvió contenido no-audio ({c})"
+            )));
+        }
+    }
+
+    let ext = infer_audio_ext(ct.as_deref(), url);
+    let seq = PART_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let part_path = dest_dir.join(format!(".ainsuca-{}-{seq}.{ext}.part", std::process::id()));
+
     let mut file = fs::File::create(&part_path).map_err(|e| OnlineError::Http(e.to_string()))?;
-    let mut limited = resp.into_body().into_reader().take(max_bytes);
+    let mut limited = resp.into_body().into_reader().take(max_bytes + 1);
     let written = match io::copy(&mut limited, &mut file) {
         Ok(n) => n,
         Err(e) => {
@@ -131,18 +264,26 @@ pub fn download_file_with_headers(
             return Err(OnlineError::Http(e.to_string()));
         }
     };
+    drop(file);
     if written < 1024 {
         let _ = fs::remove_file(&part_path);
         return Err(OnlineError::Http(
             "el archivo descargado es demasiado pequeño o inválido".into(),
         ));
     }
-    drop(file);
-    fs::rename(&part_path, dest_path).map_err(|e| {
+    if written > max_bytes {
+        let _ = fs::remove_file(&part_path);
+        return Err(OnlineError::Http(
+            "el archivo excede el tamaño máximo permitido".into(),
+        ));
+    }
+
+    let dest_path = unique_dest_path(dest_dir, file_stem, ext);
+    fs::rename(&part_path, &dest_path).map_err(|e| {
         let _ = fs::remove_file(&part_path);
         OnlineError::Http(e.to_string())
     })?;
-    Ok(written)
+    Ok((dest_path, written))
 }
 
 /// Codificación RFC-3986 mínima para query params.
@@ -160,14 +301,60 @@ pub fn url_encode(input: &str) -> String {
     out
 }
 
-/// Decodifica entidades HTML comunes presentes en metadatos de APIs y páginas de catálogo.
+/// Decodifica entidades HTML nombradas y numéricas (`&#8217;`, `&#x27;`).
 pub fn decode_html_entities(s: &str) -> String {
-    s.replace("&amp;", "&")
+    if !s.contains('&') {
+        return s.to_string();
+    }
+    let basic = s
+        .replace("&amp;", "&")
         .replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&#039;", "'")
         .replace("&apos;", "'")
         .replace("&lt;", "<")
         .replace("&gt;", ">")
-        .replace("&nbsp;", " ")
+        .replace("&nbsp;", " ");
+
+    let mut out = String::with_capacity(basic.len());
+    let mut rest = basic.as_str();
+    while let Some(idx) = rest.find("&#") {
+        out.push_str(&rest[..idx]);
+        let after = &rest[idx + 2..];
+        if let Some(semi) = after.find(';')
+            && semi > 0
+            && semi <= 8
+        {
+            let num = &after[..semi];
+            let parsed = if let Some(hex) = num.strip_prefix('x').or_else(|| num.strip_prefix('X')) {
+                u32::from_str_radix(hex, 16).ok()
+            } else {
+                num.parse::<u32>().ok()
+            };
+            if let Some(ch) = parsed.and_then(char::from_u32) {
+                out.push(ch);
+                rest = &after[semi + 1..];
+                continue;
+            }
+        }
+        out.push_str("&#");
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_http_urls_and_entities() {
+        assert!(is_http_url("https://example.com/a.mp3"));
+        assert!(!is_http_url("file:///etc/passwd"));
+        assert!(!is_http_url("https://example.com\r\nEvil: 1"));
+        assert_eq!(sanitize_header_value("https://a.com/\r\nX:1"), Some("https://a.com/X:1".into()));
+        assert_eq!(
+            decode_html_entities("Don&#39;t &amp; won&#x27;t &#8212; ok"),
+            "Don't & won't — ok"
+        );
+    }
 }

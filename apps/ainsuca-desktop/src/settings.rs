@@ -206,14 +206,22 @@ pub struct UiSettings {
 }
 
 pub fn default_music_dir() -> String {
-    let candidate = PathBuf::from("/home/juan/Datos/Datos Juan/Music");
-    if candidate.is_dir() {
-        return candidate.to_string_lossy().into_owned();
+    if let Ok(xdg) = std::env::var("XDG_MUSIC_DIR")
+        && !xdg.is_empty()
+        && PathBuf::from(&xdg).is_dir()
+    {
+        return xdg;
     }
     if let Ok(home) = std::env::var("HOME") {
-        let m = PathBuf::from(home).join("Music");
-        if m.is_dir() {
-            return m.to_string_lossy().into_owned();
+        let base = PathBuf::from(&home);
+        for candidate in [
+            base.join("Datos/Datos Juan/Music"),
+            base.join("Música"),
+            base.join("Music"),
+        ] {
+            if candidate.is_dir() {
+                return candidate.to_string_lossy().into_owned();
+            }
         }
     }
     String::new()
@@ -281,7 +289,7 @@ impl UiSettings {
             s.corner_radius = CornerRadius::from_key(v);
         }
         if let Some(v) = map.get("ui.font_scale").and_then(|x| x.parse::<f32>().ok()) {
-            s.font_scale = v.clamp(0.88, 1.30);
+            s.font_scale = v.clamp(0.88, 1.25);
         }
         if let Some(v) = map.get("ui.backdrop_enabled") {
             s.backdrop_enabled = v != "0" && v != "false";
@@ -301,8 +309,8 @@ impl UiSettings {
         s
     }
 
-    pub fn save_to_db(&self, db: &LibraryDb) {
-        let pairs = [
+    pub fn save_to_db(&self, db: &mut LibraryDb) {
+        let pairs: Vec<(&str, String)> = vec![
             ("ui.theme", self.theme_preset.key().to_string()),
             ("ui.accent", self.accent_preset.key().to_string()),
             ("ui.card_style", self.card_style.key().to_string()),
@@ -317,8 +325,6 @@ impl UiSettings {
             ("paths.music_dir", self.music_dir.clone()),
             ("paths.downloads_dir", self.downloads_dir.clone()),
         ];
-        for (k, v) in pairs {
-            let _ = db.set_setting(k, &v);
-        }
+        let _ = db.set_settings_batch(&pairs);
     }
 }

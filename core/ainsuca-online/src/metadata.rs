@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::http::{get_json, url_encode};
+use crate::http::{get_json, is_http_url, url_encode};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RichMediaInfo {
@@ -136,7 +136,7 @@ fn fetch_deezer_artist_image(artist: &str) -> Option<String> {
     let a = resp.data?.into_iter().next()?;
     a.picture_xl
         .or(a.picture_big)
-        .filter(|u| u.starts_with("http"))
+        .filter(|u| is_http_url(u))
 }
 
 fn fetch_deezer_album_cover(artist: &str, album: &str) -> Option<String> {
@@ -149,7 +149,7 @@ fn fetch_deezer_album_cover(artist: &str, album: &str) -> Option<String> {
     let a = resp.data?.into_iter().next()?;
     a.cover_xl
         .or(a.cover_big)
-        .filter(|u| u.starts_with("http"))
+        .filter(|u| is_http_url(u))
 }
 
 fn fetch_wiki_summary_direct(lang: &str, title: &str) -> Option<(String, Option<String>, String)> {

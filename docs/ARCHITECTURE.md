@@ -18,17 +18,17 @@ core/ainsuca-online    ──┘
 ## Módulos Fase 0
 
 ### 1. `ainsuca-library`
-- **Escáner incremental (`scanner.rs`):** Recorrido recursivo con `walkdir` sobre extensiones soportadas (`mp3`, `flac`, `wav`, `ogg`, `opus`, `m4a`, `aac`, `alac`, `aiff`, `wv`, `mpc`). Salta archivos sin cambios comparando `(file_size, mtime_secs)`.
+- **Escáner incremental (`scanner.rs`):** Recorrido recursivo con `walkdir` sobre extensiones soportadas (`mp3`, `flac`, `wav`, `ogg`, `opus`, `m4a`, `aac`, `alac`, `aiff`, `wv`, `mpc`). Salta archivos sin cambios comparando `(file_size, mtime_secs)`. `prune_missing` compara rutas con `Path::starts_with(root)` (límite de componente) y `build_dir_index` conserva portadas externas al escanear una carpeta de álbum única.
 - **Metadatos (`lofty 0.26`):** Lee título, artista, álbum, álbum artista, género, año, número de pista/disco, duración, bitrate, sample rate, canales, detección de carátula embebida y etiquetas ReplayGain (`REPLAYGAIN_TRACK_GAIN`, `REPLAYGAIN_TRACK_PEAK`, `REPLAYGAIN_ALBUM_GAIN`, `REPLAYGAIN_ALBUM_PEAK`). Si faltan tags, infiere `Artista - Título` desde el nombre de archivo.
 - **Portadas externas:** Prioriza `cover.*`, `folder.*`, `front.*`, `album.*` en la carpeta de la pista o una única imagen `.jpg`/`.png`/`.webp` presente en ese directorio.
 - **Moodbar (`moodbar.rs`):** Soporta el formato estándar de 3.000 bytes (1.000 muestras `RGB` de 8 bits). Busca `.{stem}.mood` (convención Amarok/Strawberry/Clementine) o `{stem}.mood` junto al audio, con *fallback* insensible a mayúsculas. Permite renderizar barras truecolor ANSI en terminal o exportar los 1.000 puntos RGB como JSON/downsampling para UI.
 - **Detector de duplicados (`duplicates.rs`):** Solo lectura. Agrupa por `(artista normalizado, título normalizado)` (sin tildes ni puntuación) y proximidad de duración (`±2,5 s`). Puntúa cada copia (lossless > bitrate > `.mood` > portada > tamaño) para recomendar cuál conservar y calcular el espacio recuperable.
-- **Persistencia (`db.rs`):** SQLite (`rusqlite` `bundled`, modo WAL) con tablas `tracks`, `tracks_fts` (FTS5), `playlists` / `playlist_tracks` (CRUD completo, reorden y reemplazo transaccional), `saved_lyrics` (letras editadas/elegidas y `offset_ms` offline) y `app_settings` (preferencias de apariencia y rutas).
-- **Playlists e inteligencia local (`playlists.rs`):** importación `.m3u`/`.m3u8`/`.pls`, exportación `#EXTM3U` (`.m3u8`) y `suggest_playlists` determinista (reproducciones, lossless, redescubrimiento variado por artista, décadas, géneros principales y perfil cromático Moodbar).
+- **Persistencia (`db.rs`):** SQLite (`rusqlite` `bundled`, modo WAL, `busy_timeout = 5s`) con tablas `tracks`, `tracks_fts` (FTS5), `playlists` / `playlist_tracks` (índice único `(playlist_id, track_id)`, CRUD completo, reorden y operaciones transaccionales), `saved_lyrics` (letras editadas/elegidas y `offset_ms` offline) y `app_settings` (`set_settings_batch` para apariencia, rutas y estado de sesión).
+- **Playlists e inteligencia local (`playlists.rs`):** importación `.m3u`/`.m3u8`/`.pls` (límite 10 MiB, cruce `.pls` por índice numérico), exportación `#EXTM3U` (`.m3u8`) atómica con sanitización CRLF y `suggest_playlists` determinista (reproducciones, lossless, redescubrimiento variado por artista, décadas, géneros principales y perfil cromático Moodbar).
 
 ### 2. `ainsuca-audio`
-- **Decodificador local (`decoder.rs`):** `Symphonia 0.6.1` con entrega de PCM `f32` entrelazado, información exacta de flujo (`StreamInfo`), búsqueda temporal (`seek_to_ms`) y manejo de EOF `Ok(None)` de 0.6.
-- **Decodificador de red (`stream.rs`):** `FfmpegStreamReader` decodifica HTTP/HTTPS, Icecast/SHOUTcast, AAC+, MP3, OGG, FLAC y HLS hacia PCM `f32le` 48 kHz estéreo, pasando por el mismo `PipeWireCatSink` y `GraphicEq` de 10 bandas. Soporta `Referer` y `User-Agent` personalizados (p. ej. MusicMP3 y HearThis.at) y reconexión automática en emisoras en vivo.
+- **Decodificador local (`decoder.rs`):** `Symphonia 0.6.1` con entrega de PCM `f32` entrelazado, información exacta de flujo (`StreamInfo`), búsqueda temporal exacta (`time_base.calc_time(seeked.actual_ts)`), límite de `128` errores consecutivos y manejo de EOF `Ok(None)` de 0.6.
+- **Decodificador de red (`stream.rs`):** `FfmpegStreamReader` valida esquema `http(s)` y caracteres de control, sanitiza cabeceras CRLF, aplica `-rw_timeout 12000000`, conserva alineación estéreo `f32` con buffer residual y decodifica HTTP/HTTPS, Icecast/SHOUTcast, AAC+, MP3, OGG, FLAC y HLS hacia PCM `f32le` 48 kHz estéreo, pasando por el mismo `PipeWireCatSink` y `GraphicEq` de 10 bandas.
 - **Visualizador en tiempo real (`visualizer.rs`):** `SpectrumAnalyzer` (banco Goertzel de 32 bandas logarítmicas + ventana Hann + suavizado exponencial + 96 puntos de osciloscopio y pico) publicado en `PlaybackSnapshot.visualizer`.
 - **DSP (`dsp.rs`):**
   - Ecualizador gráfico/paramétrico de **10 bandas Biquad** (RBJ Cookbook: 31, 62, 125, 250, 500, 1k, 2k, 4k, 8k, 16k Hz) con bypass automático cuando está plano y *soft-clip* preventivo (`tanh`).
@@ -48,21 +48,21 @@ core/ainsuca-online    ──┘
 - Historial acotado y pila **Undo / Redo** de mutaciones de cola.
 
 ### 4. `ainsuca-online`
-- Cliente HTTP ligero (`ureq 3.6` configurado explícitamente con `TlsProvider::NativeTls` + `RootCerts::PlatformVerifier` usando OpenSSL y el almacén de certificados del sistema / `SSL_CERT_FILE`).
-- **`radio.rs`:** Radio Browser API (con *fallback* de mirrors `de1`/`at1`/`fi1`/`all` y reporte agregado de errores: Colombia, Top Mundial, Rock, Electrónica, Jazz, Salsa, Ambient, Clásica y búsqueda) + SomaFM (`channels.json` + streams Icecast 128k MP3).
-- **`musicmp3.rs`:** Fuente principal de Streaming (`genres.html`, `new_albums.html`, géneros, búsqueda de canciones/álbumes y extracción de pistas `rel` hacia `listen.musicmp3.ru` con headers compatibles). Parsea cada `<meta ... itemprop="...">` de forma aislada (`extract_meta_content`) y sanitiza etiquetas HTML para evitar filtraciones de atributos entre `url`, `duration`, `inAlbum` y `byArtist`.
-- **`streaming.rs`:** Audius (tendencias/géneros/búsqueda), HearThis.at (sets populares/búsqueda) y Archive.org (`netlabels`, conciertos `etree`, `En español` + carga de pistas MP3 por álbum).
-- **`lyrics.rs`:** Cliente **LRCLIB** en cascada (`get` exacto → `search` campos → `search` q → `search` título), búsqueda de múltiples candidatos (`fetch_lrclib_candidates`), priorización por coincidencia de artista, parser/serializador LRC (`parse_lrc` / `format_lrc`) e hidratación de letras editadas localmente (`lyrics_from_raw_text`).
+- Cliente HTTP ligero (`ureq 3.6` con pools globales `OnceLock` de `NativeTls` + `RootCerts::PlatformVerifier`), límites seguros (`8 MiB` JSON / `4 MiB` texto), validación `is_http_url`, sanitización CRLF y decodificación de entidades HTML nombradas y numéricas.
+- **`radio.rs`:** Radio Browser API (con *fallback* de mirrors `de1`/`at1`/`fi1`/`all` y reporte agregado de errores: Colombia, Top Mundial, Rock, Electrónica, Jazz, Salsa, Ambient, Clásica y búsqueda) + SomaFM (`channels.json` + streams Icecast 128k MP3 con `url_encode` y validación de artwork).
+- **`musicmp3.rs`:** Fuente principal de Streaming (`genres.html`, `new_albums.html`, géneros, búsqueda de canciones/álbumes y extracción de pistas `rel` hacia `listen.musicmp3.ru` con headers compatibles, `upgrade_cover` HTTPS, verificación UTF-8 segura en `check_html_usable` y restricción de host `musicmp3.ru`). Parsea cada `<meta ... itemprop="...">` de forma aislada (`extract_meta_content`) y sanitiza etiquetas HTML.
+- **`streaming.rs`:** Audius (tendencias/géneros/búsqueda), HearThis.at (sets populares/búsqueda, validación URL) y Archive.org (`netlabels`, conciertos `etree`, `En español`, escape Lucene + pistas `.mp3`/`.flac`/`.ogg`/`.opus`/`.m4a`).
+- **`lyrics.rs`:** Cliente **LRCLIB** en cascada (`get` exacto → `search` campos → `search` q → `search` título), `fetch_lrclib_lyrics_with_duration`, búsqueda de múltiples candidatos (`fetch_lrclib_candidates`), limpieza selectiva de metadatos en paréntesis, priorización por coincidencia de artista y proximidad de duración, parser/serializador LRC (`parse_lrc` / `format_lrc`) e hidratación de letras editadas localmente (`lyrics_from_raw_text`).
 - **`metadata.rs`:** Enriquecimiento multimedia sin API keys (`fetch_rich_media_info` + `fetch_discovery_suggestions`): fotos de alta resolución, artistas relacionados, álbumes y top tracks vía **Deezer** (`picture_xl`, `cover_xl`, `/related`, `/albums`, `/top`) y biografía/reseña vía **Wikipedia ES → EN**.
-- **`http.rs`:** además de `get_json` / `download_bytes`, expone `download_file_with_headers` (`.part` temporal + renombrado atómico respetando `Referer` y `User-Agent`).
+- **`http.rs`:** además de `get_json` / `download_bytes`, expone `download_file_with_headers` (rechazo de respuestas no-audio, inferencia real de extensión, `.part` único por PID/secuencia y renombrado atómico sin sobrescritura).
 
 ### 5. `apps/ainsuca-desktop` (App nativa Obsidian Glass — `iced 0.14`)
 - Estética **Ainsuca Obsidian** editorial y tonal (sin bordes ni cápsulas recargadas): negro cálido `#0A0907`, halos radiales suaves de 48 capas (`ObsidianBackdrop`), elevación tonal sutil, dock flotante (`86px`), botones crema `#F7F4EF` y acentos ámbar/esmeralda/coral.
 - **Módulos de UI:** `settings.rs` (`UiSettings` persistido en `app_settings`), `theme.rs` (paletas dinámicas vía `RwLock<ThemeState>`), `lyrics_layout.rs` (simulación de *word-wrapping* real por ancho de carácter/panel y pausa temporal de scroll manual), `ui_types.rs` (filtros/ordenamientos y sanitización de rutas), `panels.rs` (Cola/Playlists/Sugeridas, Apariencia, Descubrimiento, modales de Descarga y selector de Playlist).
 - **Diseño adaptable (`responsive`):** `min_size` `360×600`; en ancho `< 700 px` mantiene la **navegación fija superior** y el **reproductor con `MoodbarSeekBar` fijo inferior en todas las vistas** (incluida `NowPlaying`).
 - **Escenario `NowPlaying`:** fondo ambiental difuminado a pantalla completa del artista o portada (`~/.cache/ainsuca/backdrops/`, Gaussian blur `16.0` + scrim cálido Obsidian), selector `Portada`, `Visuales` (`AudioVisualizer` en Canvas impulsado por PCM real), `Letras` (tipografía abierta sin bordes, auto-scroll automático vía `operation::scroll_to`, búsqueda manual LRCLIB, editor inline `text_editor` con botón `Marcar` para estampar tiempos, ajuste de `Sync` y persistencia offline en `saved_lyrics`) y panel desplegable `Info` (`Deezer` + `Wikipedia`).
-- **Íconos (`icons.rs`):** kit completo de SVG vectoriales embebidos (cero dependencia de glifos de fuente).
-- **Portadas y fondos (`covers.rs`):** pool de 3 hilos para extraer carátulas locales (`extract_cover_bytes`), descargar portadas/fotos remotas (`~/.cache/ainsuca/covers/`) y generar fondos difuminados ambientales (`~/.cache/ainsuca/backdrops/`).
+- **Íconos (`icons.rs`):** kit completo de SVG vectoriales embebidos cacheados con `OnceLock` (cero realojamiento por frame ni dependencia de glifos de fuente).
+- **Portadas y fondos (`covers.rs`):** pools separados (2 hilos locales + 2 hilos remotos) con caché LRU acotada (`360` entradas), reintento tras `30s` en fallos transitorios y validación de tamaño mínimo en caché (`~/.cache/ainsuca/covers/` y `~/.cache/ainsuca/backdrops/`).
 - **Widgets `Canvas` (`widgets.rs`):** `AinsucaLogo`, `ObsidianBackdrop`, `AudioVisualizer`, `PlaceholderCover` y **`MoodbarSeekBar`** (24-bit clicable/arrastrable en local; onda animada `EN VIVO` en radio).
 - **Scroll continuo:** sin botones de página ni tope de 400 pistas; carga progresiva automática al acercarse al 80% del scroll.
 - **Vistas:** `Inicio` (Bento), `NowPlaying`, `Álbumes`, `Canciones`, `Artistas`, `Radio`, `Streaming`, `Cola`, `EQ`, `Duplicados` y `Ajustes`.
@@ -73,6 +73,7 @@ core/ainsuca-online    ──┘
 
 ## Seguridad e higiene de licencias
 
-- Evita dependencias GPL obligatorias en el núcleo (`Symphonia` MPL-2.0, `Lofty` MIT/Apache-2.0, `ebur128` MIT, `rusqlite` MIT).
-- Cero telemetría, cero red en Fase 0.
-- La licencia final de Ainsuca permanece marcada como *por definir* antes de publicar el repositorio.
+- **Licencia:** **MIT** (`LICENSE`, workspace y los 6 crates `ainsuca-*`).
+- Evita dependencias GPL obligatorias en el núcleo (`Symphonia` MPL-2.0, `Lofty` MIT/Apache-2.0, `ebur128` MIT, `rusqlite` MIT). `Cargo.lock` versionado.
+- Cero telemetría ni secretos en el repositorio.
+- Endurecimiento aplicado en toda la pila: validación de URL/esquema, protección CRLF, topes DoS de lectura, `NaN`/UTF-8 safety, `busy_timeout` e índice único SQLite, descargas atómicas sin sobrescritura y confirmación antes de borrados destructivos (playlists y letras locales).
