@@ -160,19 +160,24 @@ fn run_batch_replaygain(db: &mut LibraryDb, all: bool, limit: Option<usize>, job
         .min(total);
 
     println!("Ainsuca — Análisis EBU R128 en lote ({total} pistas, {workers} hilos)");
+    println!("  (Guarda en SQLite cada 25 pistas; interrumpir con Ctrl+C conserva el progreso)");
     let started = Instant::now();
     let cursor = AtomicUsize::new(0);
     let done = AtomicUsize::new(0);
-    let results: Mutex<Vec<(i64, f64, f64)>> = Mutex::new(Vec::with_capacity(total));
+    let saved = AtomicUsize::new(0);
+    let (res_tx, res_rx) = std::sync::mpsc::channel::<(i64, f64, f64)>();
     let errors: Mutex<Vec<String>> = Mutex::new(Vec::new());
     let targets_arc = Arc::new(targets);
+
+    let mut total_updated = 0usize;
+    let mut pending_batch: Vec<(i64, f64, f64)> = Vec::with_capacity(25);
 
     thread::scope(|s| {
         for _ in 0..workers {
             let targets_ref = Arc::clone(&targets_arc);
             let cursor_ref = &cursor;
             let done_ref = &done;
-            let results_ref = &results;
+            let tx = res_tx.clone();
             let errors_ref = &errors;
             s.spawn(move || {
                 loop {
@@ -183,15 +188,13 @@ fn run_batch_replaygain(db: &mut LibraryDb, all: bool, limit: Option<usize>, job
                     let (id, path_str) = &targets_ref[idx];
                     match measure_file_loudness(Path::new(path_str)) {
                         Ok(r) if r.replaygain_gain_db.is_finite() => {
-                            let peak = if r.true_peak_linear.is_finite() && r.true_peak_linear > 0.0 {
+                            let peak = if r.true_peak_linear.is_finite() && r.true_peak_linear > 0.0
+                            {
                                 r.true_peak_linear
                             } else {
                                 1.0
                             };
-                            results_ref
-                                .lock()
-                                .unwrap()
-                                .push((*id, r.replaygain_gain_db, peak));
+                            let _ = tx.send((*id, r.replaygain_gain_db, peak));
                         }
                         Ok(_) => {
                             errors_ref
@@ -206,21 +209,33 @@ fn run_batch_replaygain(db: &mut LibraryDb, all: bool, limit: Option<usize>, job
                                 .push(format!("{path_str}: {e}"));
                         }
                     }
-                    let n = done_ref.fetch_add(1, Ordering::Relaxed) + 1;
-                    if n.is_multiple_of(50) || n == total {
-                        eprintln!("  Progreso: {n}/{total}");
-                    }
+                    done_ref.fetch_add(1, Ordering::Relaxed);
                 }
             });
         }
-    });
+        drop(res_tx);
 
-    let entries = results.into_inner().unwrap();
-    let updated = db.update_replaygain_batch(&entries)?;
+        for entry in res_rx {
+            pending_batch.push(entry);
+            if pending_batch.len() >= 25 {
+                let u = db.update_replaygain_batch(&pending_batch)?;
+                total_updated += u;
+                saved.store(total_updated, Ordering::Relaxed);
+                pending_batch.clear();
+                let n = done.load(Ordering::Relaxed);
+                eprintln!("  Progreso: {n}/{total} (guardadas en DB: {total_updated})");
+            }
+        }
+        Ok::<(), anyhow::Error>(())
+    })?;
+
+    if !pending_batch.is_empty() {
+        total_updated += db.update_replaygain_batch(&pending_batch)?;
+    }
     let errs = errors.into_inner().unwrap();
 
     println!(
-        "Completado en {:.2} s — guardadas: {updated}/{total}",
+        "Completado en {:.2} s — guardadas: {total_updated}/{total}",
         started.elapsed().as_secs_f64()
     );
     if !errs.is_empty() {

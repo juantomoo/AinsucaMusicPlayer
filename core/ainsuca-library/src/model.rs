@@ -72,6 +72,27 @@ pub struct FormatCount {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AlbumSummary {
+    pub album: String,
+    pub artist: String,
+    pub year: Option<i32>,
+    pub track_count: u64,
+    pub duration_ms: u64,
+    pub representative_path: String,
+    pub cover_path: Option<String>,
+    pub has_embedded_cover: bool,
+    pub format: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ArtistSummary {
+    pub artist: String,
+    pub track_count: u64,
+    pub album_count: u64,
+    pub duration_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LibraryStats {
     pub total_tracks: u64,
     pub total_artists: u64,

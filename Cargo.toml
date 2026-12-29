@@ -5,6 +5,7 @@ members = [
     "core/ainsuca-audio",
     "core/ainsuca-queue",
     "apps/ainsuca-cli",
+    "apps/ainsuca-desktop",
 ]
 
 [workspace.package]
@@ -23,6 +24,20 @@ anyhow = "1.0"
 clap = { version = "4.6", features = ["derive"] }
 crossterm = "0.29"
 ebur128 = "0.1"
+iced = { version = "0.14", default-features = false, features = [
+    "canvas",
+    "crisp",
+    "fira-sans",
+    "image",
+    "svg",
+    "smol",
+    "tiny-skia",
+    "wayland",
+    "wgpu",
+    "x11",
+    "advanced",
+] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 lofty = "0.26"
 ratatui = "0.30"
 rusqlite = { version = "0.44", features = ["bundled"] }

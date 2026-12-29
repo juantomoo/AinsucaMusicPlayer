@@ -8,7 +8,8 @@
 core/ainsuca-library   ──┐
 core/ainsuca-audio     ──┼──► apps/ainsuca-cli          (Fase 0 — verificación real)
 core/ainsuca-queue     ──┘
-                          ├──► flutter_rust_bridge v2   (Fase 1 — Fedora Linux + Android + Desktop/iOS)
+                          ├──► apps/ainsuca-desktop     (App nativa de escritorio — Iced 0.14 + wgpu/tiny-skia)
+                          ├──► flutter_rust_bridge v2   (Android / expansión multiplataforma)
                           ├──► UniFFI                   (Fase 4 — tvOS / extensiones nativas)
                           └──► WASM / playerd HTTP+WS   (Fase 3–5 — Web/PWA, Tizen, webOS, Roku)
 ```
@@ -42,8 +43,14 @@ core/ainsuca-queue     ──┘
 - **Shuffle** Fisher-Yates determinista (inyectable por semilla para tests reproducibles), preservando la pista actual en primera posición del orden mezclado.
 - Historial acotado y pila **Undo / Redo** de mutaciones de cola.
 
-### 4. `apps/ainsuca-cli` (CLI + TUI `ratatui`)
-- Comandos: `scan`, `stats`, `search`, `artists`, `duplicates`, `replaygain` (lote paralelo con `std::thread::scope`), `mood`, `loudness`, `play` (`--replaygain`, `--eq`, `--shuffle`) y `tui`.
+### 4. `apps/ainsuca-desktop` (App nativa `iced 0.14`)
+- Interfaz **Obsidian Glass** 100% Rust puro con Wayland/X11 (`wgpu` + `tiny-skia` + `cosmic-text`), sin depender de GTK/WebKit.
+- **Portadas (`covers.rs`):** extrae portadas embebidas o externas vía `ainsuca-library::extract_cover_bytes`, genera miniaturas `220×220` con `image 0.25` en `~/.cache/ainsuca/covers/` desde un hilo dedicado.
+- **Widgets `Canvas` (`widgets.rs`):** emblema vectorial `AinsucaLogo`, `PlaceholderCover` y **`MoodbarSeekBar`** cromática de 24 bits interactiva (clic y arrastre para buscar posición).
+- **Vistas:** `Álbumes` (grilla con paginación y detalle), `Canciones`, `Artistas` (maestro-detalle), `Cola`, `Ecualizador` (10 bandas + 5 presets + ReplayGain 2.0 + preamp), `Duplicados` (solo lectura) y `Biblioteca` (escaneo y lote EBU R128 cancelable con guardado incremental cada 25 pistas).
+
+### 5. `apps/ainsuca-cli` (CLI + TUI `ratatui`)
+- Comandos: `scan`, `stats`, `search`, `artists`, `duplicates`, `replaygain` (lote paralelo con `std::thread::scope` y guardado en SQLite cada 25 pistas), `mood`, `loudness`, `play` (`--replaygain`, `--eq`, `--shuffle`) y `tui`.
 - **`tui.rs` (`ratatui 0.30` + `crossterm 0.29`):** vistas `Biblioteca`, `Cola` y `EQ` (5 presets), búsqueda FTS5 en vivo, *guard* `Drop` de restauración de terminal y barra de progreso cromática real de **24 bits** construida desde los `.mood` (color pleno reproducido, cursor blanco, futuro atenuado al 38%).
 
 ## Seguridad e higiene de licencias

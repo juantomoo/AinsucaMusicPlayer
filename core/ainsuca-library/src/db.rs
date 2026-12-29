@@ -5,7 +5,7 @@ use std::path::Path;
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use crate::error::{LibraryError, Result};
-use crate::model::{FormatCount, LibraryStats, Playlist, Track, TrackInput};
+use crate::model::{AlbumSummary, ArtistSummary, FormatCount, LibraryStats, Playlist, Track, TrackInput};
 
 const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS tracks (
@@ -320,6 +320,105 @@ impl LibraryDb {
             params![track_id],
         )?;
         Ok(())
+    }
+
+    pub fn list_albums(&self, query: Option<&str>) -> Result<Vec<AlbumSummary>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT
+                album,
+                COALESCE(album_artist, MIN(artist)) AS display_artist,
+                MAX(year) AS yr,
+                COUNT(*) AS cnt,
+                COALESCE(SUM(duration_ms), 0) AS dur,
+                MIN(path) AS rep_path,
+                MAX(cover_path) AS ext_cover,
+                MAX(has_embedded_cover) AS emb,
+                MIN(format) AS fmt
+             FROM tracks
+             GROUP BY album, COALESCE(album_artist, artist)
+             ORDER BY album COLLATE NOCASE ASC, display_artist COLLATE NOCASE ASC",
+        )?;
+        let filter = query
+            .map(|q| q.trim().to_lowercase())
+            .filter(|q| !q.is_empty());
+        let rows = stmt.query_map([], |r| {
+            Ok(AlbumSummary {
+                album: r.get(0)?,
+                artist: r.get(1)?,
+                year: r.get(2)?,
+                track_count: r.get::<_, i64>(3)? as u64,
+                duration_ms: r.get::<_, i64>(4)? as u64,
+                representative_path: r.get(5)?,
+                cover_path: r.get(6)?,
+                has_embedded_cover: r.get::<_, i64>(7)? != 0,
+                format: r.get(8)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let a = row?;
+            if let Some(ref f) = filter
+                && !a.album.to_lowercase().contains(f)
+                && !a.artist.to_lowercase().contains(f)
+            {
+                continue;
+            }
+            out.push(a);
+        }
+        Ok(out)
+    }
+
+    pub fn list_tracks_by_album(&self, album: &str, artist: &str) -> Result<Vec<Track>> {
+        let sql = format!(
+            "SELECT {TRACK_COLUMNS} FROM tracks \
+             WHERE album = ?1 AND COALESCE(album_artist, artist) = ?2 \
+             ORDER BY COALESCE(disc_number, 1) ASC, COALESCE(track_number, 0) ASC, title COLLATE NOCASE ASC"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(params![album, artist], row_to_track)?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into)
+    }
+
+    pub fn list_artist_summaries(&self, query: Option<&str>) -> Result<Vec<ArtistSummary>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT artist, COUNT(*) AS cnt, COUNT(DISTINCT album) AS alb, COALESCE(SUM(duration_ms), 0) AS dur \
+             FROM tracks GROUP BY artist ORDER BY artist COLLATE NOCASE ASC",
+        )?;
+        let filter = query
+            .map(|q| q.trim().to_lowercase())
+            .filter(|q| !q.is_empty());
+        let rows = stmt.query_map([], |r| {
+            Ok(ArtistSummary {
+                artist: r.get(0)?,
+                track_count: r.get::<_, i64>(1)? as u64,
+                album_count: r.get::<_, i64>(2)? as u64,
+                duration_ms: r.get::<_, i64>(3)? as u64,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let a = row?;
+            if let Some(ref f) = filter
+                && !a.artist.to_lowercase().contains(f)
+            {
+                continue;
+            }
+            out.push(a);
+        }
+        Ok(out)
+    }
+
+    pub fn list_tracks_by_artist(&self, artist: &str) -> Result<Vec<Track>> {
+        let sql = format!(
+            "SELECT {TRACK_COLUMNS} FROM tracks \
+             WHERE artist = ?1 \
+             ORDER BY album COLLATE NOCASE ASC, COALESCE(disc_number, 1) ASC, COALESCE(track_number, 0) ASC, title COLLATE NOCASE ASC"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(params![artist], row_to_track)?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into)
     }
 
     pub fn list_artists(&self, limit: usize) -> Result<Vec<(String, u64)>> {
