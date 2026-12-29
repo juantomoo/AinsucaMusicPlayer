@@ -173,6 +173,48 @@ fn parse_albums(html: &str, default_artist: &str, limit: usize) -> Vec<Streaming
     out
 }
 
+fn strip_html_tags(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut in_tag = false;
+    for ch in input.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Extrae el atributo `content="..."` de una etiqueta `<meta ... itemprop="prop" ...>`
+/// leyendo cada etiqueta `<meta ...>` de forma aislada (nunca cruza hacia etiquetas previas).
+fn extract_meta_content(row: &str, itemprop: &str) -> Option<String> {
+    let needle = format!("itemprop=\"{itemprop}\"");
+    for seg in row.split("<meta ").skip(1) {
+        let tag_end = seg.find('>').unwrap_or(seg.len());
+        let tag = &seg[..tag_end];
+        if !tag.contains(&needle) {
+            continue;
+        }
+        if let Some(val) = extract_between(tag, "content=\"", "\"") {
+            let cleaned = strip_html_tags(&decode_html_entities(val))
+                .trim()
+                .to_string();
+            if !cleaned.is_empty() && !cleaned.contains("itemprop=") {
+                return Some(cleaned);
+            }
+        }
+    }
+    None
+}
+
+fn sanitize_field(raw: &str) -> String {
+    let s = strip_html_tags(&decode_html_entities(raw));
+    let s = s.split("\" itemprop=").next().unwrap_or(&s);
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 fn parse_songs(
     html: &str,
     default_poster: Option<&str>,
@@ -196,17 +238,16 @@ fn parse_songs(
                 extract_between(row, "song__name--search", "</a>")
                     .and_then(|s| s.rsplit_once('>').map(|(_, v)| v))
             })
-            .map(|s| decode_html_entities(s).trim().to_string())
+            .map(sanitize_field)
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "Canción MP3".into());
 
-        let artist = extract_between(row, "content=\"", "\" itemprop=\"byArtist\"")
-            .or_else(|| extract_between(row, "itemprop=\"byArtist\" content=\"", "\""))
+        let artist = extract_meta_content(row, "byArtist")
             .or_else(|| {
                 extract_between(row, "song__artist--search", "</a>")
                     .and_then(|s| s.rsplit_once('>').map(|(_, v)| v))
+                    .map(sanitize_field)
             })
-            .map(|s| decode_html_entities(s).trim().to_string())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| {
                 if default_artist.is_empty() {
@@ -216,13 +257,12 @@ fn parse_songs(
                 }
             });
 
-        let album = extract_between(row, "content=\"", "\" itemprop=\"inAlbum\"")
-            .or_else(|| extract_between(row, "itemprop=\"inAlbum\" content=\"", "\""))
+        let album = extract_meta_content(row, "inAlbum")
             .or_else(|| {
                 extract_between(row, "song__album--search", "</a>")
                     .and_then(|s| s.rsplit_once('>').map(|(_, v)| v))
+                    .map(sanitize_field)
             })
-            .map(|s| decode_html_entities(s).trim().to_string())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| default_album.to_string());
 
@@ -348,5 +388,17 @@ mod tests {
             songs[0].stream_url.as_deref(),
             Some("https://listen.musicmp3.ru/3e79dfa45a604b41")
         );
+    }
+
+    #[test]
+    fn parses_musicmp3_multi_meta_row_without_leaking_html() {
+        let row = r##"<tr class="song" id="track2"><td class="song__play_button"><a class="player__play_btn js_play_btn" href="#" rel="0769ad3e0cf051f4"/></td><td class="song__name"><meta content="https://musicmp3.ru/artist_gnarls-barkley__album_st-elsewhere.html#2" itemprop="url"/><meta content="PT00H02M59S" itemprop="duration"/><meta content="St. Elsewhere" itemprop="inAlbum"/><meta content="Gnarls Barkley" itemprop="byArtist"/><span itemprop="name">Crazy</span><div class="jp-seek-bar" data-time="179"></div></td></tr>"##;
+        let songs = parse_songs(row, None, "", "", 10);
+        assert_eq!(songs.len(), 1);
+        assert_eq!(songs[0].title, "Crazy");
+        assert_eq!(songs[0].artist, "Gnarls Barkley");
+        assert_eq!(songs[0].meta, "St. Elsewhere");
+        assert_eq!(songs[0].duration_ms, Some(179_000));
+        assert!(!songs[0].artist.contains("itemprop"));
     }
 }

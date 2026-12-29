@@ -15,21 +15,24 @@ use ainsuca_audio::{
 };
 use ainsuca_library::{
     AlbumSummary, ArtistSummary, DuplicateReport, LibraryDb, LibraryStats, Moodbar, Track,
-    find_duplicates, scan_directory,
+    find_duplicates, normalize_key_part, scan_directory,
 };
 use ainsuca_online::{
-    ArchiveCategory, AudiusGenre, LyricsResult, MUSICMP3_CATEGORIES, MusicMp3Category,
-    RADIO_CATEGORIES, RadioCategory, RadioStation, StreamingItem, StreamingKind, StreamingSource,
-    fetch_archive_albums, fetch_archive_tracks, fetch_audius_tracks, fetch_hearthis_tracks,
-    fetch_lrclib_lyrics, fetch_musicmp3_album_tracks, fetch_musicmp3_catalog, fetch_radio_browser,
+    ArchiveCategory, AudiusGenre, LyricCue, LyricsResult, MUSICMP3_CATEGORIES, MusicMp3Category,
+    RADIO_CATEGORIES, RadioCategory, RadioStation, RichMediaInfo, StreamingItem, StreamingKind,
+    StreamingSource, fetch_archive_albums, fetch_archive_tracks, fetch_audius_tracks,
+    fetch_hearthis_tracks, fetch_lrclib_candidates, fetch_lrclib_lyrics,
+    fetch_musicmp3_album_tracks, fetch_musicmp3_catalog, fetch_radio_browser,
+    fetch_rich_media_info, format_lrc, lyrics_from_raw_text,
 };
 use ainsuca_queue::{PlayQueue, RepeatMode};
 use iced::widget::{
-    button, canvas, column, container, image as img_widget, responsive, row, scrollable, slider,
-    space, stack, text, text_input,
+    button, canvas, column, container, image as img_widget, operation, responsive, row,
+    scrollable, slider, space, stack, text, text_editor, text_input,
 };
 use iced::{
-    Alignment, ContentFit, Element, Length, Size, Subscription, Task, keyboard, time, window,
+    Alignment, Color, ContentFit, Element, Length, Size, Subscription, Task, keyboard, time,
+    window,
 };
 
 use covers::CoverCache;
@@ -119,6 +122,7 @@ enum StageMode {
 struct NowPlayingMeta {
     title: String,
     artist: String,
+    album: String,
     subtitle: String,
     badge: String,
     cover_key: Option<String>,
@@ -160,6 +164,14 @@ enum BgEvent {
     LyricsLoaded {
         req_id: u64,
         result: Result<LyricsResult, String>,
+    },
+    LyricsCandidatesLoaded {
+        req_id: u64,
+        result: Result<Vec<LyricsResult>, String>,
+    },
+    RichInfoLoaded {
+        req_id: u64,
+        info: RichMediaInfo,
     },
 }
 
@@ -223,6 +235,18 @@ enum Message {
     CancelReplayGain,
     RefreshDuplicates,
     RetryLyrics,
+    ToggleLyricsSearch,
+    LyricsSearchChanged(String),
+    SubmitLyricsSearch,
+    PickLyricsCandidate(LyricsResult),
+    ToggleLyricsEdit,
+    LyricsEditorAction(text_editor::Action),
+    StampLyricTime,
+    SaveLyrics,
+    ResetSavedLyrics,
+    AdjustLyricsOffset(i64),
+    ToggleInfoDrawer,
+    RetryRichInfo,
     KeyPressed(keyboard::Key, keyboard::Modifiers),
 }
 
@@ -238,12 +262,34 @@ struct AinsucaApp {
     prev_page: Page,
     pulse_phase: f32,
 
-    // Letras sincronizadas (LRCLIB)
+    // Letras sincronizadas (LRCLIB + SQLite local + editor)
     lyrics_req_id: u64,
     lyrics_track_sig: String,
     lyrics_loading: bool,
     lyrics_error: Option<String>,
     lyrics_data: Option<LyricsResult>,
+    lyrics_scroll_id: iced::widget::Id,
+    last_active_lyric_idx: Option<usize>,
+    lyrics_offset_ms: i64,
+    lyrics_source_label: String,
+    lyrics_is_saved: bool,
+    lyrics_search_open: bool,
+    lyrics_search_query: String,
+    lyrics_candidates: Vec<LyricsResult>,
+    lyrics_candidates_loading: bool,
+    lyrics_candidates_req_id: u64,
+    lyrics_candidates_error: Option<String>,
+    lyrics_editing: bool,
+    lyrics_editor_content: text_editor::Content,
+
+    // Fondos ambientales e información enriquecida (Deezer + Wikipedia)
+    rich_info: Option<RichMediaInfo>,
+    rich_info_req_id: u64,
+    rich_info_sig: String,
+    rich_info_loading: bool,
+    show_info_drawer: bool,
+    preferred_backdrop_key: Option<String>,
+    fallback_backdrop_key: Option<String>,
 
     page: Page,
     search_query: String,
@@ -384,6 +430,59 @@ fn truncate(s: &str, max_chars: usize) -> String {
     }
 }
 
+fn lyrics_track_key(artist: &str, title: &str) -> String {
+    format!(
+        "{}::{}",
+        normalize_key_part(artist),
+        normalize_key_part(title)
+    )
+}
+
+fn format_lrc_timestamp(ms: u64) -> String {
+    let mins = ms / 60_000;
+    let secs = (ms % 60_000) / 1_000;
+    let centis = (ms % 1_000) / 10;
+    format!("[{mins:02}:{secs:02}.{centis:02}]")
+}
+
+fn strip_leading_lrc_tags(line: &str) -> &str {
+    let mut rest = line.trim_start();
+    while let Some(after_open) = rest.strip_prefix('[') {
+        let Some((tag, after)) = after_open.split_once(']') else {
+            break;
+        };
+        let is_ts = tag
+            .split_once(':')
+            .is_some_and(|(m, s)| {
+                !m.is_empty()
+                    && m.chars().all(|c| c.is_ascii_digit())
+                    && !s.is_empty()
+                    && s.chars().all(|c| c.is_ascii_digit() || c == '.')
+            });
+        if is_ts {
+            rest = after.trim_start();
+        } else {
+            break;
+        }
+    }
+    rest
+}
+
+/// Estima la posición vertical Y de una línea de letra (considerando saltos de línea)
+/// para centrarla suavemente en el scrollable sin saltos bruscos.
+fn estimate_lyric_y(cues: &[LyricCue], active_idx: usize) -> f32 {
+    let mut y = 110.0_f32; // spacer superior
+    for (i, cue) in cues.iter().enumerate() {
+        if i == active_idx {
+            break;
+        }
+        let chars = cue.text.chars().count().max(1) as f32;
+        let wrapped_lines = (chars / 46.0).ceil().max(1.0);
+        y += wrapped_lines * 23.0 + 22.0; // padding + spacing editorial
+    }
+    (y - 165.0).max(0.0)
+}
+
 impl AinsucaApp {
     fn boot() -> (Self, Task<Message>) {
         let db_path = default_db_path();
@@ -429,6 +528,26 @@ impl AinsucaApp {
             lyrics_loading: false,
             lyrics_error: None,
             lyrics_data: None,
+            lyrics_scroll_id: iced::widget::Id::unique(),
+            last_active_lyric_idx: None,
+            lyrics_offset_ms: 0,
+            lyrics_source_label: String::new(),
+            lyrics_is_saved: false,
+            lyrics_search_open: false,
+            lyrics_search_query: String::new(),
+            lyrics_candidates: Vec::new(),
+            lyrics_candidates_loading: false,
+            lyrics_candidates_req_id: 0,
+            lyrics_candidates_error: None,
+            lyrics_editing: false,
+            lyrics_editor_content: text_editor::Content::new(),
+            rich_info: None,
+            rich_info_req_id: 0,
+            rich_info_sig: String::new(),
+            rich_info_loading: false,
+            show_info_drawer: false,
+            preferred_backdrop_key: None,
+            fallback_backdrop_key: None,
             page: start_page,
             search_query: String::new(),
             search_id: iced::widget::Id::unique(),
@@ -594,27 +713,54 @@ impl AinsucaApp {
     }
 
     fn ensure_lyrics_loaded(&mut self, force: bool) {
-        let Some(np) = &self.now_playing else {
+        let Some(np) = self.now_playing.clone() else {
             return;
         };
         if np.is_live {
             self.lyrics_data = None;
             self.lyrics_loading = false;
             self.lyrics_error = None;
+            self.lyrics_is_saved = false;
+            self.lyrics_source_label.clear();
             return;
         }
-        let sig = format!("{}::{}", np.artist, np.title);
-        if !force && sig == self.lyrics_track_sig && (self.lyrics_loading || self.lyrics_data.is_some()) {
+        let sig = lyrics_track_key(&np.artist, &np.title);
+        if !force
+            && sig == self.lyrics_track_sig
+            && (self.lyrics_loading || self.lyrics_data.is_some())
+        {
             return;
         }
+        self.lyrics_track_sig = sig.clone();
+        self.last_active_lyric_idx = None;
+        self.lyrics_error = None;
+
+        // Prioridad 1: letra guardada/corregida localmente en SQLite (funciona offline).
+        if !force
+            && let Ok(Some((raw, offset_ms, source))) = self.db.load_lyrics(&sig)
+        {
+            let parsed = lyrics_from_raw_text(&raw, &np.title, &np.artist);
+            self.lyrics_data = Some(parsed);
+            self.lyrics_offset_ms = offset_ms;
+            self.lyrics_is_saved = true;
+            self.lyrics_loading = false;
+            self.lyrics_source_label = if source == "lrclib-manual" {
+                "LRCLIB (elegida)".into()
+            } else {
+                "Guardada".into()
+            };
+            return;
+        }
+
         self.lyrics_req_id += 1;
         let req_id = self.lyrics_req_id;
-        self.lyrics_track_sig = sig;
         self.lyrics_loading = true;
-        self.lyrics_error = None;
         self.lyrics_data = None;
-        let title = np.title.clone();
-        let artist = np.artist.clone();
+        self.lyrics_offset_ms = 0;
+        self.lyrics_is_saved = false;
+        self.lyrics_source_label.clear();
+        let title = np.title;
+        let artist = np.artist;
         let tx = self.bg_tx.clone();
         thread::spawn(move || {
             let res = fetch_lrclib_lyrics(&title, &artist).map_err(|e| e.to_string());
@@ -625,14 +771,156 @@ impl AinsucaApp {
         });
     }
 
+    fn ensure_rich_info_loaded(&mut self, force: bool) {
+        let Some(np) = self.now_playing.clone() else {
+            return;
+        };
+        if np.is_live {
+            self.rich_info = None;
+            self.rich_info_loading = false;
+            self.rich_info_sig.clear();
+            return;
+        }
+        let sig = format!(
+            "{}::{}",
+            normalize_key_part(&np.artist),
+            normalize_key_part(&np.album)
+        );
+        if !force
+            && sig == self.rich_info_sig
+            && (self.rich_info_loading || self.rich_info.is_some())
+        {
+            return;
+        }
+        self.rich_info_req_id += 1;
+        let req_id = self.rich_info_req_id;
+        self.rich_info_sig = sig;
+        self.rich_info_loading = true;
+        let artist = np.artist;
+        let album = np.album;
+        let tx = self.bg_tx.clone();
+        thread::spawn(move || {
+            let info = fetch_rich_media_info(&artist, &album);
+            let _ = tx.send(BgEvent::RichInfoLoaded { req_id, info });
+        });
+    }
+
+    fn maybe_autoscroll_lyrics(&mut self) -> Task<Message> {
+        if self.page != Page::NowPlaying
+            || self.stage_mode != StageMode::Lyrics
+            || self.lyrics_editing
+            || self.lyrics_search_open
+        {
+            return Task::none();
+        }
+        let Some(data) = &self.lyrics_data else {
+            return Task::none();
+        };
+        if !data.synced || data.cues.is_empty() {
+            return Task::none();
+        }
+        let eff_pos = (self.snap.position_ms as i64 - self.lyrics_offset_ms).max(0) as u64;
+        let active_idx = data
+            .cues
+            .iter()
+            .rposition(|c| c.time_ms <= eff_pos)
+            .unwrap_or(0);
+        if self.last_active_lyric_idx != Some(active_idx) {
+            self.last_active_lyric_idx = Some(active_idx);
+            let y = estimate_lyric_y(&data.cues, active_idx);
+            return operation::scroll_to(
+                self.lyrics_scroll_id.clone(),
+                scrollable::AbsoluteOffset {
+                    x: Some(0.0),
+                    y: Some(y),
+                },
+            );
+        }
+        Task::none()
+    }
+
+    fn persist_current_lyrics(&mut self, raw_text: &str, source: &str) {
+        let Some(np) = &self.now_playing else {
+            return;
+        };
+        let key = lyrics_track_key(&np.artist, &np.title);
+        if let Err(e) = self
+            .db
+            .save_lyrics(&key, raw_text, self.lyrics_offset_ms, source)
+        {
+            self.toast = format!("Error guardando letra: {e}");
+        } else {
+            self.lyrics_is_saved = true;
+        }
+    }
+
+    fn current_lyrics_raw_text(&self) -> String {
+        let Some(data) = &self.lyrics_data else {
+            return String::new();
+        };
+        if !data.raw_lrc.trim().is_empty() {
+            data.raw_lrc.clone()
+        } else if !data.cues.is_empty() {
+            format_lrc(&data.cues)
+        } else {
+            data.plain_lines.join("\n")
+        }
+    }
+
+    fn start_lyrics_search(&mut self) {
+        let q = self.lyrics_search_query.trim().to_string();
+        if q.is_empty() {
+            return;
+        }
+        self.lyrics_candidates_req_id += 1;
+        let req_id = self.lyrics_candidates_req_id;
+        self.lyrics_candidates_loading = true;
+        self.lyrics_candidates_error = None;
+        let tx = self.bg_tx.clone();
+        thread::spawn(move || {
+            let res = fetch_lrclib_candidates(&q).map_err(|e| e.to_string());
+            let _ = tx.send(BgEvent::LyricsCandidatesLoaded {
+                req_id,
+                result: res,
+            });
+        });
+    }
+
+    fn request_backdrop_for_track(&mut self, t: &Track) {
+        let key = format!("bg:alb:{}::{}", t.artist, t.album);
+        self.covers
+            .request_local_backdrop(key.clone(), PathBuf::from(&t.path), t.cover_path.clone());
+        self.fallback_backdrop_key = Some(key);
+        self.preferred_backdrop_key = None;
+    }
+
     fn set_now_playing(&mut self, meta: NowPlayingMeta) {
-        let sig = format!("{}::{}", meta.artist, meta.title);
+        let sig = lyrics_track_key(&meta.artist, &meta.title);
         if sig != self.lyrics_track_sig {
             self.lyrics_data = None;
             self.lyrics_error = None;
             self.lyrics_track_sig.clear();
+            self.last_active_lyric_idx = None;
+            self.lyrics_offset_ms = 0;
+            self.lyrics_is_saved = false;
+            self.lyrics_source_label.clear();
+            self.lyrics_editing = false;
+            self.lyrics_search_open = false;
+            self.lyrics_search_query.clear();
+            self.lyrics_candidates.clear();
+            self.lyrics_candidates_error = None;
+        }
+        let info_sig = format!(
+            "{}::{}",
+            normalize_key_part(&meta.artist),
+            normalize_key_part(&meta.album)
+        );
+        if info_sig != self.rich_info_sig {
+            self.rich_info = None;
+            self.rich_info_sig.clear();
         }
         self.now_playing = Some(meta);
+        self.ensure_rich_info_loaded(false);
         if self.page == Page::NowPlaying && self.stage_mode == StageMode::Lyrics {
             self.ensure_lyrics_loaded(false);
         }
@@ -645,6 +933,7 @@ impl AinsucaApp {
             self.sync_upcoming();
             self.load_current_mood();
             self.request_track_cover(&track);
+            self.request_backdrop_for_track(&track);
             let _ = self.db.increment_play_count(track.id);
             let rg_label = match (self.rg_enabled, track.rg_track_gain_db) {
                 (true, Some(g)) => format!("{} · RG {g:+.1} dB", track.format.to_uppercase()),
@@ -653,6 +942,7 @@ impl AinsucaApp {
             self.set_now_playing(NowPlayingMeta {
                 title: track.title.clone(),
                 artist: track.artist.clone(),
+                album: track.album.clone(),
                 subtitle: format!("{} · {}", track.artist, track.album),
                 badge: rg_label,
                 cover_key: Some(format!("alb:{}::{}", track.artist, track.album)),
@@ -766,7 +1056,13 @@ impl AinsucaApp {
         let cover_key = format!("rad:{}", st.id);
         if let Some(ref url) = st.artwork_url {
             self.covers.request_url(cover_key.clone(), url.clone());
+            let bg_key = format!("bg:rad:{}", st.id);
+            self.covers.request_url_backdrop(bg_key.clone(), url.clone());
+            self.fallback_backdrop_key = Some(bg_key);
+        } else {
+            self.fallback_backdrop_key = None;
         }
+        self.preferred_backdrop_key = None;
         let codec_info = if st.bitrate_kbps > 0 {
             format!("{} {}k", st.codec, st.bitrate_kbps)
         } else {
@@ -775,6 +1071,7 @@ impl AinsucaApp {
         self.set_now_playing(NowPlayingMeta {
             title: st.name.clone(),
             artist: st.source.clone(),
+            album: String::new(),
             subtitle: format!("{} · {}", st.source, st.country),
             badge: format!("EN VIVO · {codec_info}"),
             cover_key: st.artwork_url.as_ref().map(|_| cover_key),
@@ -801,11 +1098,30 @@ impl AinsucaApp {
         let cover_key = format!("str:{}", item.id);
         if let Some(ref art) = item.artwork_url {
             self.covers.request_url(cover_key.clone(), art.clone());
+            let bg_key = format!("bg:str:{}", item.id);
+            self.covers.request_url_backdrop(bg_key.clone(), art.clone());
+            self.fallback_backdrop_key = Some(bg_key);
+        } else {
+            self.fallback_backdrop_key = None;
         }
+        self.preferred_backdrop_key = None;
+        let clean_album = if item.meta.eq_ignore_ascii_case("MP3")
+            || item.meta.to_lowercase().contains("itemprop=")
+        {
+            String::new()
+        } else {
+            item.meta.clone()
+        };
+        let subtitle = if !clean_album.is_empty() {
+            format!("{} · {}", item.artist, clean_album)
+        } else {
+            format!("{} · {}", item.artist, item.source)
+        };
         self.set_now_playing(NowPlayingMeta {
             title: item.title.clone(),
             artist: item.artist.clone(),
-            subtitle: format!("{} · {}", item.artist, item.source),
+            album: clean_album,
+            subtitle,
             badge: item.source.to_uppercase(),
             cover_key: item.artwork_url.as_ref().map(|_| cover_key),
             cover_fallback: item.title.clone(),
@@ -964,7 +1280,8 @@ impl AinsucaApp {
         });
     }
 
-    fn drain_bg_events(&mut self) {
+    fn drain_bg_events(&mut self) -> bool {
+        let mut lyrics_changed = false;
         let mut events = Vec::new();
         if let Some(rx) = self.bg_rx.as_ref() {
             while let Ok(ev) = rx.try_recv() {
@@ -1068,16 +1385,77 @@ impl AinsucaApp {
                     self.lyrics_loading = false;
                     match result {
                         Ok(data) => {
+                            if data.found {
+                                self.lyrics_source_label = format!(
+                                    "LRCLIB · {} — {}",
+                                    data.matched_artist, data.matched_title
+                                );
+                            } else {
+                                self.lyrics_source_label.clear();
+                            }
                             self.lyrics_data = Some(data);
                             self.lyrics_error = None;
+                            self.last_active_lyric_idx = None;
+                            lyrics_changed = true;
                         }
                         Err(e) => {
                             self.lyrics_error = Some(e);
                         }
                     }
                 }
+                BgEvent::LyricsCandidatesLoaded { req_id, result } => {
+                    if req_id != self.lyrics_candidates_req_id {
+                        continue;
+                    }
+                    self.lyrics_candidates_loading = false;
+                    match result {
+                        Ok(list) => {
+                            self.lyrics_candidates = list;
+                            self.lyrics_candidates_error = None;
+                        }
+                        Err(e) => {
+                            self.lyrics_candidates_error = Some(e);
+                        }
+                    }
+                }
+                BgEvent::RichInfoLoaded { req_id, info } => {
+                    if req_id != self.rich_info_req_id {
+                        continue;
+                    }
+                    self.rich_info_loading = false;
+                    if let Some(ref url) = info.artist_image_url {
+                        let norm = normalize_key_part(&info.artist_name);
+                        self.covers
+                            .request_url(format!("art:{norm}"), url.clone());
+                        let bg_key = format!("bg:art:{norm}");
+                        self.covers
+                            .request_url_backdrop(bg_key.clone(), url.clone());
+                        self.preferred_backdrop_key = Some(bg_key);
+                    }
+                    if let Some(ref url) = info.album_cover_url {
+                        let alb_key = format!(
+                            "alburl:{}::{}",
+                            normalize_key_part(&info.artist_name),
+                            normalize_key_part(&info.album_title)
+                        );
+                        self.covers.request_url(alb_key.clone(), url.clone());
+                        if self.fallback_backdrop_key.is_none() {
+                            let bg_key = format!("bg:{alb_key}");
+                            self.covers
+                                .request_url_backdrop(bg_key.clone(), url.clone());
+                            self.fallback_backdrop_key = Some(bg_key);
+                        }
+                        if let Some(ref mut np) = self.now_playing
+                            && np.cover_key.is_none()
+                        {
+                            np.cover_key = Some(alb_key);
+                        }
+                    }
+                    self.rich_info = Some(info);
+                }
             }
         }
+        lyrics_changed
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
@@ -1094,9 +1472,11 @@ impl AinsucaApp {
                         if let Some(t) = self.queue.advance().cloned() {
                             let _ = self.db.increment_play_count(t.id);
                             self.request_track_cover(&t);
+                            self.request_backdrop_for_track(&t);
                             self.set_now_playing(NowPlayingMeta {
                                 title: t.title.clone(),
                                 artist: t.artist.clone(),
+                                album: t.album.clone(),
                                 subtitle: format!("{} · {}", t.artist, t.album),
                                 badge: t.format.to_uppercase(),
                                 cover_key: Some(format!("alb:{}::{}", t.artist, t.album)),
@@ -1113,7 +1493,10 @@ impl AinsucaApp {
                     self.last_eos = self.snap.eos_events;
                 }
                 self.covers.poll();
-                self.drain_bg_events();
+                if self.drain_bg_events() {
+                    self.last_active_lyric_idx = None;
+                }
+                return self.maybe_autoscroll_lyrics();
             }
             Message::Navigate(page) => {
                 if page != Page::NowPlaying {
@@ -1131,6 +1514,8 @@ impl AinsucaApp {
                     Page::Streaming if !self.streaming_loaded_once => self.load_streaming(),
                     Page::NowPlaying if self.stage_mode == StageMode::Lyrics => {
                         self.ensure_lyrics_loaded(false);
+                        self.last_active_lyric_idx = None;
+                        return self.maybe_autoscroll_lyrics();
                     }
                     _ => {}
                 }
@@ -1143,6 +1528,8 @@ impl AinsucaApp {
                     self.page = Page::NowPlaying;
                     if self.stage_mode == StageMode::Lyrics {
                         self.ensure_lyrics_loaded(false);
+                        self.last_active_lyric_idx = None;
+                        return self.maybe_autoscroll_lyrics();
                     }
                 }
             }
@@ -1150,13 +1537,141 @@ impl AinsucaApp {
                 self.stage_mode = mode;
                 if mode == StageMode::Lyrics {
                     self.ensure_lyrics_loaded(false);
+                    self.last_active_lyric_idx = None;
+                    return self.maybe_autoscroll_lyrics();
                 }
             }
             Message::RetryLyrics => self.ensure_lyrics_loaded(true),
+            Message::ToggleLyricsSearch => {
+                self.lyrics_search_open = !self.lyrics_search_open;
+                if self.lyrics_search_open {
+                    self.lyrics_editing = false;
+                    if self.lyrics_search_query.is_empty()
+                        && let Some(np) = &self.now_playing
+                    {
+                        self.lyrics_search_query = format!("{} {}", np.artist, np.title);
+                    }
+                    if self.lyrics_candidates.is_empty() {
+                        self.start_lyrics_search();
+                    }
+                }
+            }
+            Message::LyricsSearchChanged(q) => self.lyrics_search_query = q,
+            Message::SubmitLyricsSearch => self.start_lyrics_search(),
+            Message::PickLyricsCandidate(cand) => {
+                let raw = if !cand.raw_lrc.trim().is_empty() {
+                    cand.raw_lrc.clone()
+                } else if !cand.cues.is_empty() {
+                    format_lrc(&cand.cues)
+                } else {
+                    cand.plain_lines.join("\n")
+                };
+                self.lyrics_offset_ms = 0;
+                self.lyrics_source_label = format!(
+                    "LRCLIB (elegida) · {} — {}",
+                    cand.matched_artist, cand.matched_title
+                );
+                self.persist_current_lyrics(&raw, "lrclib-manual");
+                self.lyrics_data = Some(cand);
+                self.lyrics_error = None;
+                self.lyrics_search_open = false;
+                self.last_active_lyric_idx = None;
+                self.toast = "Letra guardada para esta canción".into();
+                return self.maybe_autoscroll_lyrics();
+            }
+            Message::ToggleLyricsEdit => {
+                self.lyrics_editing = !self.lyrics_editing;
+                if self.lyrics_editing {
+                    self.lyrics_search_open = false;
+                    let seed = self.current_lyrics_raw_text();
+                    self.lyrics_editor_content = text_editor::Content::with_text(&seed);
+                } else {
+                    self.last_active_lyric_idx = None;
+                    return self.maybe_autoscroll_lyrics();
+                }
+            }
+            Message::LyricsEditorAction(action) => {
+                self.lyrics_editor_content.perform(action);
+            }
+            Message::StampLyricTime => {
+                let cur_line = self.lyrics_editor_content.cursor().position.line;
+                let text_now = self.lyrics_editor_content.text();
+                let mut lines: Vec<String> = text_now.lines().map(ToString::to_string).collect();
+                if cur_line < lines.len() {
+                    let body = strip_leading_lrc_tags(&lines[cur_line]).to_string();
+                    let ts = format_lrc_timestamp(self.snap.position_ms);
+                    lines[cur_line] = format!("{ts} {body}");
+                    let next_line = (cur_line + 1).min(lines.len().saturating_sub(1));
+                    self.lyrics_editor_content = text_editor::Content::with_text(&lines.join("\n"));
+                    self.lyrics_editor_content.move_to(text_editor::Cursor {
+                        position: text_editor::Position {
+                            line: next_line,
+                            column: 0,
+                        },
+                        selection: None,
+                    });
+                }
+            }
+            Message::SaveLyrics => {
+                let raw = self.lyrics_editor_content.text();
+                let (title, artist) = self
+                    .now_playing
+                    .as_ref()
+                    .map(|n| (n.title.clone(), n.artist.clone()))
+                    .unwrap_or_default();
+                let parsed = lyrics_from_raw_text(&raw, &title, &artist);
+                self.persist_current_lyrics(&raw, "user");
+                self.lyrics_data = Some(parsed);
+                self.lyrics_source_label = "Guardada".into();
+                self.lyrics_error = None;
+                self.lyrics_editing = false;
+                self.last_active_lyric_idx = None;
+                self.toast = "Letra y tiempos guardados localmente".into();
+                return self.maybe_autoscroll_lyrics();
+            }
+            Message::ResetSavedLyrics => {
+                if let Some(np) = &self.now_playing {
+                    let key = lyrics_track_key(&np.artist, &np.title);
+                    let _ = self.db.delete_lyrics(&key);
+                }
+                self.lyrics_is_saved = false;
+                self.lyrics_offset_ms = 0;
+                self.lyrics_editing = false;
+                self.lyrics_search_open = false;
+                self.ensure_lyrics_loaded(true);
+                self.toast = "Restableciendo letra desde LRCLIB…".into();
+            }
+            Message::AdjustLyricsOffset(delta_ms) => {
+                if delta_ms == 0 {
+                    self.lyrics_offset_ms = 0;
+                } else {
+                    self.lyrics_offset_ms = (self.lyrics_offset_ms + delta_ms).clamp(-15_000, 15_000);
+                }
+                let raw = self.current_lyrics_raw_text();
+                if !raw.is_empty() {
+                    let src = if self.lyrics_source_label.contains("elegida") {
+                        "lrclib-manual"
+                    } else {
+                        "user"
+                    };
+                    self.persist_current_lyrics(&raw, src);
+                }
+                self.last_active_lyric_idx = None;
+                return self.maybe_autoscroll_lyrics();
+            }
+            Message::ToggleInfoDrawer => {
+                self.show_info_drawer = !self.show_info_drawer;
+                if self.show_info_drawer && self.rich_info.is_none() && !self.rich_info_loading {
+                    self.ensure_rich_info_loaded(true);
+                }
+            }
+            Message::RetryRichInfo => self.ensure_rich_info_loaded(true),
             Message::SeekMs(ms) => {
                 if !self.snap.is_live {
                     let _ = self.engine.send(EngineCommand::SeekMs(ms));
                     self.snap.position_ms = ms;
+                    self.last_active_lyric_idx = None;
+                    return self.maybe_autoscroll_lyrics();
                 }
             }
             Message::SearchChanged(q) => match self.page {
@@ -1299,6 +1814,11 @@ impl AinsucaApp {
                 self.current_mood = None;
                 self.now_playing = None;
                 self.lyrics_data = None;
+                self.lyrics_editing = false;
+                self.lyrics_search_open = false;
+                self.rich_info = None;
+                self.preferred_backdrop_key = None;
+                self.fallback_backdrop_key = None;
             }
             Message::UndoQueue => {
                 if self.queue.undo() {
@@ -1379,6 +1899,8 @@ impl AinsucaApp {
                     let target = ((dur as f32) * ratio.clamp(0.0, 1.0)) as u64;
                     let _ = self.engine.send(EngineCommand::SeekMs(target));
                     self.snap.position_ms = target;
+                    self.last_active_lyric_idx = None;
+                    return self.maybe_autoscroll_lyrics();
                 }
             }
             Message::VolumeChanged(v) => {
@@ -1595,10 +2117,37 @@ impl AinsucaApp {
             .into()
         };
 
-        stack![backdrop, foreground]
+        let ambient_handle = if self.page == Page::NowPlaying {
+            self.preferred_backdrop_key
+                .as_deref()
+                .and_then(|k| self.covers.get(k))
+                .or_else(|| {
+                    self.fallback_backdrop_key
+                        .as_deref()
+                        .and_then(|k| self.covers.get(k))
+                })
+        } else {
+            None
+        };
+
+        if let Some(handle) = ambient_handle {
+            stack![
+                backdrop,
+                img_widget(handle.clone())
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .content_fit(ContentFit::Cover),
+                foreground,
+            ]
             .width(Length::Fill)
             .height(Length::Fill)
             .into()
+        } else {
+            stack![backdrop, foreground]
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into()
+        }
     }
 
     fn view_floating_dock(&self) -> Element<'_, Message> {
@@ -1871,6 +2420,25 @@ impl AinsucaApp {
                 .padding([7, 14])
                 .style(theme::filter_pill_style(self.stage_mode == StageMode::Lyrics))
                 .on_press(Message::SetStageMode(StageMode::Lyrics)),
+                button(
+                    row![
+                        icon(
+                            Icon::Info,
+                            14.0,
+                            if self.show_info_drawer {
+                                theme::ACCENT_AMBER_LIGHT
+                            } else {
+                                theme::TEXT_SECONDARY
+                            }
+                        ),
+                        text("Info").size(12),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center)
+                )
+                .padding([7, 14])
+                .style(theme::toggle_pill_style(self.show_info_drawer))
+                .on_press(Message::ToggleInfoDrawer),
             ]
             .spacing(6)
             .into(),
@@ -1909,24 +2477,28 @@ impl AinsucaApp {
         .into()
     }
 
-    /// Escenario centrado "En reproducción" con Portada grande, Visuales en vivo (PCM real) y Letras sincronizadas (LRCLIB).
+    /// Escenario centrado "En reproducción" con fondo ambiental difuminado, Portada, Visuales, Letras e Info.
     fn view_now_playing(&self, is_mobile: bool) -> Element<'_, Message> {
         let mode_bar = if is_mobile {
             row![
                 button(text("Portada").size(12))
-                    .padding([6, 12])
+                    .padding([6, 11])
                     .style(theme::filter_pill_style(self.stage_mode == StageMode::Cover))
                     .on_press(Message::SetStageMode(StageMode::Cover)),
                 button(text("Visuales").size(12))
-                    .padding([6, 12])
+                    .padding([6, 11])
                     .style(theme::filter_pill_style(self.stage_mode == StageMode::Visuals))
                     .on_press(Message::SetStageMode(StageMode::Visuals)),
                 button(text("Letras").size(12))
-                    .padding([6, 12])
+                    .padding([6, 11])
                     .style(theme::filter_pill_style(self.stage_mode == StageMode::Lyrics))
                     .on_press(Message::SetStageMode(StageMode::Lyrics)),
+                button(text("Info").size(12))
+                    .padding([6, 11])
+                    .style(theme::toggle_pill_style(self.show_info_drawer))
+                    .on_press(Message::ToggleInfoDrawer),
             ]
-            .spacing(8)
+            .spacing(6)
         } else {
             row![]
         };
@@ -1959,21 +2531,15 @@ impl AinsucaApp {
         let cover_size = if is_mobile { 236.0 } else { 320.0 };
 
         let center_stage: Element<'_, Message> = match self.stage_mode {
-            StageMode::Cover => container(
-                column![
-                    container(self.cover_element(
-                        meta.cover_key.as_deref(),
-                        &meta.cover_fallback,
-                        cover_size,
-                        24.0,
-                    ))
-                    .padding(10)
-                    .style(theme::hero_card_style),
-                ]
-                .align_x(Alignment::Center),
-            )
+            StageMode::Cover => container(self.cover_element(
+                meta.cover_key.as_deref(),
+                &meta.cover_fallback,
+                cover_size,
+                22.0,
+            ))
             .width(Length::Fill)
             .center_x(Length::Fill)
+            .padding([8, 0])
             .into(),
             StageMode::Visuals => container(
                 canvas(AudioVisualizer {
@@ -1982,12 +2548,10 @@ impl AinsucaApp {
                     playing: is_playing,
                 })
                 .width(Length::Fill)
-                .height(if is_mobile { 270.0 } else { 360.0 }),
+                .height(if is_mobile { 260.0 } else { 380.0 }),
             )
             .width(Length::Fill)
-            .max_width(820.0)
-            .padding(12)
-            .style(theme::bento_card_style)
+            .max_width(860.0)
             .into(),
             StageMode::Lyrics => self.view_lyrics_panel(meta, is_mobile),
         };
@@ -2004,20 +2568,24 @@ impl AinsucaApp {
             mode_bar,
             center_stage,
             column![
-                container(text(&meta.badge).size(10).color(badge_color))
-                    .padding([3, 10])
-                    .style(theme::pill_container_style(badge_color)),
                 text(&meta.title)
                     .size(if is_mobile { 22 } else { 30 })
                     .color(theme::TEXT_PRIMARY),
-                text(&meta.subtitle)
-                    .size(if is_mobile { 13 } else { 15 })
-                    .color(theme::TEXT_SECONDARY),
+                row![
+                    text(&meta.subtitle)
+                        .size(if is_mobile { 13 } else { 15 })
+                        .color(theme::TEXT_SECONDARY),
+                    container(text(&meta.badge).size(10).color(badge_color))
+                        .padding([2, 8])
+                        .style(theme::pill_container_style(badge_color)),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
             ]
             .spacing(5)
             .align_x(Alignment::Center),
         ]
-        .spacing(16)
+        .spacing(14)
         .align_x(Alignment::Center)
         .width(Length::Fill);
 
@@ -2063,53 +2631,470 @@ impl AinsucaApp {
                 .spacing(16)
                 .align_y(Alignment::Center),
             );
+            if self.show_info_drawer {
+                layout_col = layout_col.push(self.view_info_drawer(meta, true));
+            }
+            return scrollable(
+                container(layout_col)
+                    .width(Length::Fill)
+                    .center_x(Length::Fill)
+                    .padding([10, 14]),
+            )
+            .style(theme::clean_scrollable_style)
+            .height(Length::Fill)
+            .into();
         }
 
-        scrollable(
+        let main_stage = scrollable(
             container(layout_col)
                 .width(Length::Fill)
                 .center_x(Length::Fill)
-                .padding([12, 16]),
+                .padding([8, 12]),
         )
         .style(theme::clean_scrollable_style)
-        .height(Length::Fill)
-        .into()
+        .width(Length::Fill)
+        .height(Length::Fill);
+
+        if self.show_info_drawer {
+            row![main_stage, self.view_info_drawer(meta, false)]
+                .spacing(18)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into()
+        } else {
+            main_stage.into()
+        }
+    }
+
+    fn view_info_drawer(&self, meta: &NowPlayingMeta, is_mobile: bool) -> Element<'_, Message> {
+        let header = row![
+            text("Artista y álbum")
+                .size(14)
+                .color(theme::TEXT_PRIMARY)
+                .width(Length::Fill),
+            button(icon(Icon::Close, 14.0, theme::TEXT_SECONDARY))
+                .padding(4)
+                .style(theme::ghost_icon_button_style)
+                .on_press(Message::ToggleInfoDrawer),
+        ]
+        .align_y(Alignment::Center);
+
+        let body: Element<'_, Message> = if meta.is_live {
+            text("Información editorial no disponible para emisoras de radio en vivo.")
+                .size(13)
+                .color(theme::TEXT_MUTED)
+                .into()
+        } else if self.rich_info_loading && self.rich_info.is_none() {
+            text("Buscando fotos y biografía en Deezer y Wikipedia…")
+                .size(13)
+                .color(theme::ACCENT_AMBER_LIGHT)
+                .into()
+        } else if let Some(info) = &self.rich_info {
+            let art_key = format!("art:{}", normalize_key_part(&info.artist_name));
+            let art_img_key = self
+                .covers
+                .get(&art_key)
+                .map(|_| art_key.as_str())
+                .or(meta.cover_key.as_deref());
+            let alb_key = format!(
+                "alburl:{}::{}",
+                normalize_key_part(&info.artist_name),
+                normalize_key_part(&info.album_title)
+            );
+            let alb_img_key = self
+                .covers
+                .get(&alb_key)
+                .map(|_| alb_key.as_str())
+                .or(meta.cover_key.as_deref());
+
+            let mut col = column![
+                row![
+                    self.cover_element(art_img_key, &info.artist_name, 74.0, 999.0),
+                    column![
+                        text(&info.artist_name)
+                            .size(17)
+                            .color(theme::TEXT_PRIMARY),
+                        text(
+                            info.artist_source
+                                .as_deref()
+                                .unwrap_or("Sin biografía en Wikipedia")
+                        )
+                        .size(11)
+                        .color(theme::TEXT_MUTED),
+                    ]
+                    .spacing(3)
+                    .width(Length::Fill),
+                ]
+                .spacing(12)
+                .align_y(Alignment::Center),
+            ]
+            .spacing(14);
+
+            if let Some(ref bio) = info.artist_bio {
+                col = col.push(
+                    text(bio)
+                        .size(12.5)
+                        .color(theme::TEXT_SECONDARY),
+                );
+            }
+
+            if !info.album_title.is_empty() {
+                col = col.push(
+                    row![
+                        self.cover_element(alb_img_key, &info.album_title, 54.0, 10.0),
+                        column![
+                            text(&info.album_title)
+                                .size(14)
+                                .color(theme::TEXT_PRIMARY),
+                            text(
+                                info.album_source
+                                    .as_deref()
+                                    .unwrap_or("Álbum")
+                            )
+                            .size(11)
+                            .color(theme::TEXT_MUTED),
+                        ]
+                        .spacing(2)
+                        .width(Length::Fill),
+                    ]
+                    .spacing(10)
+                    .align_y(Alignment::Center),
+                );
+                if let Some(ref sum) = info.album_summary {
+                    col = col.push(
+                        text(sum)
+                            .size(12)
+                            .color(theme::TEXT_SECONDARY),
+                    );
+                }
+            }
+            if info.artist_bio.is_none() && info.album_summary.is_none() {
+                col = col.push(
+                    button(text("Reintentar búsqueda").size(12))
+                        .padding([6, 12])
+                        .style(theme::toggle_pill_style(false))
+                        .on_press(Message::RetryRichInfo),
+                );
+            }
+            col.into()
+        } else {
+            column![
+                text("No se encontró información adicional.")
+                    .size(13)
+                    .color(theme::TEXT_MUTED),
+                button(text("Buscar información").size(12))
+                    .padding([6, 12])
+                    .style(theme::toggle_pill_style(false))
+                    .on_press(Message::RetryRichInfo),
+            ]
+            .spacing(10)
+            .into()
+        };
+
+        let drawer = container(
+            column![
+                header,
+                scrollable(body)
+                    .style(theme::clean_scrollable_style)
+                    .height(if is_mobile {
+                        Length::Shrink
+                    } else {
+                        Length::Fill
+                    }),
+            ]
+            .spacing(14),
+        )
+        .padding(18)
+        .width(if is_mobile {
+            Length::Fill
+        } else {
+            Length::Fixed(316.0)
+        })
+        .height(if is_mobile {
+            Length::Shrink
+        } else {
+            Length::Fill
+        })
+        .style(theme::info_drawer_style);
+
+        drawer.into()
     }
 
     fn view_lyrics_panel(&self, meta: &NowPlayingMeta, is_mobile: bool) -> Element<'_, Message> {
-        let height = if is_mobile { 270.0 } else { 360.0 };
-        if meta.is_live {
-            return container(
+        let stage_h = if is_mobile { 300.0 } else { 420.0 };
+        let synced_now = self.lyrics_data.as_ref().is_some_and(|d| d.synced);
+
+        // Barra mínima y abierta de herramientas de letra (buscar otra, editar, sincronizar).
+        let mut tools = row![
+            button(
+                row![
+                    icon(Icon::Search, 13.0, theme::TEXT_SECONDARY),
+                    text("Buscar otra").size(11.5),
+                ]
+                .spacing(5)
+                .align_y(Alignment::Center)
+            )
+            .padding([5, 10])
+            .style(theme::toggle_pill_style(self.lyrics_search_open))
+            .on_press(Message::ToggleLyricsSearch),
+            button(
+                row![
+                    icon(Icon::Edit, 13.0, theme::TEXT_SECONDARY),
+                    text(if self.lyrics_editing {
+                        "Cerrar editor"
+                    } else {
+                        "Editar"
+                    })
+                    .size(11.5),
+                ]
+                .spacing(5)
+                .align_y(Alignment::Center)
+            )
+            .padding([5, 10])
+            .style(theme::toggle_pill_style(self.lyrics_editing))
+            .on_press(Message::ToggleLyricsEdit),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center);
+
+        if synced_now && !self.lyrics_editing && !self.lyrics_search_open {
+            tools = tools
+                .push(space::horizontal().width(6))
+                .push(
+                    button(text("-0.5s").size(11))
+                        .padding([5, 8])
+                        .style(theme::ghost_icon_button_style)
+                        .on_press(Message::AdjustLyricsOffset(-500)),
+                )
+                .push(
+                    button(text("-0.1s").size(11))
+                        .padding([5, 8])
+                        .style(theme::ghost_icon_button_style)
+                        .on_press(Message::AdjustLyricsOffset(-100)),
+                )
+                .push(
+                    button(
+                        text(format!("Sync {:+.1}s", self.lyrics_offset_ms as f32 / 1000.0))
+                            .size(11)
+                            .color(if self.lyrics_offset_ms != 0 {
+                                theme::ACCENT_AMBER_LIGHT
+                            } else {
+                                theme::TEXT_MUTED
+                            }),
+                    )
+                    .padding([5, 8])
+                    .style(theme::ghost_icon_button_style)
+                    .on_press(Message::AdjustLyricsOffset(0)),
+                )
+                .push(
+                    button(text("+0.1s").size(11))
+                        .padding([5, 8])
+                        .style(theme::ghost_icon_button_style)
+                        .on_press(Message::AdjustLyricsOffset(100)),
+                )
+                .push(
+                    button(text("+0.5s").size(11))
+                        .padding([5, 8])
+                        .style(theme::ghost_icon_button_style)
+                        .on_press(Message::AdjustLyricsOffset(500)),
+                );
+        }
+        if self.lyrics_is_saved && !self.lyrics_editing {
+            tools = tools.push(
+                button(text("Restablecer").size(11).color(theme::TEXT_MUTED))
+                    .padding([5, 9])
+                    .style(theme::ghost_icon_button_style)
+                    .on_press(Message::ResetSavedLyrics),
+            );
+        }
+
+        let source_caption = if !self.lyrics_source_label.is_empty() {
+            text(truncate(&self.lyrics_source_label, 54))
+                .size(11)
+                .color(theme::TEXT_MUTED)
+        } else {
+            text("").size(11)
+        };
+
+        let toolbar_scroll = scrollable(tools).direction(scrollable::Direction::Horizontal(
+            scrollable::Scrollbar::hidden(),
+        ));
+
+        let body: Element<'_, Message> = if meta.is_live {
+            container(
                 text("Las letras sincronizadas no están disponibles para emisoras en vivo.")
                     .size(14)
                     .color(theme::TEXT_MUTED),
             )
             .width(Length::Fill)
-            .max_width(720.0)
-            .height(height)
+            .height(stage_h)
             .center_x(Length::Fill)
             .center_y(Length::Fill)
-            .style(theme::bento_card_style)
-            .into();
-        }
-        if self.lyrics_loading {
-            return container(
-                text("Buscando letras sincronizadas en LRCLIB…")
+            .into()
+        } else if self.lyrics_search_open {
+            let search_bar = row![
+                text_input("Artista y canción…", &self.lyrics_search_query)
+                    .on_input(Message::LyricsSearchChanged)
+                    .on_submit(Message::SubmitLyricsSearch)
+                    .padding([9, 12])
+                    .size(13)
+                    .width(Length::Fill)
+                    .style(theme::search_input_style),
+                button(text("Buscar").size(12))
+                    .padding([9, 16])
+                    .style(theme::hero_cta_button_style)
+                    .on_press(Message::SubmitLyricsSearch),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center);
+
+            let results: Element<'_, Message> = if self.lyrics_candidates_loading {
+                container(
+                    text("Buscando coincidencias en LRCLIB…")
+                        .size(14)
+                        .color(theme::ACCENT_AMBER_LIGHT),
+                )
+                .padding(24)
+                .into()
+            } else if let Some(ref err) = self.lyrics_candidates_error {
+                text(format!("Error buscando en LRCLIB: {err}"))
+                    .size(13)
+                    .color(theme::ACCENT_CORAL)
+                    .into()
+            } else if self.lyrics_candidates.is_empty() {
+                text("No hay resultados. Prueba ajustando artista o título.")
+                    .size(13)
+                    .color(theme::TEXT_MUTED)
+                    .into()
+            } else {
+                let mut list = column![].spacing(4);
+                for cand in &self.lyrics_candidates {
+                    let dur_txt = cand
+                        .duration_secs
+                        .map(|s| format_ms(s * 1000))
+                        .unwrap_or_default();
+                    let sync_color = if cand.synced {
+                        theme::ACCENT_EMERALD
+                    } else {
+                        theme::TEXT_MUTED
+                    };
+                    list = list.push(
+                        button(
+                            row![
+                                column![
+                                    text(truncate(&cand.matched_title, 40))
+                                        .size(14)
+                                        .color(theme::TEXT_PRIMARY),
+                                    text(format!(
+                                        "{}{}",
+                                        cand.matched_artist,
+                                        if cand.matched_album.is_empty() {
+                                            String::new()
+                                        } else {
+                                            format!(" · {}", truncate(&cand.matched_album, 28))
+                                        }
+                                    ))
+                                    .size(11.5)
+                                    .color(theme::TEXT_SECONDARY),
+                                ]
+                                .spacing(2)
+                                .width(Length::Fill),
+                                text(dur_txt).size(11).color(theme::TEXT_MUTED),
+                                container(
+                                    text(if cand.synced { "SYNC" } else { "PLANA" })
+                                        .size(9.5)
+                                        .color(sync_color)
+                                )
+                                .padding([2, 7])
+                                .style(theme::pill_container_style(sync_color)),
+                            ]
+                            .spacing(10)
+                            .align_y(Alignment::Center),
+                        )
+                        .padding([9, 12])
+                        .width(Length::Fill)
+                        .style(theme::row_button_style(false))
+                        .on_press(Message::PickLyricsCandidate(cand.clone())),
+                    );
+                }
+                scrollable(list)
+                    .style(theme::clean_scrollable_style)
+                    .height(Length::Fill)
+                    .into()
+            };
+
+            column![search_bar, results]
+                .spacing(12)
+                .width(Length::Fill)
+                .height(stage_h)
+                .into()
+        } else if self.lyrics_editing {
+            let editor = text_editor(&self.lyrics_editor_content)
+                .on_action(Message::LyricsEditorAction)
+                .placeholder("Pega o escribe la letra aquí (soporta [mm:ss.xx] al inicio de cada línea)…")
+                .height(Length::Fill)
+                .padding(14)
+                .size(13.5)
+                .style(theme::editor_style);
+
+            let actions = row![
+                button(
+                    row![
+                        icon(Icon::Visuals, 13.0, theme::ACCENT_AMBER_LIGHT),
+                        text(format!("Marcar {}", format_ms(self.snap.position_ms))).size(12),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center)
+                )
+                .padding([7, 13])
+                .style(theme::toggle_pill_style(true))
+                .on_press(Message::StampLyricTime),
+                space::horizontal().width(Length::Fill),
+                button(text("Cancelar").size(12))
+                    .padding([7, 13])
+                    .style(theme::ghost_icon_button_style)
+                    .on_press(Message::ToggleLyricsEdit),
+                button(
+                    row![
+                        icon(Icon::Check, 13.0, theme::INK_ON_LIGHT),
+                        text("Guardar").size(12),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center)
+                )
+                .padding([7, 15])
+                .style(theme::hero_cta_button_style)
+                .on_press(Message::SaveLyrics),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center);
+
+            column![
+                text("Sitúa el cursor en una línea y pulsa «Marcar» mientras suena para sincronizarla.")
+                    .size(11.5)
+                    .color(theme::TEXT_MUTED),
+                editor,
+                actions,
+            ]
+            .spacing(10)
+            .width(Length::Fill)
+            .height(stage_h)
+            .into()
+        } else if self.lyrics_loading {
+            container(
+                text("Buscando letra en LRCLIB…")
                     .size(15)
                     .color(theme::ACCENT_AMBER_LIGHT),
             )
             .width(Length::Fill)
-            .max_width(720.0)
-            .height(height)
+            .height(stage_h)
             .center_x(Length::Fill)
             .center_y(Length::Fill)
-            .style(theme::bento_card_style)
-            .into();
-        }
-        if let Some(err) = &self.lyrics_error {
-            return container(
+            .into()
+        } else if let Some(err) = &self.lyrics_error {
+            container(
                 column![
-                    text(format!("Error obteniendo letras: {err}"))
+                    text(format!("No se pudo consultar LRCLIB: {err}"))
                         .size(13)
                         .color(theme::ACCENT_CORAL),
                     button(text("Reintentar").size(12))
@@ -2121,116 +3106,126 @@ impl AinsucaApp {
                 .align_x(Alignment::Center),
             )
             .width(Length::Fill)
-            .max_width(720.0)
-            .height(height)
+            .height(stage_h)
             .center_x(Length::Fill)
             .center_y(Length::Fill)
-            .style(theme::bento_card_style)
-            .into();
-        }
+            .into()
+        } else if let Some(data) = &self.lyrics_data
+            && data.found
+        {
+            let mut lines_col = column![space::vertical().height(110)]
+                .spacing(14)
+                .width(Length::Fill)
+                .align_x(Alignment::Center);
 
-        let Some(data) = &self.lyrics_data else {
-            return container(
-                button(text("Buscar letras").size(13))
-                    .padding([8, 16])
-                    .style(theme::hero_cta_button_style)
-                    .on_press(Message::RetryLyrics),
-            )
-            .width(Length::Fill)
-            .max_width(720.0)
-            .height(height)
-            .center_x(Length::Fill)
-            .center_y(Length::Fill)
-            .style(theme::bento_card_style)
-            .into();
-        };
+            if data.synced {
+                let eff_pos =
+                    (self.snap.position_ms as i64 - self.lyrics_offset_ms).max(0) as u64;
+                let active_idx = data
+                    .cues
+                    .iter()
+                    .rposition(|c| c.time_ms <= eff_pos)
+                    .unwrap_or(0);
+                for (i, cue) in data.cues.iter().enumerate() {
+                    let is_active = i == active_idx;
+                    let distance = i.abs_diff(active_idx);
+                    let (font_sz, color) = if is_active {
+                        (if is_mobile { 21 } else { 25 }, theme::ACCENT_AMBER_LIGHT)
+                    } else if distance == 1 {
+                        (
+                            if is_mobile { 16 } else { 18 },
+                            Color::from_rgba(0.96, 0.94, 0.91, 0.78),
+                        )
+                    } else if distance == 2 {
+                        (if is_mobile { 14 } else { 16 }, theme::TEXT_SECONDARY)
+                    } else {
+                        (if is_mobile { 13 } else { 15 }, theme::TEXT_MUTED)
+                    };
+                    let seek_target = ((cue.time_ms as i64) + self.lyrics_offset_ms).max(0) as u64;
+                    let line_inner: Element<'_, Message> = if is_active {
+                        row![
+                            text(&cue.text)
+                                .size(font_sz)
+                                .color(color)
+                                .width(Length::Fill),
+                            text(format_ms(seek_target))
+                                .size(10)
+                                .color(Color::from_rgba(0.988, 0.804, 0.369, 0.55)),
+                        ]
+                        .spacing(10)
+                        .align_y(Alignment::Center)
+                        .into()
+                    } else {
+                        text(&cue.text)
+                            .size(font_sz)
+                            .color(color)
+                            .width(Length::Fill)
+                            .into()
+                    };
+                    lines_col = lines_col.push(
+                        button(line_inner)
+                            .padding([4, 10])
+                            .width(Length::Fill)
+                            .style(theme::lyric_line_button_style)
+                            .on_press(Message::SeekMs(seek_target)),
+                    );
+                }
+            } else {
+                for line in &data.plain_lines {
+                    lines_col = lines_col.push(
+                        text(line)
+                            .size(if is_mobile { 15 } else { 17 })
+                            .color(theme::TEXT_PRIMARY)
+                            .width(Length::Fill),
+                    );
+                }
+            }
+            lines_col = lines_col.push(space::vertical().height(130));
 
-        if !data.found {
-            return container(
+            scrollable(lines_col)
+                .id(self.lyrics_scroll_id.clone())
+                .style(theme::clean_scrollable_style)
+                .width(Length::Fill)
+                .height(stage_h)
+                .into()
+        } else {
+            container(
                 column![
-                    text("No se encontraron letras en LRCLIB para esta canción.")
+                    text("No se encontraron letras para esta canción.")
                         .size(14)
                         .color(theme::TEXT_MUTED),
-                    button(text("Reintentar").size(12))
-                        .padding([6, 14])
-                        .style(theme::toggle_pill_style(false))
-                        .on_press(Message::RetryLyrics),
+                    row![
+                        button(text("Buscar manualmente").size(12))
+                            .padding([7, 14])
+                            .style(theme::hero_cta_button_style)
+                            .on_press(Message::ToggleLyricsSearch),
+                        button(text("Escribir letra").size(12))
+                            .padding([7, 14])
+                            .style(theme::toggle_pill_style(false))
+                            .on_press(Message::ToggleLyricsEdit),
+                    ]
+                    .spacing(10),
                 ]
-                .spacing(10)
+                .spacing(12)
                 .align_x(Alignment::Center),
             )
             .width(Length::Fill)
-            .max_width(720.0)
-            .height(height)
+            .height(stage_h)
             .center_x(Length::Fill)
             .center_y(Length::Fill)
-            .style(theme::bento_card_style)
-            .into();
-        }
+            .into()
+        };
 
-        let mut lines_col = column![].spacing(6).width(Length::Fill);
-        if data.synced {
-            let pos = self.snap.position_ms;
-            let active_idx = data
-                .cues
-                .iter()
-                .rposition(|c| c.time_ms <= pos)
-                .unwrap_or(0);
-            for (i, cue) in data.cues.iter().enumerate() {
-                let is_active = i == active_idx;
-                let distance = i.abs_diff(active_idx);
-                let color = if is_active {
-                    theme::ACCENT_AMBER_LIGHT
-                } else if distance <= 2 {
-                    theme::TEXT_PRIMARY
-                } else {
-                    theme::TEXT_MUTED
-                };
-                lines_col = lines_col.push(
-                    button(
-                        row![
-                            text(format_ms(cue.time_ms))
-                                .size(10)
-                                .width(38)
-                                .color(if is_active {
-                                    theme::ACCENT_AMBER
-                                } else {
-                                    theme::TEXT_MUTED
-                                }),
-                            text(&cue.text)
-                                .size(if is_active { 19 } else { 15 })
-                                .color(color)
-                                .width(Length::Fill),
-                        ]
-                        .spacing(8)
-                        .align_y(Alignment::Center),
-                    )
-                    .padding([6, 10])
-                    .width(Length::Fill)
-                    .style(theme::row_button_style(is_active))
-                    .on_press(Message::SeekMs(cue.time_ms)),
-                );
-            }
-        } else {
-            for line in &data.plain_lines {
-                lines_col = lines_col.push(
-                    text(line)
-                        .size(15)
-                        .color(theme::TEXT_PRIMARY),
-                );
-            }
-        }
-
-        container(
-            scrollable(lines_col)
-                .style(theme::clean_scrollable_style)
-                .height(Length::Fill),
-        )
-        .padding(18)
+        column![
+            body,
+            row![toolbar_scroll, space::horizontal().width(Length::Fill), source_caption]
+                .spacing(10)
+                .align_y(Alignment::Center)
+                .width(Length::Fill),
+        ]
+        .spacing(10)
         .width(Length::Fill)
         .max_width(760.0)
-        .height(height)
-        .style(theme::bento_card_style)
         .into()
     }
 

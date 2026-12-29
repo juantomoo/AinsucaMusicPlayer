@@ -1,7 +1,8 @@
 use ainsuca_online::{
     ArchiveCategory, AudiusGenre, MusicMp3Category, RadioCategory, fetch_archive_albums,
-    fetch_audius_tracks, fetch_hearthis_tracks, fetch_lrclib_lyrics, fetch_musicmp3_album_tracks,
-    fetch_musicmp3_catalog, fetch_radio_browser, fetch_somafm_channels,
+    fetch_audius_tracks, fetch_hearthis_tracks, fetch_lrclib_candidates, fetch_lrclib_lyrics,
+    fetch_musicmp3_album_tracks, fetch_musicmp3_catalog, fetch_radio_browser,
+    fetch_rich_media_info, fetch_somafm_channels,
 };
 
 #[test]
@@ -52,4 +53,28 @@ fn live_https_endpoints_all_succeed() {
     let lrc = fetch_lrclib_lyrics("Dancing Queen", "ABBA").expect("LRCLIB");
     println!("LRCLIB: found={} synced={} cues={}", lrc.found, lrc.synced, lrc.cues.len());
     assert!(lrc.found);
+
+    let cands = fetch_lrclib_candidates("Gnarls Barkley Crazy").expect("LRCLIB candidates");
+    println!(
+        "LRCLIB candidates: {} -> {:?}",
+        cands.len(),
+        cands.first().map(|c| (&c.matched_artist, &c.matched_title, c.synced))
+    );
+    assert!(!cands.is_empty());
+    assert!(
+        cands
+            .iter()
+            .any(|c| c.matched_artist.to_lowercase().contains("gnarls barkley"))
+    );
+
+    let info = fetch_rich_media_info("Gnarls Barkley", "St. Elsewhere");
+    println!(
+        "RichInfo: artist_img={} bio_len={} album_img={} alb_sum_len={}",
+        info.artist_image_url.is_some(),
+        info.artist_bio.as_ref().map(|s| s.len()).unwrap_or(0),
+        info.album_cover_url.is_some(),
+        info.album_summary.as_ref().map(|s| s.len()).unwrap_or(0),
+    );
+    assert!(info.artist_image_url.is_some());
+    assert!(info.artist_bio.is_some());
 }

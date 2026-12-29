@@ -83,6 +83,13 @@ CREATE TABLE IF NOT EXISTS playlist_tracks (
     FOREIGN KEY (playlist_id) REFERENCES playlists(id) ON DELETE CASCADE,
     FOREIGN KEY (track_id)    REFERENCES tracks(id)    ON DELETE CASCADE
 );
+
+CREATE TABLE IF NOT EXISTS saved_lyrics (
+    track_key  TEXT    PRIMARY KEY,
+    raw_text   TEXT    NOT NULL,
+    offset_ms  INTEGER NOT NULL DEFAULT 0,
+    source     TEXT    NOT NULL DEFAULT 'user'
+);
 "#;
 
 const TRACK_COLUMNS: &str = "id, path, title, artist, album, album_artist, genre, year, \
@@ -324,6 +331,44 @@ impl LibraryDb {
         }
         tx.commit()?;
         Ok(updated)
+    }
+
+    pub fn save_lyrics(
+        &self,
+        track_key: &str,
+        raw_text: &str,
+        offset_ms: i64,
+        source: &str,
+    ) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO saved_lyrics (track_key, raw_text, offset_ms, source) \
+             VALUES (?1, ?2, ?3, ?4) \
+             ON CONFLICT(track_key) DO UPDATE SET \
+               raw_text = excluded.raw_text, \
+               offset_ms = excluded.offset_ms, \
+               source = excluded.source",
+            params![track_key, raw_text, offset_ms, source],
+        )?;
+        Ok(())
+    }
+
+    pub fn load_lyrics(&self, track_key: &str) -> Result<Option<(String, i64, String)>> {
+        self.conn
+            .query_row(
+                "SELECT raw_text, offset_ms, source FROM saved_lyrics WHERE track_key = ?1",
+                params![track_key],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub fn delete_lyrics(&self, track_key: &str) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM saved_lyrics WHERE track_key = ?1",
+            params![track_key],
+        )?;
+        Ok(())
     }
 
     pub fn increment_play_count(&self, track_id: i64) -> Result<()> {
