@@ -25,6 +25,7 @@ impl FfmpegStreamReader {
     pub fn open(
         url: &str,
         referer: Option<&str>,
+        user_agent: Option<&str>,
         is_live: bool,
         duration_ms: Option<u64>,
         start_ms: u64,
@@ -49,9 +50,12 @@ impl FfmpegStreamReader {
         {
             cmd.args(["-headers", &format!("Referer: {ref_url}\r\n")]);
         }
+        let ua = user_agent
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Ainsuca/0.1 (OpenSource Music Player; Linux)");
         cmd.args([
             "-user_agent",
-            "Ainsuca/0.1 (OpenSource Music Player; Linux)",
+            ua,
             "-i",
             url,
             "-vn",

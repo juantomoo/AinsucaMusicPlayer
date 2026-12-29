@@ -9,6 +9,7 @@ use crate::dsp::{EQ_BAND_COUNT, GraphicEq, compute_replaygain_multiplier};
 use crate::error::{AudioError, Result};
 use crate::sink::{AudioSink, PipeWireCatSink};
 use crate::stream::FfmpegStreamReader;
+use crate::visualizer::{SpectrumAnalyzer, VisualizerFrame};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlaybackState {
@@ -24,6 +25,7 @@ pub struct PlayItem {
     pub rg_peak: Option<f64>,
     pub is_live: bool,
     pub referer: Option<String>,
+    pub user_agent: Option<String>,
     pub duration_hint_ms: Option<u64>,
 }
 
@@ -35,6 +37,7 @@ impl PlayItem {
             rg_peak: None,
             is_live: false,
             referer: None,
+            user_agent: None,
             duration_hint_ms: None,
         }
     }
@@ -42,6 +45,7 @@ impl PlayItem {
     pub fn from_stream(
         url: String,
         referer: Option<String>,
+        user_agent: Option<String>,
         is_live: bool,
         duration_hint_ms: Option<u64>,
     ) -> Self {
@@ -51,6 +55,7 @@ impl PlayItem {
             rg_peak: None,
             is_live,
             referer,
+            user_agent,
             duration_hint_ms,
         }
     }
@@ -85,6 +90,7 @@ pub struct PlaybackSnapshot {
     pub auto_transitions: u64,
     /// Se incrementa cuando la reproducción termina al final de la pista sin pista siguiente.
     pub eos_events: u64,
+    pub visualizer: VisualizerFrame,
     pub last_error: Option<String>,
 }
 
@@ -105,6 +111,7 @@ impl Default for PlaybackSnapshot {
             applied_rg_db: None,
             auto_transitions: 0,
             eos_events: 0,
+            visualizer: VisualizerFrame::default(),
             last_error: None,
         }
     }
@@ -199,6 +206,7 @@ impl MediaReader {
             let reader = FfmpegStreamReader::open(
                 &url,
                 item.referer.as_deref(),
+                item.user_agent.as_deref(),
                 item.is_live,
                 item.duration_hint_ms,
                 start_ms,
@@ -284,6 +292,7 @@ fn run_engine<F>(
     let mut standby_deck: Option<ActiveDeck> = None;
     let mut sink: Option<Box<dyn AudioSink>> = None;
     let mut eq = GraphicEq::new(48_000, 2);
+    let mut analyzer = SpectrumAnalyzer::new();
     let mut volume: f32 = 1.0;
     let mut replaygain_enabled: bool = true;
     let mut preamp_db: f32 = 0.0;
@@ -675,6 +684,11 @@ fn run_engine<F>(
             Ok(Some(mut chunk)) => {
                 let gain = effective_gain(&deck.item, volume, replaygain_enabled, preamp_db);
                 eq.process_interleaved(&mut chunk.samples, gain);
+                let viz = analyzer.analyze_interleaved(
+                    &chunk.samples,
+                    chunk.channels,
+                    chunk.sample_rate,
+                );
                 if let Some(s) = sink.as_mut()
                     && s.write_f32(&chunk.samples).is_err()
                 {
@@ -682,6 +696,10 @@ fn run_engine<F>(
                     active_deck = None;
                     sink = None;
                     last_error = Some("error escribiendo en la salida de audio".into());
+                }
+                {
+                    let mut guard = snapshot.lock().unwrap();
+                    guard.visualizer = viz;
                 }
                 update_snap(
                     &snapshot,

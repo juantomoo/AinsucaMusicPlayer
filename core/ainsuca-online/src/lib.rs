@@ -1,8 +1,15 @@
 pub mod http;
+pub mod lyrics;
+pub mod musicmp3;
 pub mod radio;
 pub mod streaming;
 
 pub use http::{OnlineError, Result, download_bytes};
+pub use lyrics::{LyricCue, LyricsResult, fetch_lrclib_lyrics, parse_lrc};
+pub use musicmp3::{
+    LISTEN_MP3_REFERER, LISTEN_MP3_UA, MUSICMP3_CATEGORIES, MusicMp3Category,
+    fetch_musicmp3_album_tracks, fetch_musicmp3_catalog,
+};
 pub use radio::{
     RADIO_CATEGORIES, RadioCategory, RadioStation, fetch_radio_browser, fetch_somafm_channels,
 };

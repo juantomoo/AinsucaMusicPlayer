@@ -1,3 +1,4 @@
+use ainsuca_audio::{SPECTRUM_BARS, VisualizerFrame, WAVE_POINTS};
 use ainsuca_library::Moodbar;
 use iced::mouse;
 use iced::widget::canvas::{self, Frame, Geometry, Path, Program, Stroke};
@@ -87,7 +88,7 @@ impl<Message> Program<Message> for AinsucaLogo {
     }
 }
 
-/// Fondo Obsidian Glass con halos radiales cálidos (ámbar arriba-izq, violeta tenue abajo-der).
+/// Fondo Obsidian Glass con halos radiales ultra suaves (sin banding visible).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ObsidianBackdrop;
 
@@ -108,32 +109,172 @@ impl<Message> Program<Message> for ObsidianBackdrop {
 
         frame.fill_rectangle(Point::ORIGIN, bounds.size(), theme::BG_OBSIDIAN);
 
-        // Halo ámbar suave (arriba-izquierda / centro)
-        let amber_c = Point::new(w * 0.22, h * 0.14);
-        let max_r = w.max(h) * 0.48;
-        for step in (1..=8).rev() {
-            let t = step as f32 / 8.0;
-            let alpha = 0.022 * (1.0 - t * 0.85);
+        // 48 capas finas con caída cuadrática: difuminado continuo sin anillos discretos.
+        let amber_c = Point::new(w * 0.24, h * 0.12);
+        let amber_r = w.max(h) * 0.56;
+        let layers = 48usize;
+        for step in (1..=layers).rev() {
+            let t = step as f32 / layers as f32;
+            let falloff = (1.0 - t) * (1.0 - t);
+            let alpha = 0.0042 * (0.35 + falloff * 1.45);
             frame.fill(
-                &Path::circle(amber_c, max_r * t),
+                &Path::circle(amber_c, amber_r * t),
                 Color::from_rgba(0.961, 0.620, 0.043, alpha),
             );
         }
 
-        // Halo violeta/ciruela muy sutil (abajo-derecha)
-        let violet_c = Point::new(w * 0.84, h * 0.82);
-        let v_r = w.max(h) * 0.42;
-        for step in (1..=6).rev() {
-            let t = step as f32 / 6.0;
-            let alpha = 0.014 * (1.0 - t * 0.85);
+        let violet_c = Point::new(w * 0.84, h * 0.86);
+        let violet_r = w.max(h) * 0.50;
+        for step in (1..=40).rev() {
+            let t = step as f32 / 40.0;
+            let falloff = (1.0 - t) * (1.0 - t);
+            let alpha = 0.0030 * (0.30 + falloff * 1.40);
             frame.fill(
-                &Path::circle(violet_c, v_r * t),
+                &Path::circle(violet_c, violet_r * t),
                 Color {
                     a: alpha,
                     ..theme::ACCENT_VIOLET
                 },
             );
         }
+
+        vec![frame.into_geometry()]
+    }
+}
+
+/// Visualizador reactivo en tiempo real impulsado por `VisualizerFrame` (PCM real del motor Rust).
+pub struct AudioVisualizer<'a> {
+    pub frame_data: &'a VisualizerFrame,
+    pub phase: f32,
+    pub playing: bool,
+}
+
+impl<'a, Message> Program<Message> for AudioVisualizer<'a> {
+    type State = ();
+
+    fn draw(
+        &self,
+        _state: &(),
+        renderer: &Renderer,
+        _theme: &Theme,
+        bounds: Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> Vec<Geometry> {
+        let mut frame = Frame::new(renderer, bounds.size());
+        let w = bounds.width;
+        let h = bounds.height;
+        let center = Point::new(w * 0.5, h * 0.44);
+        let peak = if self.playing {
+            self.frame_data.peak
+        } else {
+            0.0
+        };
+
+        // Orbe armónico central que respira con la energía real de la pista.
+        let base_r = w.min(h) * 0.22;
+        let ring_r = base_r * (1.0 + peak * 0.34);
+        for step in (1..=18).rev() {
+            let t = step as f32 / 18.0;
+            frame.fill(
+                &Path::circle(center, ring_r * (0.7 + t * 0.9)),
+                Color::from_rgba(0.961, 0.620, 0.043, 0.009 * (1.1 - t * 0.85) * (0.4 + peak)),
+            );
+        }
+
+        // Anillo radial de espectro (32 bandas proyectadas en 64 barras simétricas).
+        let radial_n = SPECTRUM_BARS * 2;
+        for i in 0..radial_n {
+            let bar_idx = if i < SPECTRUM_BARS {
+                i
+            } else {
+                radial_n - 1 - i
+            };
+            let mag = if self.playing {
+                self.frame_data.bars[bar_idx]
+            } else {
+                0.04
+            };
+            let angle = (i as f32 / radial_n as f32) * std::f32::consts::TAU
+                - std::f32::consts::FRAC_PI_2
+                + self.phase * 0.08;
+            let inner = base_r * 0.92;
+            let outer = inner + (w.min(h) * 0.03) + mag * (w.min(h) * 0.24);
+            let p1 = Point::new(center.x + angle.cos() * inner, center.y + angle.sin() * inner);
+            let p2 = Point::new(center.x + angle.cos() * outer, center.y + angle.sin() * outer);
+            let mix = bar_idx as f32 / SPECTRUM_BARS as f32;
+            let color = Color::from_rgba(
+                0.961 * (1.0 - mix) + 0.204 * mix,
+                0.620 * (1.0 - mix) + 0.827 * mix,
+                0.043 * (1.0 - mix) + 0.600 * mix,
+                0.45 + mag * 0.55,
+            );
+            frame.stroke(
+                &Path::line(p1, p2),
+                Stroke::default()
+                    .with_color(color)
+                    .with_width((w.min(h) * 0.009).clamp(2.0, 4.5)),
+            );
+        }
+
+        // Espectro de barras limpio en la base.
+        let bars_y_bottom = h * 0.90;
+        let max_bar_h = h * 0.22;
+        let bar_area_w = w * 0.78;
+        let start_x = (w - bar_area_w) * 0.5;
+        let step = bar_area_w / SPECTRUM_BARS as f32;
+        let bar_w = (step * 0.62).max(2.5);
+        for i in 0..SPECTRUM_BARS {
+            let mag = if self.playing {
+                self.frame_data.bars[i]
+            } else {
+                0.03
+            };
+            let bh = (mag * max_bar_h).max(3.0);
+            let x = start_x + i as f32 * step + (step - bar_w) * 0.5;
+            let mix = i as f32 / SPECTRUM_BARS as f32;
+            let c = Color::from_rgba(
+                0.961 * (1.0 - mix) + 0.204 * mix,
+                0.620 * (1.0 - mix) + 0.827 * mix,
+                0.043 * (1.0 - mix) + 0.600 * mix,
+                0.40 + mag * 0.55,
+            );
+            frame.fill(
+                &Path::rounded_rectangle(
+                    Point::new(x, bars_y_bottom - bh),
+                    Size::new(bar_w, bh),
+                    (bar_w * 0.5).into(),
+                ),
+                c,
+            );
+        }
+
+        // Osciloscopio fino superpuesto sobre el anillo.
+        let wave_path = Path::new(|b| {
+            let mid_y = center.y;
+            let amp = base_r * 0.52;
+            let wx0 = w * 0.14;
+            let ww = w * 0.72;
+            for i in 0..WAVE_POINTS {
+                let s = if self.playing {
+                    self.frame_data.wave[i]
+                } else {
+                    0.0
+                };
+                let x = wx0 + (i as f32 / (WAVE_POINTS - 1) as f32) * ww;
+                let y = mid_y + s * amp;
+                if i == 0 {
+                    b.move_to(Point::new(x, y));
+                } else {
+                    b.line_to(Point::new(x, y));
+                }
+            }
+        });
+        frame.stroke(
+            &wave_path,
+            Stroke::default()
+                .with_color(Color::from_rgba(0.969, 0.957, 0.937, 0.65))
+                .with_width(1.6),
+        );
 
         vec![frame.into_geometry()]
     }

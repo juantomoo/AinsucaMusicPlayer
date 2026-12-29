@@ -18,14 +18,15 @@ use ainsuca_library::{
     find_duplicates, scan_directory,
 };
 use ainsuca_online::{
-    ArchiveCategory, AudiusGenre, RADIO_CATEGORIES, RadioCategory, RadioStation, StreamingItem,
-    StreamingKind, StreamingSource, fetch_archive_albums, fetch_archive_tracks,
-    fetch_audius_tracks, fetch_hearthis_tracks, fetch_radio_browser,
+    ArchiveCategory, AudiusGenre, LyricsResult, MUSICMP3_CATEGORIES, MusicMp3Category,
+    RADIO_CATEGORIES, RadioCategory, RadioStation, StreamingItem, StreamingKind, StreamingSource,
+    fetch_archive_albums, fetch_archive_tracks, fetch_audius_tracks, fetch_hearthis_tracks,
+    fetch_lrclib_lyrics, fetch_musicmp3_album_tracks, fetch_musicmp3_catalog, fetch_radio_browser,
 };
 use ainsuca_queue::{PlayQueue, RepeatMode};
 use iced::widget::{
-    button, canvas, column, container, image as img_widget, row, scrollable, slider, space, stack,
-    text, text_input,
+    button, canvas, column, container, image as img_widget, responsive, row, scrollable, slider,
+    space, stack, text, text_input,
 };
 use iced::{
     Alignment, ContentFit, Element, Length, Size, Subscription, Task, keyboard, time, window,
@@ -33,7 +34,9 @@ use iced::{
 
 use covers::CoverCache;
 use icons::{Icon, icon};
-use widgets::{AinsucaLogo, MoodbarSeekBar, ObsidianBackdrop, PlaceholderCover};
+use widgets::{
+    AinsucaLogo, AudioVisualizer, MoodbarSeekBar, ObsidianBackdrop, PlaceholderCover,
+};
 
 const EQ_LABELS: [&str; EQ_BAND_COUNT] = [
     "31", "62", "125", "250", "500", "1k", "2k", "4k", "8k", "16k",
@@ -93,6 +96,7 @@ const EQ_PRESETS: [EqPreset; 5] = [
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Page {
     Home,
+    NowPlaying,
     Albums,
     Tracks,
     Artists,
@@ -104,9 +108,17 @@ enum Page {
     Settings,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StageMode {
+    Cover,
+    Visuals,
+    Lyrics,
+}
+
 #[derive(Debug, Clone)]
 struct NowPlayingMeta {
     title: String,
+    artist: String,
     subtitle: String,
     badge: String,
     cover_key: Option<String>,
@@ -141,9 +153,13 @@ enum BgEvent {
         req_id: u64,
         result: Result<Vec<StreamingItem>, String>,
     },
-    ArchiveTracksLoaded {
+    RemoteAlbumLoaded {
         album: StreamingItem,
         result: Result<Vec<StreamingItem>, String>,
+    },
+    LyricsLoaded {
+        req_id: u64,
+        result: Result<LyricsResult, String>,
     },
 }
 
@@ -151,6 +167,9 @@ enum BgEvent {
 enum Message {
     Tick,
     Navigate(Page),
+    OpenNowPlaying,
+    SetStageMode(StageMode),
+    SeekMs(u64),
     SearchChanged(String),
     SubmitSearch,
     AlbumsScrolled(scrollable::Viewport),
@@ -179,12 +198,13 @@ enum Message {
     ReloadRadio,
     PlayRadio(RadioStation),
     SelectStreamingSource(StreamingSource),
+    SelectMusicMp3Category(MusicMp3Category),
     SelectAudiusGenre(AudiusGenre),
     SelectArchiveCategory(ArchiveCategory),
     ReloadStreaming,
     OpenStreamingItem(StreamingItem),
-    CloseArchiveAlbum,
-    PlayArchiveTrack(StreamingItem),
+    CloseRemoteAlbum,
+    PlayRemoteTrack(StreamingItem),
     TogglePlayPause,
     NextTrack,
     PrevTrack,
@@ -202,6 +222,7 @@ enum Message {
     StartReplayGain,
     CancelReplayGain,
     RefreshDuplicates,
+    RetryLyrics,
     KeyPressed(keyboard::Key, keyboard::Modifiers),
 }
 
@@ -213,7 +234,16 @@ struct AinsucaApp {
     covers: CoverCache,
     snap: PlaybackSnapshot,
     now_playing: Option<NowPlayingMeta>,
+    stage_mode: StageMode,
+    prev_page: Page,
     pulse_phase: f32,
+
+    // Letras sincronizadas (LRCLIB)
+    lyrics_req_id: u64,
+    lyrics_track_sig: String,
+    lyrics_loading: bool,
+    lyrics_error: Option<String>,
+    lyrics_data: Option<LyricsResult>,
 
     page: Page,
     search_query: String,
@@ -244,8 +274,9 @@ struct AinsucaApp {
     radio_req_id: u64,
     radio_loaded_once: bool,
 
-    // Streaming abierto (Audius + HearThis + Archive.org)
+    // Streaming (MusicMP3 principal + Audius + HearThis + Archive.org)
     streaming_source: StreamingSource,
+    musicmp3_cat: MusicMp3Category,
     audius_genre: AudiusGenre,
     archive_cat: ArchiveCategory,
     streaming_query: String,
@@ -254,8 +285,8 @@ struct AinsucaApp {
     streaming_error: Option<String>,
     streaming_req_id: u64,
     streaming_loaded_once: bool,
-    selected_archive: Option<(StreamingItem, Vec<StreamingItem>)>,
-    archive_loading: bool,
+    selected_remote_album: Option<(StreamingItem, Vec<StreamingItem>)>,
+    remote_album_loading: bool,
 
     current_mood: Option<Moodbar>,
     last_transitions: u64,
@@ -315,6 +346,7 @@ fn track_to_play_item(t: &Track) -> PlayItem {
         rg_peak: t.rg_track_peak,
         is_live: false,
         referer: None,
+        user_agent: None,
         duration_hint_ms: Some(t.duration_ms),
     }
 }
@@ -375,6 +407,12 @@ impl AinsucaApp {
             formats: Vec::new(),
         });
 
+        let start_page = if stats.total_tracks > 0 {
+            Page::Home
+        } else {
+            Page::Settings
+        };
+
         let mut app = Self {
             db_path,
             db,
@@ -383,12 +421,15 @@ impl AinsucaApp {
             covers: CoverCache::new(),
             snap: PlaybackSnapshot::default(),
             now_playing: None,
+            stage_mode: StageMode::Cover,
+            prev_page: start_page,
             pulse_phase: 0.0,
-            page: if stats.total_tracks > 0 {
-                Page::Home
-            } else {
-                Page::Settings
-            },
+            lyrics_req_id: 0,
+            lyrics_track_sig: String::new(),
+            lyrics_loading: false,
+            lyrics_error: None,
+            lyrics_data: None,
+            page: start_page,
             search_query: String::new(),
             search_id: iced::widget::Id::unique(),
             stats,
@@ -410,7 +451,8 @@ impl AinsucaApp {
             radio_error: None,
             radio_req_id: 0,
             radio_loaded_once: false,
-            streaming_source: StreamingSource::Audius,
+            streaming_source: StreamingSource::MusicMp3,
+            musicmp3_cat: MusicMp3Category::Top,
             audius_genre: AudiusGenre::All,
             archive_cat: ArchiveCategory::Netlabels,
             streaming_query: String::new(),
@@ -419,8 +461,8 @@ impl AinsucaApp {
             streaming_error: None,
             streaming_req_id: 0,
             streaming_loaded_once: false,
-            selected_archive: None,
-            archive_loading: false,
+            selected_remote_album: None,
+            remote_album_loading: false,
             current_mood: None,
             last_transitions: 0,
             last_eos: 0,
@@ -465,7 +507,6 @@ impl AinsucaApp {
             self.db.search(q, 2_000).unwrap_or_default()
         };
         self.tracks_visible = INITIAL_TRACKS_SHOWN.min(self.tracks.len());
-
         self.featured_tracks = self.db.list_top_tracks(8).unwrap_or_default();
 
         if let Ok(artists) = self.db.list_artist_summaries(q_opt) {
@@ -499,8 +540,7 @@ impl AinsucaApp {
     }
 
     fn request_home_covers(&mut self) {
-        // Prioriza álbumes con portada y/o FLAC para que el Inicio Obsidian luzca vibrante.
-        let picks: Vec<AlbumSummary> = self.home_showcase_albums();
+        let picks = self.home_showcase_albums();
         for a in &picks {
             if a.has_embedded_cover || a.cover_path.is_some() {
                 self.covers.request_local(
@@ -553,6 +593,51 @@ impl AinsucaApp {
             .and_then(|p| Moodbar::from_path(Path::new(p)).ok());
     }
 
+    fn ensure_lyrics_loaded(&mut self, force: bool) {
+        let Some(np) = &self.now_playing else {
+            return;
+        };
+        if np.is_live {
+            self.lyrics_data = None;
+            self.lyrics_loading = false;
+            self.lyrics_error = None;
+            return;
+        }
+        let sig = format!("{}::{}", np.artist, np.title);
+        if !force && sig == self.lyrics_track_sig && (self.lyrics_loading || self.lyrics_data.is_some()) {
+            return;
+        }
+        self.lyrics_req_id += 1;
+        let req_id = self.lyrics_req_id;
+        self.lyrics_track_sig = sig;
+        self.lyrics_loading = true;
+        self.lyrics_error = None;
+        self.lyrics_data = None;
+        let title = np.title.clone();
+        let artist = np.artist.clone();
+        let tx = self.bg_tx.clone();
+        thread::spawn(move || {
+            let res = fetch_lrclib_lyrics(&title, &artist).map_err(|e| e.to_string());
+            let _ = tx.send(BgEvent::LyricsLoaded {
+                req_id,
+                result: res,
+            });
+        });
+    }
+
+    fn set_now_playing(&mut self, meta: NowPlayingMeta) {
+        let sig = format!("{}::{}", meta.artist, meta.title);
+        if sig != self.lyrics_track_sig {
+            self.lyrics_data = None;
+            self.lyrics_error = None;
+            self.lyrics_track_sig.clear();
+        }
+        self.now_playing = Some(meta);
+        if self.page == Page::NowPlaying && self.stage_mode == StageMode::Lyrics {
+            self.ensure_lyrics_loaded(false);
+        }
+    }
+
     fn play_current_from_queue(&mut self) {
         if let Some(track) = self.queue.current().cloned() {
             let item = track_to_play_item(&track);
@@ -565,8 +650,9 @@ impl AinsucaApp {
                 (true, Some(g)) => format!("{} · RG {g:+.1} dB", track.format.to_uppercase()),
                 _ => track.format.to_uppercase(),
             };
-            self.now_playing = Some(NowPlayingMeta {
+            self.set_now_playing(NowPlayingMeta {
                 title: track.title.clone(),
+                artist: track.artist.clone(),
                 subtitle: format!("{} · {}", track.artist, track.album),
                 badge: rg_label,
                 cover_key: Some(format!("alb:{}::{}", track.artist, track.album)),
@@ -620,6 +706,7 @@ impl AinsucaApp {
         self.streaming_req_id += 1;
         let req_id = self.streaming_req_id;
         let src = self.streaming_source;
+        let m3_cat = self.musicmp3_cat;
         let genre = self.audius_genre;
         let arch_cat = self.archive_cat;
         let query = if self.streaming_query.trim().is_empty() {
@@ -630,10 +717,13 @@ impl AinsucaApp {
         self.streaming_loading = true;
         self.streaming_error = None;
         self.streaming_loaded_once = true;
-        self.selected_archive = None;
+        self.selected_remote_album = None;
         let tx = self.bg_tx.clone();
         thread::spawn(move || {
             let res = match src {
+                StreamingSource::MusicMp3 => {
+                    fetch_musicmp3_catalog(m3_cat, query.as_deref(), 36)
+                }
                 StreamingSource::Audius => fetch_audius_tracks(genre, query.as_deref(), 40),
                 StreamingSource::HearThis => fetch_hearthis_tracks(query.as_deref(), 36),
                 StreamingSource::Archive => fetch_archive_albums(arch_cat, query.as_deref(), 36),
@@ -646,18 +736,31 @@ impl AinsucaApp {
         });
     }
 
-    fn load_archive_album(&mut self, album: StreamingItem) {
-        self.archive_loading = true;
-        let id = album.id.clone();
+    fn load_remote_album(&mut self, album: StreamingItem) {
+        self.remote_album_loading = true;
+        let album_clone = album.clone();
         let tx = self.bg_tx.clone();
         thread::spawn(move || {
-            let res = fetch_archive_tracks(&id).map_err(|e| e.to_string());
-            let _ = tx.send(BgEvent::ArchiveTracksLoaded { album, result: res });
+            let res = if album_clone.source == "MusicMP3" {
+                fetch_musicmp3_album_tracks(
+                    &album_clone.id,
+                    &album_clone.artist,
+                    &album_clone.title,
+                    album_clone.artwork_url.as_deref(),
+                )
+            } else {
+                fetch_archive_tracks(&album_clone.id)
+            }
+            .map_err(|e| e.to_string());
+            let _ = tx.send(BgEvent::RemoteAlbumLoaded {
+                album: album_clone,
+                result: res,
+            });
         });
     }
 
     fn play_radio_station(&mut self, st: RadioStation) {
-        let item = PlayItem::from_stream(st.stream_url.clone(), None, true, None);
+        let item = PlayItem::from_stream(st.stream_url.clone(), None, None, true, None);
         let _ = self.engine.send(EngineCommand::PlayNow(item));
         self.current_mood = None;
         let cover_key = format!("rad:{}", st.id);
@@ -669,8 +772,9 @@ impl AinsucaApp {
         } else {
             st.codec.clone()
         };
-        self.now_playing = Some(NowPlayingMeta {
+        self.set_now_playing(NowPlayingMeta {
             title: st.name.clone(),
+            artist: st.source.clone(),
             subtitle: format!("{} · {}", st.source, st.country),
             badge: format!("EN VIVO · {codec_info}"),
             cover_key: st.artwork_url.as_ref().map(|_| cover_key),
@@ -685,15 +789,22 @@ impl AinsucaApp {
         let Some(url) = item.stream_url.clone() else {
             return;
         };
-        let play = PlayItem::from_stream(url, item.referer.clone(), false, item.duration_ms);
+        let play = PlayItem::from_stream(
+            url,
+            item.referer.clone(),
+            item.user_agent.clone(),
+            false,
+            item.duration_ms,
+        );
         let _ = self.engine.send(EngineCommand::PlayNow(play));
         self.current_mood = None;
         let cover_key = format!("str:{}", item.id);
         if let Some(ref art) = item.artwork_url {
             self.covers.request_url(cover_key.clone(), art.clone());
         }
-        self.now_playing = Some(NowPlayingMeta {
+        self.set_now_playing(NowPlayingMeta {
             title: item.title.clone(),
+            artist: item.artist.clone(),
             subtitle: format!("{} · {}", item.artist, item.source),
             badge: item.source.to_uppercase(),
             cover_key: item.artwork_url.as_ref().map(|_| cover_key),
@@ -751,7 +862,7 @@ impl AinsucaApp {
             return;
         };
         if targets.is_empty() {
-            self.toast = "Todas las pistas ya tienen ReplayGain 2.0".into();
+            self.toast = "Todas las canciones ya tienen ReplayGain 2.0".into();
             return;
         }
         let total = targets.len();
@@ -761,7 +872,7 @@ impl AinsucaApp {
         self.rg_total = total;
         let cancel = Arc::new(AtomicBool::new(false));
         self.rg_cancel = Some(Arc::clone(&cancel));
-        self.toast = format!("Analizando {total} pistas (guarda cada 25)…");
+        self.toast = format!("Analizando {total} canciones (guarda cada 25)…");
 
         let db_path = self.db_path.clone();
         let tx = self.bg_tx.clone();
@@ -917,9 +1028,7 @@ impl AinsucaApp {
                             self.radio_stations = stations;
                             self.radio_error = None;
                         }
-                        Err(e) => {
-                            self.radio_error = Some(e);
-                        }
+                        Err(e) => self.radio_error = Some(e),
                     }
                 }
                 BgEvent::StreamingLoaded { req_id, result } => {
@@ -938,19 +1047,32 @@ impl AinsucaApp {
                             self.streaming_items = items;
                             self.streaming_error = None;
                         }
+                        Err(e) => self.streaming_error = Some(e),
+                    }
+                }
+                BgEvent::RemoteAlbumLoaded { album, result } => {
+                    self.remote_album_loading = false;
+                    match result {
+                        Ok(tracks) => {
+                            self.selected_remote_album = Some((album, tracks));
+                        }
                         Err(e) => {
-                            self.streaming_error = Some(e);
+                            self.toast = format!("Error cargando álbum remoto: {e}");
                         }
                     }
                 }
-                BgEvent::ArchiveTracksLoaded { album, result } => {
-                    self.archive_loading = false;
+                BgEvent::LyricsLoaded { req_id, result } => {
+                    if req_id != self.lyrics_req_id {
+                        continue;
+                    }
+                    self.lyrics_loading = false;
                     match result {
-                        Ok(tracks) => {
-                            self.selected_archive = Some((album, tracks));
+                        Ok(data) => {
+                            self.lyrics_data = Some(data);
+                            self.lyrics_error = None;
                         }
                         Err(e) => {
-                            self.toast = format!("Error cargando Archive.org: {e}");
+                            self.lyrics_error = Some(e);
                         }
                     }
                 }
@@ -962,8 +1084,8 @@ impl AinsucaApp {
         match message {
             Message::Tick => {
                 self.snap = self.engine.snapshot();
-                if self.snap.is_live && self.snap.state == PlaybackState::Playing {
-                    self.pulse_phase += 0.22;
+                if self.snap.state == PlaybackState::Playing {
+                    self.pulse_phase += 0.16;
                 }
                 if self.snap.auto_transitions > self.last_transitions {
                     let delta = self.snap.auto_transitions - self.last_transitions;
@@ -972,8 +1094,9 @@ impl AinsucaApp {
                         if let Some(t) = self.queue.advance().cloned() {
                             let _ = self.db.increment_play_count(t.id);
                             self.request_track_cover(&t);
-                            self.now_playing = Some(NowPlayingMeta {
+                            self.set_now_playing(NowPlayingMeta {
                                 title: t.title.clone(),
+                                artist: t.artist.clone(),
                                 subtitle: format!("{} · {}", t.artist, t.album),
                                 badge: t.format.to_uppercase(),
                                 cover_key: Some(format!("alb:{}::{}", t.artist, t.album)),
@@ -993,6 +1116,9 @@ impl AinsucaApp {
                 self.drain_bg_events();
             }
             Message::Navigate(page) => {
+                if page != Page::NowPlaying {
+                    self.prev_page = page;
+                }
                 self.page = page;
                 match page {
                     Page::Home => self.request_home_covers(),
@@ -1003,7 +1129,34 @@ impl AinsucaApp {
                     }
                     Page::Radio if !self.radio_loaded_once => self.load_radio(),
                     Page::Streaming if !self.streaming_loaded_once => self.load_streaming(),
+                    Page::NowPlaying if self.stage_mode == StageMode::Lyrics => {
+                        self.ensure_lyrics_loaded(false);
+                    }
                     _ => {}
+                }
+            }
+            Message::OpenNowPlaying => {
+                if self.page == Page::NowPlaying {
+                    self.page = self.prev_page;
+                } else {
+                    self.prev_page = self.page;
+                    self.page = Page::NowPlaying;
+                    if self.stage_mode == StageMode::Lyrics {
+                        self.ensure_lyrics_loaded(false);
+                    }
+                }
+            }
+            Message::SetStageMode(mode) => {
+                self.stage_mode = mode;
+                if mode == StageMode::Lyrics {
+                    self.ensure_lyrics_loaded(false);
+                }
+            }
+            Message::RetryLyrics => self.ensure_lyrics_loaded(true),
+            Message::SeekMs(ms) => {
+                if !self.snap.is_live {
+                    let _ = self.engine.send(EngineCommand::SeekMs(ms));
+                    self.snap.position_ms = ms;
                 }
             }
             Message::SearchChanged(q) => match self.page {
@@ -1107,9 +1260,7 @@ impl AinsucaApp {
                 let list = self.tracks.clone();
                 self.play_collection(list, idx);
             }
-            Message::PlayTrack(t) => {
-                self.play_collection(vec![t], 0);
-            }
+            Message::PlayTrack(t) => self.play_collection(vec![t], 0),
             Message::EnqueueTrack(t) => {
                 let label = t.title.clone();
                 self.queue.push(t);
@@ -1147,6 +1298,7 @@ impl AinsucaApp {
                 let _ = self.engine.send(EngineCommand::Stop);
                 self.current_mood = None;
                 self.now_playing = None;
+                self.lyrics_data = None;
             }
             Message::UndoQueue => {
                 if self.queue.undo() {
@@ -1169,6 +1321,11 @@ impl AinsucaApp {
                 self.streaming_source = src;
                 self.load_streaming();
             }
+            Message::SelectMusicMp3Category(cat) => {
+                self.musicmp3_cat = cat;
+                self.streaming_query.clear();
+                self.load_streaming();
+            }
             Message::SelectAudiusGenre(g) => {
                 self.audius_genre = g;
                 self.streaming_query.clear();
@@ -1182,10 +1339,10 @@ impl AinsucaApp {
             Message::ReloadStreaming => self.load_streaming(),
             Message::OpenStreamingItem(item) => match item.kind {
                 StreamingKind::Track => self.play_streaming_track(item),
-                StreamingKind::Album => self.load_archive_album(item),
+                StreamingKind::Album => self.load_remote_album(item),
             },
-            Message::CloseArchiveAlbum => self.selected_archive = None,
-            Message::PlayArchiveTrack(item) => self.play_streaming_track(item),
+            Message::CloseRemoteAlbum => self.selected_remote_album = None,
+            Message::PlayRemoteTrack(item) => self.play_streaming_track(item),
             Message::TogglePlayPause => match self.snap.state {
                 PlaybackState::Playing => {
                     let _ = self.engine.send(EngineCommand::Pause);
@@ -1309,7 +1466,7 @@ impl AinsucaApp {
     }
 
     fn subscription(&self) -> Subscription<Message> {
-        let ticks = time::every(Duration::from_millis(120)).map(|_| Message::Tick);
+        let ticks = time::every(Duration::from_millis(66)).map(|_| Message::Tick);
         let keys = keyboard::listen().filter_map(|event| match event {
             keyboard::Event::KeyPressed { key, modifiers, .. } => {
                 Some(Message::KeyPressed(key, modifiers))
@@ -1319,7 +1476,13 @@ impl AinsucaApp {
         Subscription::batch([ticks, keys])
     }
 
-    fn cover_element(&self, key: Option<&str>, label: &str, size: f32, radius: f32) -> Element<'_, Message> {
+    fn cover_element(
+        &self,
+        key: Option<&str>,
+        label: &str,
+        size: f32,
+        radius: f32,
+    ) -> Element<'_, Message> {
         if let Some(k) = key
             && let Some(handle) = self.covers.get(k)
         {
@@ -1338,54 +1501,99 @@ impl AinsucaApp {
     }
 
     fn view(&self) -> Element<'_, Message> {
+        responsive(move |size| self.view_responsive(size)).into()
+    }
+
+    fn view_responsive(&self, size: Size) -> Element<'_, Message> {
+        let width = size.width;
+        let is_mobile = width < 700.0;
+        let is_narrow = width < 460.0;
+        let is_tablet = (700.0..1040.0).contains(&width);
+
         let backdrop = canvas(ObsidianBackdrop)
             .width(Length::Fill)
             .height(Length::Fill);
 
-        let dock = self.view_floating_dock();
+        let grid_cols = if is_narrow {
+            1
+        } else if is_mobile {
+            2
+        } else if is_tablet {
+            3
+        } else {
+            4
+        };
+        let radio_cols = if is_mobile {
+            1
+        } else if is_tablet {
+            2
+        } else {
+            3
+        };
+
         let content = match self.page {
-            Page::Home => self.view_home(),
-            Page::Albums => self.view_albums(),
-            Page::Tracks => self.view_tracks(),
-            Page::Artists => self.view_artists(),
-            Page::Radio => self.view_radio(),
-            Page::Streaming => self.view_streaming(),
+            Page::Home => self.view_home(is_mobile || is_tablet),
+            Page::NowPlaying => self.view_now_playing(is_mobile),
+            Page::Albums => self.view_albums(grid_cols, is_mobile),
+            Page::Tracks => self.view_tracks(is_mobile),
+            Page::Artists => self.view_artists(is_mobile),
+            Page::Radio => self.view_radio(radio_cols, is_mobile),
+            Page::Streaming => self.view_streaming(grid_cols, is_mobile),
             Page::Queue => self.view_queue(),
-            Page::Eq => self.view_eq(),
+            Page::Eq => self.view_eq(is_mobile),
             Page::Duplicates => self.view_duplicates(),
-            Page::Settings => self.view_settings(),
+            Page::Settings => self.view_settings(is_mobile),
         };
 
         let main_shell = container(
             column![
-                self.view_top_pills(),
+                self.view_top_pills(is_mobile),
                 container(content)
                     .width(Length::Fill)
                     .height(Length::Fill)
-                    .padding([6, 22]),
+                    .padding(if is_mobile { [4, 12] } else { [6, 22] }),
             ]
-            .spacing(6),
+            .spacing(if is_mobile { 4 } else { 6 }),
         )
         .width(Length::Fill)
         .height(Length::Fill)
         .style(theme::shell_panel_style);
 
-        let upper = row![dock, main_shell]
-            .spacing(16)
+        let foreground: Element<'_, Message> = if is_mobile {
+            let bottom_nav = self.view_mobile_nav();
+            let mini_player = if self.page == Page::NowPlaying {
+                Element::from(space::vertical().height(0))
+            } else {
+                self.view_mobile_player()
+            };
+            container(
+                column![main_shell, mini_player, bottom_nav]
+                    .spacing(8)
+                    .width(Length::Fill)
+                    .height(Length::Fill),
+            )
+            .padding([8, 8])
             .width(Length::Fill)
-            .height(Length::Fill);
-
-        let player = self.view_floating_player();
-
-        let foreground = container(
-            column![upper, player]
-                .spacing(12)
+            .height(Length::Fill)
+            .into()
+        } else {
+            let dock = self.view_floating_dock();
+            let upper = row![dock, main_shell]
+                .spacing(16)
                 .width(Length::Fill)
-                .height(Length::Fill),
-        )
-        .padding([14, 18])
-        .width(Length::Fill)
-        .height(Length::Fill);
+                .height(Length::Fill);
+            let player = self.view_floating_player();
+            container(
+                column![upper, player]
+                    .spacing(12)
+                    .width(Length::Fill)
+                    .height(Length::Fill),
+            )
+            .padding([14, 18])
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
+        };
 
         stack![backdrop, foreground]
             .width(Length::Fill)
@@ -1404,7 +1612,7 @@ impl AinsucaApp {
             button(
                 column![
                     icon(kind, 20.0, ic_color),
-                    text(label).size(10).color(if active {
+                    text(label).size(9.5).color(if active {
                         theme::TEXT_PRIMARY
                     } else {
                         theme::TEXT_SECONDARY
@@ -1414,8 +1622,8 @@ impl AinsucaApp {
                 .align_x(Alignment::Center)
                 .width(Length::Fill),
             )
-            .padding([9, 4])
-            .width(64)
+            .padding([8, 2])
+            .width(68)
             .style(theme::dock_button_style(active))
             .on_press(Message::Navigate(target))
         };
@@ -1423,10 +1631,10 @@ impl AinsucaApp {
         container(
             column![
                 canvas(AinsucaLogo).width(42).height(42),
-                space::vertical().height(6),
+                space::vertical().height(4),
                 dock_btn(Icon::Home, "Inicio", Page::Home),
                 dock_btn(Icon::Albums, "Álbumes", Page::Albums),
-                dock_btn(Icon::Tracks, "Temas", Page::Tracks),
+                dock_btn(Icon::Tracks, "Canciones", Page::Tracks),
                 dock_btn(Icon::Artists, "Artistas", Page::Artists),
                 dock_btn(Icon::Radio, "Radio", Page::Radio),
                 dock_btn(Icon::Stream, "Stream", Page::Streaming),
@@ -1435,17 +1643,117 @@ impl AinsucaApp {
                 dock_btn(Icon::Eq, "EQ", Page::Eq),
                 dock_btn(Icon::Settings, "Ajustes", Page::Settings),
             ]
-            .spacing(5)
+            .spacing(4)
             .align_x(Alignment::Center),
         )
-        .width(82)
+        .width(86)
         .height(Length::Fill)
         .padding([16, 9])
         .style(theme::floating_dock_style)
         .into()
     }
 
-    fn view_top_pills(&self) -> Element<'_, Message> {
+    fn view_mobile_nav(&self) -> Element<'_, Message> {
+        let nav = |kind: Icon, label: &'static str, target: Page| {
+            let active = self.page == target;
+            button(
+                column![
+                    icon(
+                        kind,
+                        18.0,
+                        if active {
+                            theme::ACCENT_AMBER_LIGHT
+                        } else {
+                            theme::TEXT_SECONDARY
+                        }
+                    ),
+                    text(label).size(9).color(if active {
+                        theme::TEXT_PRIMARY
+                    } else {
+                        theme::TEXT_MUTED
+                    }),
+                ]
+                .spacing(2)
+                .align_x(Alignment::Center)
+                .width(Length::Fill),
+            )
+            .padding([6, 2])
+            .width(Length::FillPortion(1))
+            .style(theme::dock_button_style(active))
+            .on_press(Message::Navigate(target))
+        };
+
+        container(
+            row![
+                nav(Icon::Home, "Inicio", Page::Home),
+                nav(Icon::Albums, "Álbumes", Page::Albums),
+                nav(Icon::Tracks, "Canciones", Page::Tracks),
+                nav(Icon::Radio, "Radio", Page::Radio),
+                nav(Icon::Stream, "Stream", Page::Streaming),
+                nav(Icon::Settings, "Ajustes", Page::Settings),
+            ]
+            .spacing(2)
+            .align_y(Alignment::Center),
+        )
+        .width(Length::Fill)
+        .padding([6, 6])
+        .style(theme::floating_dock_style)
+        .into()
+    }
+
+    fn view_top_pills(&self, is_mobile: bool) -> Element<'_, Message> {
+        let (search_val, search_placeholder) = match self.page {
+            Page::Radio => (&self.radio_query, "Buscar emisora (Enter)…"),
+            Page::Streaming => (&self.streaming_query, "Buscar música o álbum (Enter)…"),
+            _ => (&self.search_query, "Buscar en biblioteca…"),
+        };
+
+        let search = container(
+            row![
+                icon(Icon::Search, 15.0, theme::TEXT_MUTED),
+                text_input(search_placeholder, search_val)
+                    .id(self.search_id.clone())
+                    .on_input(Message::SearchChanged)
+                    .on_submit(Message::SubmitSearch)
+                    .padding([7, 4])
+                    .size(13)
+                    .width(Length::Fill)
+                    .style(theme::search_inner_input_style),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+        )
+        .padding([0, 10])
+        .width(if is_mobile {
+            Length::Fill
+        } else {
+            Length::Fixed(264.0)
+        })
+        .style(theme::glass_chip_style);
+
+        if is_mobile {
+            let title_row = row![
+                canvas(AinsucaLogo).width(28).height(28),
+                text("Ainsuca").size(16).color(theme::TEXT_PRIMARY),
+                space::horizontal().width(Length::Fill),
+                button(icon(Icon::Queue, 16.0, theme::TEXT_SECONDARY))
+                    .padding(6)
+                    .style(theme::ghost_icon_button_style)
+                    .on_press(Message::Navigate(Page::Queue)),
+                button(icon(Icon::Eq, 16.0, theme::TEXT_SECONDARY))
+                    .padding(6)
+                    .style(theme::ghost_icon_button_style)
+                    .on_press(Message::Navigate(Page::Eq)),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center);
+
+            return column![title_row, search]
+                .spacing(8)
+                .padding([12, 12])
+                .into();
+        }
+
         let pill = |label: &'static str, target: Page| {
             button(text(label).size(13))
                 .padding([8, 16])
@@ -1467,6 +1775,12 @@ impl AinsucaApp {
                 r.into()
             }
             Page::Streaming => row![
+                button(text("MusicMP3").size(12))
+                    .padding([7, 14])
+                    .style(theme::filter_pill_style(
+                        self.streaming_source == StreamingSource::MusicMp3
+                    ))
+                    .on_press(Message::SelectStreamingSource(StreamingSource::MusicMp3)),
                 button(text("Audius").size(12))
                     .padding([7, 14])
                     .style(theme::filter_pill_style(
@@ -1488,10 +1802,82 @@ impl AinsucaApp {
             ]
             .spacing(6)
             .into(),
+            Page::NowPlaying => row![
+                button(
+                    row![
+                        icon(Icon::ArrowLeft, 14.0, theme::TEXT_PRIMARY),
+                        text("Volver").size(12),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center)
+                )
+                .padding([7, 14])
+                .style(theme::toggle_pill_style(false))
+                .on_press(Message::Navigate(self.prev_page)),
+                button(
+                    row![
+                        icon(
+                            Icon::Disc,
+                            14.0,
+                            if self.stage_mode == StageMode::Cover {
+                                theme::INK_ON_LIGHT
+                            } else {
+                                theme::TEXT_PRIMARY
+                            }
+                        ),
+                        text("Portada").size(12),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center)
+                )
+                .padding([7, 14])
+                .style(theme::filter_pill_style(self.stage_mode == StageMode::Cover))
+                .on_press(Message::SetStageMode(StageMode::Cover)),
+                button(
+                    row![
+                        icon(
+                            Icon::Visuals,
+                            14.0,
+                            if self.stage_mode == StageMode::Visuals {
+                                theme::INK_ON_LIGHT
+                            } else {
+                                theme::TEXT_PRIMARY
+                            }
+                        ),
+                        text("Visuales").size(12),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center)
+                )
+                .padding([7, 14])
+                .style(theme::filter_pill_style(self.stage_mode == StageMode::Visuals))
+                .on_press(Message::SetStageMode(StageMode::Visuals)),
+                button(
+                    row![
+                        icon(
+                            Icon::Lyrics,
+                            14.0,
+                            if self.stage_mode == StageMode::Lyrics {
+                                theme::INK_ON_LIGHT
+                            } else {
+                                theme::TEXT_PRIMARY
+                            }
+                        ),
+                        text("Letras").size(12),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center)
+                )
+                .padding([7, 14])
+                .style(theme::filter_pill_style(self.stage_mode == StageMode::Lyrics))
+                .on_press(Message::SetStageMode(StageMode::Lyrics)),
+            ]
+            .spacing(6)
+            .into(),
             _ => row![
                 pill("Inicio", Page::Home),
                 pill("Álbumes", Page::Albums),
-                pill("Temas", Page::Tracks),
+                pill("Canciones", Page::Tracks),
                 pill("Artistas", Page::Artists),
                 pill("Duplicados", Page::Duplicates),
             ]
@@ -1499,35 +1885,10 @@ impl AinsucaApp {
             .into(),
         };
 
-        let (search_val, search_placeholder) = match self.page {
-            Page::Radio => (&self.radio_query, "Buscar emisora (Enter)…"),
-            Page::Streaming => (&self.streaming_query, "Buscar música o concierto (Enter)…"),
-            _ => (&self.search_query, "Buscar en biblioteca…"),
-        };
-
-        let search = container(
-            row![
-                icon(Icon::Search, 15.0, theme::TEXT_MUTED),
-                text_input(search_placeholder, search_val)
-                    .id(self.search_id.clone())
-                    .on_input(Message::SearchChanged)
-                    .on_submit(Message::SubmitSearch)
-                    .padding([7, 4])
-                    .size(13)
-                    .width(Length::Fill)
-                    .style(theme::search_inner_input_style),
-            ]
-            .spacing(6)
-            .align_y(Alignment::Center),
-        )
-        .padding([0, 10])
-        .width(260)
-        .style(theme::glass_chip_style);
-
         let gb = self.stats.total_size_bytes as f64 / 1_073_741_824.0;
         let status_chip = container(
             text(format!(
-                "Ainsuca · {} temas · {gb:.1} GiB",
+                "Ainsuca · {} canciones · {gb:.1} GiB",
                 self.stats.total_tracks
             ))
             .size(12)
@@ -1548,14 +1909,338 @@ impl AinsucaApp {
         .into()
     }
 
-    /// Vista "Inicio" estilo Bento inspirada en Obsidian Glass (EclipseTV) pero diseñada para música.
-    fn view_home(&self) -> Element<'_, Message> {
+    /// Escenario centrado "En reproducción" con Portada grande, Visuales en vivo (PCM real) y Letras sincronizadas (LRCLIB).
+    fn view_now_playing(&self, is_mobile: bool) -> Element<'_, Message> {
+        let mode_bar = if is_mobile {
+            row![
+                button(text("Portada").size(12))
+                    .padding([6, 12])
+                    .style(theme::filter_pill_style(self.stage_mode == StageMode::Cover))
+                    .on_press(Message::SetStageMode(StageMode::Cover)),
+                button(text("Visuales").size(12))
+                    .padding([6, 12])
+                    .style(theme::filter_pill_style(self.stage_mode == StageMode::Visuals))
+                    .on_press(Message::SetStageMode(StageMode::Visuals)),
+                button(text("Letras").size(12))
+                    .padding([6, 12])
+                    .style(theme::filter_pill_style(self.stage_mode == StageMode::Lyrics))
+                    .on_press(Message::SetStageMode(StageMode::Lyrics)),
+            ]
+            .spacing(8)
+        } else {
+            row![]
+        };
+
+        let Some(meta) = &self.now_playing else {
+            return container(
+                column![
+                    mode_bar,
+                    canvas(PlaceholderCover::from_label("A", 24.0))
+                        .width(if is_mobile { 220.0 } else { 280.0 })
+                        .height(if is_mobile { 220.0 } else { 280.0 }),
+                    text("Nada en reproducción")
+                        .size(22)
+                        .color(theme::TEXT_PRIMARY),
+                    text("Elige un álbum, una canción, una emisora o un stream para abrir el escenario.")
+                        .size(13)
+                        .color(theme::TEXT_SECONDARY),
+                ]
+                .spacing(16)
+                .align_x(Alignment::Center),
+            )
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .center_x(Length::Fill)
+            .center_y(Length::Fill)
+            .into();
+        };
+
+        let is_playing = self.snap.state == PlaybackState::Playing;
+        let cover_size = if is_mobile { 236.0 } else { 320.0 };
+
+        let center_stage: Element<'_, Message> = match self.stage_mode {
+            StageMode::Cover => container(
+                column![
+                    container(self.cover_element(
+                        meta.cover_key.as_deref(),
+                        &meta.cover_fallback,
+                        cover_size,
+                        24.0,
+                    ))
+                    .padding(10)
+                    .style(theme::hero_card_style),
+                ]
+                .align_x(Alignment::Center),
+            )
+            .width(Length::Fill)
+            .center_x(Length::Fill)
+            .into(),
+            StageMode::Visuals => container(
+                canvas(AudioVisualizer {
+                    frame_data: &self.snap.visualizer,
+                    phase: self.pulse_phase,
+                    playing: is_playing,
+                })
+                .width(Length::Fill)
+                .height(if is_mobile { 270.0 } else { 360.0 }),
+            )
+            .width(Length::Fill)
+            .max_width(820.0)
+            .padding(12)
+            .style(theme::bento_card_style)
+            .into(),
+            StageMode::Lyrics => self.view_lyrics_panel(meta, is_mobile),
+        };
+
+        let badge_color = if meta.is_live {
+            theme::ACCENT_CORAL
+        } else if meta.is_remote {
+            theme::ACCENT_EMERALD
+        } else {
+            theme::ACCENT_AMBER_LIGHT
+        };
+
+        let mut layout_col = column![
+            mode_bar,
+            center_stage,
+            column![
+                container(text(&meta.badge).size(10).color(badge_color))
+                    .padding([3, 10])
+                    .style(theme::pill_container_style(badge_color)),
+                text(&meta.title)
+                    .size(if is_mobile { 22 } else { 30 })
+                    .color(theme::TEXT_PRIMARY),
+                text(&meta.subtitle)
+                    .size(if is_mobile { 13 } else { 15 })
+                    .color(theme::TEXT_SECONDARY),
+            ]
+            .spacing(5)
+            .align_x(Alignment::Center),
+        ]
+        .spacing(16)
+        .align_x(Alignment::Center)
+        .width(Length::Fill);
+
+        if is_mobile {
+            let dur_ms = self.snap.duration_ms.unwrap_or(0);
+            let progress = if dur_ms > 0 {
+                self.snap.position_ms as f32 / dur_ms as f32
+            } else {
+                0.0
+            };
+            layout_col = layout_col.push(
+                canvas(MoodbarSeekBar {
+                    mood: self.current_mood.as_ref(),
+                    progress,
+                    is_live: self.snap.is_live,
+                    pulse_phase: self.pulse_phase,
+                    playing: is_playing,
+                    on_seek: Box::new(Message::SeekRatio),
+                })
+                .width(Length::Fill)
+                .height(26),
+            );
+            layout_col = layout_col.push(
+                row![
+                    button(icon(Icon::Prev, 20.0, theme::TEXT_PRIMARY))
+                        .padding(10)
+                        .style(theme::ghost_icon_button_style)
+                        .on_press(Message::PrevTrack),
+                    button(icon(
+                        if is_playing { Icon::Pause } else { Icon::Play },
+                        22.0,
+                        theme::INK_ON_LIGHT
+                    ))
+                    .width(52)
+                    .height(52)
+                    .style(theme::play_circle_style)
+                    .on_press(Message::TogglePlayPause),
+                    button(icon(Icon::Next, 20.0, theme::TEXT_PRIMARY))
+                        .padding(10)
+                        .style(theme::ghost_icon_button_style)
+                        .on_press(Message::NextTrack),
+                ]
+                .spacing(16)
+                .align_y(Alignment::Center),
+            );
+        }
+
+        scrollable(
+            container(layout_col)
+                .width(Length::Fill)
+                .center_x(Length::Fill)
+                .padding([12, 16]),
+        )
+        .style(theme::clean_scrollable_style)
+        .height(Length::Fill)
+        .into()
+    }
+
+    fn view_lyrics_panel(&self, meta: &NowPlayingMeta, is_mobile: bool) -> Element<'_, Message> {
+        let height = if is_mobile { 270.0 } else { 360.0 };
+        if meta.is_live {
+            return container(
+                text("Las letras sincronizadas no están disponibles para emisoras en vivo.")
+                    .size(14)
+                    .color(theme::TEXT_MUTED),
+            )
+            .width(Length::Fill)
+            .max_width(720.0)
+            .height(height)
+            .center_x(Length::Fill)
+            .center_y(Length::Fill)
+            .style(theme::bento_card_style)
+            .into();
+        }
+        if self.lyrics_loading {
+            return container(
+                text("Buscando letras sincronizadas en LRCLIB…")
+                    .size(15)
+                    .color(theme::ACCENT_AMBER_LIGHT),
+            )
+            .width(Length::Fill)
+            .max_width(720.0)
+            .height(height)
+            .center_x(Length::Fill)
+            .center_y(Length::Fill)
+            .style(theme::bento_card_style)
+            .into();
+        }
+        if let Some(err) = &self.lyrics_error {
+            return container(
+                column![
+                    text(format!("Error obteniendo letras: {err}"))
+                        .size(13)
+                        .color(theme::ACCENT_CORAL),
+                    button(text("Reintentar").size(12))
+                        .padding([7, 14])
+                        .style(theme::toggle_pill_style(false))
+                        .on_press(Message::RetryLyrics),
+                ]
+                .spacing(10)
+                .align_x(Alignment::Center),
+            )
+            .width(Length::Fill)
+            .max_width(720.0)
+            .height(height)
+            .center_x(Length::Fill)
+            .center_y(Length::Fill)
+            .style(theme::bento_card_style)
+            .into();
+        }
+
+        let Some(data) = &self.lyrics_data else {
+            return container(
+                button(text("Buscar letras").size(13))
+                    .padding([8, 16])
+                    .style(theme::hero_cta_button_style)
+                    .on_press(Message::RetryLyrics),
+            )
+            .width(Length::Fill)
+            .max_width(720.0)
+            .height(height)
+            .center_x(Length::Fill)
+            .center_y(Length::Fill)
+            .style(theme::bento_card_style)
+            .into();
+        };
+
+        if !data.found {
+            return container(
+                column![
+                    text("No se encontraron letras en LRCLIB para esta canción.")
+                        .size(14)
+                        .color(theme::TEXT_MUTED),
+                    button(text("Reintentar").size(12))
+                        .padding([6, 14])
+                        .style(theme::toggle_pill_style(false))
+                        .on_press(Message::RetryLyrics),
+                ]
+                .spacing(10)
+                .align_x(Alignment::Center),
+            )
+            .width(Length::Fill)
+            .max_width(720.0)
+            .height(height)
+            .center_x(Length::Fill)
+            .center_y(Length::Fill)
+            .style(theme::bento_card_style)
+            .into();
+        }
+
+        let mut lines_col = column![].spacing(6).width(Length::Fill);
+        if data.synced {
+            let pos = self.snap.position_ms;
+            let active_idx = data
+                .cues
+                .iter()
+                .rposition(|c| c.time_ms <= pos)
+                .unwrap_or(0);
+            for (i, cue) in data.cues.iter().enumerate() {
+                let is_active = i == active_idx;
+                let distance = i.abs_diff(active_idx);
+                let color = if is_active {
+                    theme::ACCENT_AMBER_LIGHT
+                } else if distance <= 2 {
+                    theme::TEXT_PRIMARY
+                } else {
+                    theme::TEXT_MUTED
+                };
+                lines_col = lines_col.push(
+                    button(
+                        row![
+                            text(format_ms(cue.time_ms))
+                                .size(10)
+                                .width(38)
+                                .color(if is_active {
+                                    theme::ACCENT_AMBER
+                                } else {
+                                    theme::TEXT_MUTED
+                                }),
+                            text(&cue.text)
+                                .size(if is_active { 19 } else { 15 })
+                                .color(color)
+                                .width(Length::Fill),
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center),
+                    )
+                    .padding([6, 10])
+                    .width(Length::Fill)
+                    .style(theme::row_button_style(is_active))
+                    .on_press(Message::SeekMs(cue.time_ms)),
+                );
+            }
+        } else {
+            for line in &data.plain_lines {
+                lines_col = lines_col.push(
+                    text(line)
+                        .size(15)
+                        .color(theme::TEXT_PRIMARY),
+                );
+            }
+        }
+
+        container(
+            scrollable(lines_col)
+                .style(theme::clean_scrollable_style)
+                .height(Length::Fill),
+        )
+        .padding(18)
+        .width(Length::Fill)
+        .max_width(760.0)
+        .height(height)
+        .style(theme::bento_card_style)
+        .into()
+    }
+
+    /// Vista "Inicio" Bento inspirada en Obsidian Glass (EclipseTV), adaptable a vertical/móvil.
+    fn view_home(&self, stacked: bool) -> Element<'_, Message> {
         let showcase = self.home_showcase_albums();
         let hero_opt = showcase
             .get(self.hero_index % showcase.len().max(1))
             .or_else(|| self.albums.first());
 
-        // Columna izquierda Bento: Destacados + Continuar escuchando
         let mut destacados = column![
             text("Destacados Hi-Fi")
                 .size(15)
@@ -1646,80 +2331,89 @@ impl AinsucaApp {
             .width(Length::Fill)
             .style(theme::bento_card_style);
 
-        let left_bento = column![destacados_card, continuar_card]
-            .spacing(16)
-            .width(Length::Fixed(316.0));
-
-        // Columna derecha Bento: Hero Showcase + fila de 4 álbumes + accesos Radio/Streaming
         let hero_card: Element<'_, Message> = if let Some(hero) = hero_opt {
             let key = Self::album_cover_key(hero);
-            container(
+            let info = column![
+                container(
+                    text(format!(
+                        "COLECCIÓN LOCAL · {}",
+                        hero.format.to_uppercase()
+                    ))
+                    .size(10)
+                    .color(theme::ACCENT_AMBER_LIGHT)
+                )
+                .padding([4, 10])
+                .style(theme::pill_container_style(theme::ACCENT_AMBER)),
+                text(truncate(&hero.album, 26))
+                    .size(if stacked { 24 } else { 32 })
+                    .color(theme::TEXT_PRIMARY),
+                text(format!(
+                    "{} · {}{}",
+                    hero.artist,
+                    hero.year.map(|y| format!("{y} · ")).unwrap_or_default(),
+                    track_count_label(hero.track_count)
+                ))
+                .size(13)
+                .color(theme::TEXT_SECONDARY),
+                space::vertical().height(6),
                 row![
-                    column![
-                        container(
-                            text(format!(
-                                "COLECCIÓN LOCAL · {}",
-                                hero.format.to_uppercase()
-                            ))
-                            .size(10)
-                            .color(theme::ACCENT_AMBER_LIGHT)
-                        )
-                        .padding([4, 10])
-                        .style(theme::pill_container_style(theme::ACCENT_AMBER)),
-                        text(truncate(&hero.album, 28))
-                            .size(34)
-                            .color(theme::TEXT_PRIMARY),
-                        text(format!(
-                            "{} · {}{}",
-                            hero.artist,
-                            hero.year.map(|y| format!("{y} · ")).unwrap_or_default(),
-                            track_count_label(hero.track_count)
-                        ))
-                        .size(14)
-                        .color(theme::TEXT_SECONDARY),
-                        space::vertical().height(10),
+                    button(
                         row![
-                            button(
-                                row![
-                                    icon(Icon::Play, 15.0, theme::INK_ON_LIGHT),
-                                    text("Reproducir").size(14),
-                                ]
-                                .spacing(8)
-                                .align_y(Alignment::Center)
-                            )
-                            .padding([12, 24])
-                            .style(theme::hero_cta_button_style)
-                            .on_press(Message::PlayHero),
-                            button(
-                                row![
-                                    icon(Icon::Plus, 15.0, theme::TEXT_PRIMARY),
-                                    text("Cola").size(13),
-                                ]
-                                .spacing(6)
-                                .align_y(Alignment::Center)
-                            )
-                            .padding([11, 18])
-                            .style(theme::toggle_pill_style(false))
-                            .on_press(Message::EnqueueHero),
-                            button(icon(Icon::Refresh, 16.0, theme::TEXT_SECONDARY))
-                                .padding([11, 12])
-                                .style(theme::ghost_icon_button_style)
-                                .on_press(Message::CycleHero),
+                            icon(Icon::Play, 15.0, theme::INK_ON_LIGHT),
+                            text("Reproducir").size(14),
                         ]
-                        .spacing(10)
-                        .align_y(Alignment::Center),
-                    ]
-                    .spacing(8)
-                    .width(Length::Fill),
-                    self.cover_element(Some(&key), &hero.album, 196.0, 20.0),
+                        .spacing(8)
+                        .align_y(Alignment::Center)
+                    )
+                    .padding([11, 22])
+                    .style(theme::hero_cta_button_style)
+                    .on_press(Message::PlayHero),
+                    button(
+                        row![
+                            icon(Icon::Plus, 15.0, theme::TEXT_PRIMARY),
+                            text("Cola").size(13),
+                        ]
+                        .spacing(6)
+                        .align_y(Alignment::Center)
+                    )
+                    .padding([10, 16])
+                    .style(theme::toggle_pill_style(false))
+                    .on_press(Message::EnqueueHero),
+                    button(icon(Icon::Refresh, 16.0, theme::TEXT_SECONDARY))
+                        .padding([10, 12])
+                        .style(theme::ghost_icon_button_style)
+                        .on_press(Message::CycleHero),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            ]
+            .spacing(8)
+            .width(Length::Fill);
+
+            let inner: Element<'_, Message> = if stacked {
+                column![
+                    container(self.cover_element(Some(&key), &hero.album, 160.0, 18.0))
+                        .width(Length::Fill)
+                        .center_x(Length::Fill),
+                    info
+                ]
+                .spacing(16)
+                .into()
+            } else {
+                row![
+                    info,
+                    self.cover_element(Some(&key), &hero.album, 192.0, 20.0),
                 ]
                 .spacing(22)
-                .align_y(Alignment::Center),
-            )
-            .padding([24, 28])
-            .width(Length::Fill)
-            .style(theme::hero_card_style)
-            .into()
+                .align_y(Alignment::Center)
+                .into()
+            };
+
+            container(inner)
+                .padding(if stacked { [18, 18] } else { [24, 28] })
+                .width(Length::Fill)
+                .style(theme::hero_card_style)
+                .into()
         } else {
             container(text("Escanea tu biblioteca para llenar tu espacio Ainsuca.").size(16))
                 .padding(30)
@@ -1728,102 +2422,133 @@ impl AinsucaApp {
                 .into()
         };
 
-        let mut pick_row = row![].spacing(14);
+        let pick_cols = if stacked { 2 } else { 4 };
         let grid_picks: Vec<&AlbumSummary> = showcase.iter().skip(3).take(4).collect();
-        for a in &grid_picks {
-            let key = Self::album_cover_key(a);
-            pick_row = pick_row.push(
-                button(
-                    column![
-                        self.cover_element(Some(&key), &a.album, 150.0, 14.0),
-                        text(truncate(&a.album, 19))
-                            .size(13)
-                            .color(theme::TEXT_PRIMARY),
-                        text(truncate(&a.artist, 20))
-                            .size(11)
-                            .color(theme::TEXT_SECONDARY),
-                    ]
-                    .spacing(6)
-                    .align_x(Alignment::Start),
-                )
-                .padding(10)
-                .width(Length::FillPortion(1))
-                .style(theme::media_card_button_style)
-                .on_press(Message::OpenAlbum {
-                    album: a.album.clone(),
-                    artist: a.artist.clone(),
-                }),
-            );
+        let mut picks_grid = column![].spacing(12);
+        for chunk in grid_picks.chunks(pick_cols) {
+            let mut r = row![].spacing(12);
+            for a in chunk {
+                let key = Self::album_cover_key(a);
+                r = r.push(
+                    button(
+                        column![
+                            container(self.cover_element(
+                                Some(&key),
+                                &a.album,
+                                if stacked { 132.0 } else { 150.0 },
+                                14.0
+                            ))
+                            .width(Length::Fill)
+                            .center_x(Length::Fill),
+                            text(truncate(&a.album, 19))
+                                .size(13)
+                                .color(theme::TEXT_PRIMARY),
+                            text(truncate(&a.artist, 20))
+                                .size(11)
+                                .color(theme::TEXT_SECONDARY),
+                        ]
+                        .spacing(6)
+                        .align_x(Alignment::Start),
+                    )
+                    .padding(10)
+                    .width(Length::FillPortion(1))
+                    .style(theme::media_card_button_style)
+                    .on_press(Message::OpenAlbum {
+                        album: a.album.clone(),
+                        artist: a.artist.clone(),
+                    }),
+                );
+            }
+            picks_grid = picks_grid.push(r);
         }
 
-        let online_teasers = row![
-            button(
-                row![
-                    container(icon(Icon::Radio, 22.0, theme::ACCENT_CORAL))
-                        .padding(12)
-                        .style(theme::pill_container_style(theme::ACCENT_CORAL)),
-                    column![
-                        text("Radio en vivo").size(15).color(theme::TEXT_PRIMARY),
-                        text("Colombia · Radio Browser · SomaFM sin anuncios")
-                            .size(12)
-                            .color(theme::TEXT_SECONDARY),
-                    ]
-                    .spacing(2),
-                ]
-                .spacing(12)
-                .align_y(Alignment::Center)
-            )
-            .padding(14)
-            .width(Length::FillPortion(1))
-            .style(theme::media_card_button_style)
-            .on_press(Message::Navigate(Page::Radio)),
-            button(
-                row![
-                    container(icon(Icon::Stream, 22.0, theme::ACCENT_EMERALD))
-                        .padding(12)
-                        .style(theme::pill_container_style(theme::ACCENT_EMERALD)),
-                    column![
-                        text("Streaming abierto").size(15).color(theme::TEXT_PRIMARY),
-                        text("Audius · HearThis · Archive.org")
-                            .size(12)
-                            .color(theme::TEXT_SECONDARY),
-                    ]
-                    .spacing(2),
-                ]
-                .spacing(12)
-                .align_y(Alignment::Center)
-            )
-            .padding(14)
-            .width(Length::FillPortion(1))
-            .style(theme::media_card_button_style)
-            .on_press(Message::Navigate(Page::Streaming)),
-        ]
-        .spacing(14);
+        let online_teasers: Element<'_, Message> = if stacked {
+            column![
+                self.teaser_button(Icon::Radio, theme::ACCENT_CORAL, "Radio en vivo", "Colombia · Radio Browser · SomaFM", Page::Radio),
+                self.teaser_button(Icon::Stream, theme::ACCENT_EMERALD, "Streaming abierto", "MusicMP3 · Audius · HearThis · Archive.org", Page::Streaming),
+            ]
+            .spacing(10)
+            .into()
+        } else {
+            row![
+                self.teaser_button(Icon::Radio, theme::ACCENT_CORAL, "Radio en vivo", "Colombia · Radio Browser · SomaFM", Page::Radio),
+                self.teaser_button(Icon::Stream, theme::ACCENT_EMERALD, "Streaming abierto", "MusicMP3 · Audius · HearThis · Archive.org", Page::Streaming),
+            ]
+            .spacing(14)
+            .into()
+        };
 
-        let right_bento = column![
-            hero_card,
-            text("Álbumes recomendados de tu archivo")
-                .size(16)
-                .color(theme::TEXT_PRIMARY),
-            pick_row,
-            online_teasers,
-        ]
-        .spacing(14)
-        .width(Length::Fill);
-
-        scrollable(
+        let body: Element<'_, Message> = if stacked {
+            column![
+                hero_card,
+                online_teasers,
+                text("Álbumes recomendados")
+                    .size(16)
+                    .color(theme::TEXT_PRIMARY),
+                picks_grid,
+                destacados_card,
+                continuar_card,
+            ]
+            .spacing(14)
+            .width(Length::Fill)
+            .into()
+        } else {
+            let left_bento = column![destacados_card, continuar_card]
+                .spacing(16)
+                .width(Length::Fixed(316.0));
+            let right_bento = column![
+                hero_card,
+                text("Álbumes recomendados de tu archivo")
+                    .size(16)
+                    .color(theme::TEXT_PRIMARY),
+                picks_grid,
+                online_teasers,
+            ]
+            .spacing(14)
+            .width(Length::Fill);
             row![left_bento, right_bento]
                 .spacing(18)
                 .width(Length::Fill)
-                .padding([4, 2]),
+                .padding([4, 2])
+                .into()
+        };
+
+        scrollable(body)
+            .style(theme::clean_scrollable_style)
+            .height(Length::Fill)
+            .into()
+    }
+
+    fn teaser_button(
+        &self,
+        ic: Icon,
+        color: iced::Color,
+        title: &'static str,
+        subtitle: &'static str,
+        target: Page,
+    ) -> Element<'_, Message> {
+        button(
+            row![
+                container(icon(ic, 20.0, color))
+                    .padding(11)
+                    .style(theme::pill_container_style(color)),
+                column![
+                    text(title).size(14).color(theme::TEXT_PRIMARY),
+                    text(subtitle).size(11).color(theme::TEXT_SECONDARY),
+                ]
+                .spacing(2),
+            ]
+            .spacing(12)
+            .align_y(Alignment::Center),
         )
-        .style(theme::clean_scrollable_style)
-        .height(Length::Fill)
+        .padding(12)
+        .width(Length::FillPortion(1))
+        .style(theme::media_card_button_style)
+        .on_press(Message::Navigate(target))
         .into()
     }
 
-    /// Grilla continua de álbumes SIN paginación (scroll infinito automático).
-    fn view_albums(&self) -> Element<'_, Message> {
+    fn view_albums(&self, cols: usize, is_mobile: bool) -> Element<'_, Message> {
         if let Some((album, tracks)) = &self.selected_album {
             let key = Self::album_cover_key(album);
             let back = button(
@@ -1838,62 +2563,77 @@ impl AinsucaApp {
             .style(theme::toggle_pill_style(false))
             .on_press(Message::CloseAlbum);
 
-            let hero = container(
+            let meta_col = column![
+                container(
+                    text(album.format.to_uppercase())
+                        .size(10)
+                        .color(theme::ACCENT_AMBER_LIGHT)
+                )
+                .padding([3, 9])
+                .style(theme::pill_container_style(theme::ACCENT_AMBER)),
+                text(&album.album)
+                    .size(if is_mobile { 22 } else { 28 })
+                    .color(theme::TEXT_PRIMARY),
+                text(&album.artist).size(15).color(theme::TEXT_SECONDARY),
+                text(format!(
+                    "{}{} · {}",
+                    album.year.map(|y| format!("{y} · ")).unwrap_or_default(),
+                    track_count_label(album.track_count),
+                    format_hours(album.duration_ms)
+                ))
+                .size(12)
+                .color(theme::TEXT_MUTED),
+                space::vertical().height(6),
+                row![
+                    button(
+                        row![
+                            icon(Icon::Play, 14.0, theme::INK_ON_LIGHT),
+                            text("Reproducir").size(13),
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center)
+                    )
+                    .padding([10, 20])
+                    .style(theme::hero_cta_button_style)
+                    .on_press(Message::PlayAlbum),
+                    button(
+                        row![
+                            icon(Icon::Plus, 14.0, theme::TEXT_PRIMARY),
+                            text("Cola").size(13),
+                        ]
+                        .spacing(6)
+                        .align_y(Alignment::Center)
+                    )
+                    .padding([10, 16])
+                    .style(theme::toggle_pill_style(false))
+                    .on_press(Message::EnqueueAlbum),
+                ]
+                .spacing(10),
+            ]
+            .spacing(6);
+
+            let hero_inner: Element<'_, Message> = if is_mobile {
+                column![
+                    self.cover_element(Some(&key), &album.album, 150.0, 16.0),
+                    meta_col
+                ]
+                .spacing(14)
+                .align_x(Alignment::Center)
+                .into()
+            } else {
                 row![
                     self.cover_element(Some(&key), &album.album, 172.0, 18.0),
-                    column![
-                        container(
-                            text(album.format.to_uppercase())
-                                .size(10)
-                                .color(theme::ACCENT_AMBER_LIGHT)
-                        )
-                        .padding([3, 9])
-                        .style(theme::pill_container_style(theme::ACCENT_AMBER)),
-                        text(&album.album).size(28).color(theme::TEXT_PRIMARY),
-                        text(&album.artist).size(16).color(theme::TEXT_SECONDARY),
-                        text(format!(
-                            "{}{} · {}",
-                            album.year.map(|y| format!("{y} · ")).unwrap_or_default(),
-                            track_count_label(album.track_count),
-                            format_hours(album.duration_ms)
-                        ))
-                        .size(13)
-                        .color(theme::TEXT_MUTED),
-                        space::vertical().height(6),
-                        row![
-                            button(
-                                row![
-                                    icon(Icon::Play, 14.0, theme::INK_ON_LIGHT),
-                                    text("Reproducir álbum").size(14),
-                                ]
-                                .spacing(8)
-                                .align_y(Alignment::Center)
-                            )
-                            .padding([10, 22])
-                            .style(theme::hero_cta_button_style)
-                            .on_press(Message::PlayAlbum),
-                            button(
-                                row![
-                                    icon(Icon::Plus, 14.0, theme::TEXT_PRIMARY),
-                                    text("Añadir a cola").size(13),
-                                ]
-                                .spacing(6)
-                                .align_y(Alignment::Center)
-                            )
-                            .padding([10, 16])
-                            .style(theme::toggle_pill_style(false))
-                            .on_press(Message::EnqueueAlbum),
-                        ]
-                        .spacing(10),
-                    ]
-                    .spacing(6),
+                    meta_col
                 ]
                 .spacing(22)
-                .align_y(Alignment::Center),
-            )
-            .padding(20)
-            .width(Length::Fill)
-            .style(theme::hero_card_style);
+                .align_y(Alignment::Center)
+                .into()
+            };
+
+            let hero = container(hero_inner)
+                .padding(18)
+                .width(Length::Fill)
+                .style(theme::hero_card_style);
 
             let current_path = self.queue.current().map(|t| t.path.as_str());
             let mut list = column![].spacing(4);
@@ -1905,30 +2645,24 @@ impl AinsucaApp {
                             row![
                                 text(format!("{:>2}", t.track_number.unwrap_or((i + 1) as u32)))
                                     .size(12)
-                                    .width(28)
+                                    .width(26)
                                     .color(if playing {
                                         theme::ACCENT_AMBER_LIGHT
                                     } else {
                                         theme::TEXT_MUTED
                                     }),
-                                text(truncate(&t.title, 54)).size(14).width(Length::Fill),
-                                text(
-                                    t.rg_track_gain_db
-                                        .map(|g| format!("{g:+.1} dB"))
-                                        .unwrap_or_default()
-                                )
-                                .size(11)
-                                .width(58)
-                                .color(theme::TEXT_MUTED),
+                                text(truncate(&t.title, if is_mobile { 24 } else { 52 }))
+                                    .size(14)
+                                    .width(Length::Fill),
                                 text(format_ms(t.duration_ms))
-                                    .size(13)
-                                    .width(46)
+                                    .size(12)
+                                    .width(44)
                                     .color(theme::TEXT_SECONDARY),
                             ]
                             .spacing(8)
                             .align_y(Alignment::Center),
                         )
-                        .padding([10, 14])
+                        .padding([10, 12])
                         .width(Length::Fill)
                         .style(theme::row_button_style(playing))
                         .on_press(Message::PlayTrack(t.clone())),
@@ -1953,13 +2687,13 @@ impl AinsucaApp {
 
         let header = row![
             text(format!("Álbumes · {}", self.albums.len()))
-                .size(22)
+                .size(if is_mobile { 18 } else { 22 })
                 .color(theme::TEXT_PRIMARY),
             space::horizontal().width(Length::Fill),
             text(if shown < self.albums.len() {
-                format!("Scroll continuo · {shown} cargados de {}", self.albums.len())
+                format!("{shown} / {}", self.albums.len())
             } else {
-                format!("Todos los álbumes ({})", self.albums.len())
+                format!("Todos ({})", self.albums.len())
             })
             .size(12)
             .color(theme::TEXT_MUTED),
@@ -1980,31 +2714,37 @@ impl AinsucaApp {
             .into();
         }
 
-        let mut grid = column![].spacing(14);
-        for chunk in visible.chunks(4) {
-            let mut r = row![].spacing(14);
+        let img_sz = match cols {
+            1 => 220.0,
+            2 => 148.0,
+            3 => 176.0,
+            _ => 204.0,
+        };
+        let mut grid = column![].spacing(12);
+        for chunk in visible.chunks(cols) {
+            let mut r = row![].spacing(12);
             for a in chunk {
                 let key = Self::album_cover_key(a);
-            let card = button(
-                column![
-                    container(self.cover_element(Some(&key), &a.album, 206.0, 14.0))
-                        .width(Length::Fill)
-                        .center_x(Length::Fill),
-                        text(truncate(&a.album, 24))
-                            .size(14)
+                let card = button(
+                    column![
+                        container(self.cover_element(Some(&key), &a.album, img_sz, 14.0))
+                            .width(Length::Fill)
+                            .center_x(Length::Fill),
+                        text(truncate(&a.album, 22))
+                            .size(13)
                             .color(theme::TEXT_PRIMARY),
-                        text(truncate(&a.artist, 26))
-                            .size(12)
+                        text(truncate(&a.artist, 24))
+                            .size(11)
                             .color(theme::TEXT_SECONDARY),
                         text(format!(
                             "{} · {}",
                             track_count_label(a.track_count),
                             a.format.to_uppercase()
                         ))
-                        .size(11)
+                        .size(10)
                         .color(theme::TEXT_MUTED),
                     ]
-                    .spacing(5),
+                    .spacing(4),
                 )
                 .padding(10)
                 .width(Length::FillPortion(1))
@@ -2015,7 +2755,7 @@ impl AinsucaApp {
                 });
                 r = r.push(card);
             }
-            for _ in chunk.len()..4 {
+            for _ in chunk.len()..cols {
                 r = r.push(space::horizontal().width(Length::FillPortion(1)));
             }
             grid = grid.push(r);
@@ -2025,7 +2765,7 @@ impl AinsucaApp {
             grid = grid.push(
                 container(
                     text(format!(
-                        "Mostrando {shown} de {} álbumes — desliza para seguir cargando…",
+                        "Mostrando {shown} de {} álbumes — desliza para cargar más…",
                         self.albums.len()
                     ))
                     .size(12)
@@ -2033,7 +2773,7 @@ impl AinsucaApp {
                 )
                 .width(Length::Fill)
                 .center_x(Length::Fill)
-                .padding(18),
+                .padding(16),
             );
         }
 
@@ -2049,18 +2789,17 @@ impl AinsucaApp {
         .into()
     }
 
-    /// Lista continua de canciones SIN tope de 400 (scroll infinito automático).
-    fn view_tracks(&self) -> Element<'_, Message> {
+    fn view_tracks(&self, is_mobile: bool) -> Element<'_, Message> {
         let shown = self.tracks_visible.min(self.tracks.len());
         let header = row![
             text(format!("Canciones · {}", self.tracks.len()))
-                .size(22)
+                .size(if is_mobile { 18 } else { 22 })
                 .color(theme::TEXT_PRIMARY),
             space::horizontal().width(Length::Fill),
             text(if shown < self.tracks.len() {
-                format!("Scroll continuo · {shown} de {}", self.tracks.len())
+                format!("{shown} / {}", self.tracks.len())
             } else {
-                format!("Mostrando todas ({})", self.tracks.len())
+                format!("Todas ({})", self.tracks.len())
             })
             .size(12)
             .color(theme::TEXT_MUTED),
@@ -2090,44 +2829,46 @@ impl AinsucaApp {
                                 }
                             ),
                             column![
-                                text(truncate(&t.title, 44)).size(14),
+                                text(truncate(&t.title, if is_mobile { 24 } else { 44 })).size(14),
                                 text(format!(
                                     "{} · {}",
-                                    truncate(&t.artist, 28),
-                                    truncate(&t.album, 28)
+                                    truncate(&t.artist, if is_mobile { 18 } else { 28 }),
+                                    truncate(&t.album, if is_mobile { 14 } else { 28 })
                                 ))
-                                .size(12)
+                                .size(11)
                                 .color(theme::TEXT_SECONDARY),
                             ]
                             .width(Length::Fill)
                             .spacing(1),
-                            container(text(t.format.to_uppercase()).size(10).color(fmt_color))
-                                .padding([2, 8])
-                                .style(theme::pill_container_style(fmt_color)),
-                            text(
-                                t.rg_track_gain_db
-                                    .map(|g| format!("{g:+.1}"))
-                                    .unwrap_or_else(|| "—".into())
-                            )
-                            .size(11)
-                            .width(42)
-                            .color(theme::TEXT_MUTED),
+                            if is_mobile {
+                                Element::from(space::horizontal().width(0))
+                            } else {
+                                container(text(t.format.to_uppercase()).size(10).color(fmt_color))
+                                    .padding([2, 8])
+                                    .style(theme::pill_container_style(fmt_color))
+                                    .into()
+                            },
                             text(format_ms(t.duration_ms))
-                                .size(13)
-                                .width(46)
+                                .size(12)
+                                .width(44)
                                 .color(theme::TEXT_SECONDARY),
                         ]
-                        .spacing(10)
+                        .spacing(8)
                         .align_y(Alignment::Center),
                     )
-                    .padding([8, 12])
+                    .padding([8, 10])
                     .width(Length::Fill)
                     .style(theme::row_button_style(playing))
                     .on_press(Message::PlayTrackFromList(idx)),
-                    button(icon(Icon::PlayNext, 15.0, theme::TEXT_SECONDARY))
-                        .padding(7)
-                        .style(theme::ghost_icon_button_style)
-                        .on_press(Message::PlayNextTrack(t.clone())),
+                    if is_mobile {
+                        Element::from(space::horizontal().width(0))
+                    } else {
+                        button(icon(Icon::PlayNext, 15.0, theme::TEXT_SECONDARY))
+                            .padding(7)
+                            .style(theme::ghost_icon_button_style)
+                            .on_press(Message::PlayNextTrack(t.clone()))
+                            .into()
+                    },
                     button(icon(Icon::Plus, 15.0, theme::TEXT_SECONDARY))
                         .padding(7)
                         .style(theme::ghost_icon_button_style)
@@ -2166,7 +2907,7 @@ impl AinsucaApp {
         .into()
     }
 
-    fn view_artists(&self) -> Element<'_, Message> {
+    fn view_artists(&self, is_mobile: bool) -> Element<'_, Message> {
         let mut left_list = column![].spacing(3);
         for a in &self.artists {
             let active = self.selected_artist.as_deref() == Some(a.artist.as_str());
@@ -2193,18 +2934,18 @@ impl AinsucaApp {
                     .clone()
                     .unwrap_or_else(|| "Selecciona un artista".into())
             )
-            .size(22)
+            .size(if is_mobile { 18 } else { 22 })
             .color(theme::TEXT_PRIMARY),
             space::horizontal().width(Length::Fill),
             button(
                 row![
                     icon(Icon::Play, 14.0, theme::INK_ON_LIGHT),
-                    text("Reproducir todo").size(13),
+                    text("Todo").size(13),
                 ]
                 .spacing(6)
                 .align_y(Alignment::Center)
             )
-            .padding([9, 18])
+            .padding([8, 16])
             .style(theme::hero_cta_button_style)
             .on_press(Message::PlayArtistAll),
         ]
@@ -2227,15 +2968,12 @@ impl AinsucaApp {
                             }
                         ),
                         column![
-                            text(truncate(&t.title, 42)).size(14),
-                            text(truncate(&t.album, 36))
+                            text(truncate(&t.title, 36)).size(14),
+                            text(truncate(&t.album, 30))
                                 .size(11)
                                 .color(theme::TEXT_MUTED),
                         ]
                         .width(Length::Fill),
-                        text(t.format.to_uppercase())
-                            .size(10)
-                            .color(theme::TEXT_MUTED),
                         text(format_ms(t.duration_ms))
                             .size(12)
                             .color(theme::TEXT_SECONDARY),
@@ -2250,53 +2988,89 @@ impl AinsucaApp {
             );
         }
 
-        row![
-            container(
-                scrollable(left_list)
-                    .style(theme::clean_scrollable_style)
-                    .height(Length::Fill)
-            )
-            .width(248)
-            .height(Length::Fill)
-            .padding(8)
-            .style(theme::bento_card_style),
+        if is_mobile {
             column![
+                container(
+                    scrollable(left_list)
+                        .style(theme::clean_scrollable_style)
+                        .height(170)
+                )
+                .width(Length::Fill)
+                .padding(6)
+                .style(theme::bento_card_style),
                 right_header,
                 scrollable(right_list)
                     .style(theme::clean_scrollable_style)
                     .height(Length::Fill),
             ]
-            .spacing(12)
-            .width(Length::Fill)
-            .height(Length::Fill),
-        ]
-        .spacing(16)
-        .height(Length::Fill)
-        .into()
+            .spacing(10)
+            .height(Length::Fill)
+            .into()
+        } else {
+            row![
+                container(
+                    scrollable(left_list)
+                        .style(theme::clean_scrollable_style)
+                        .height(Length::Fill)
+                )
+                .width(248)
+                .height(Length::Fill)
+                .padding(8)
+                .style(theme::bento_card_style),
+                column![
+                    right_header,
+                    scrollable(right_list)
+                        .style(theme::clean_scrollable_style)
+                        .height(Length::Fill),
+                ]
+                .spacing(12)
+                .width(Length::Fill)
+                .height(Length::Fill),
+            ]
+            .spacing(16)
+            .height(Length::Fill)
+            .into()
+        }
     }
 
-    /// Vista de Radio en vivo: Radio Browser (Colombia, Top Mundial, géneros) + SomaFM.
-    fn view_radio(&self) -> Element<'_, Message> {
-        let mut sub_cats = row![].spacing(6);
-        for &(cat, label) in &RADIO_CATEGORIES[6..] {
-            sub_cats = sub_cats.push(
-                button(text(label).size(12))
-                    .padding([6, 12])
-                    .style(theme::toggle_pill_style(self.radio_category == cat))
-                    .on_press(Message::SelectRadioCategory(cat)),
-            );
-        }
+    fn view_radio(&self, cols: usize, is_mobile: bool) -> Element<'_, Message> {
+        let cats_row: Element<'_, Message> = {
+            let slice = if is_mobile {
+                &RADIO_CATEGORIES[..]
+            } else {
+                &RADIO_CATEGORIES[6..]
+            };
+            let mut r = row![].spacing(6);
+            for &(cat, label) in slice {
+                r = r.push(
+                    button(text(label).size(11))
+                        .padding([6, 11])
+                        .style(theme::toggle_pill_style(self.radio_category == cat))
+                        .on_press(Message::SelectRadioCategory(cat)),
+                );
+            }
+            if is_mobile {
+                scrollable(r)
+                    .direction(scrollable::Direction::Horizontal(
+                        scrollable::Scrollbar::hidden(),
+                    ))
+                    .into()
+            } else {
+                r.into()
+            }
+        };
 
         let header = row![
             column![
-                text("Radio en vivo").size(22).color(theme::TEXT_PRIMARY),
-                text("Fuentes abiertas: Radio Browser API & SomaFM (sin anuncios)")
+                text("Radio en vivo")
+                    .size(if is_mobile { 18 } else { 22 })
+                    .color(theme::TEXT_PRIMARY),
+                text("Radio Browser API & SomaFM")
                     .size(12)
                     .color(theme::TEXT_SECONDARY),
             ]
             .spacing(2),
             space::horizontal().width(Length::Fill),
-            sub_cats,
             button(
                 row![
                     icon(Icon::Refresh, 14.0, theme::TEXT_PRIMARY),
@@ -2322,16 +3096,23 @@ impl AinsucaApp {
             .into()
         } else if let Some(ref err) = self.radio_error {
             container(
-                text(format!("Error cargando emisoras: {err}"))
-                    .size(14)
-                    .color(theme::ACCENT_CORAL),
+                column![
+                    text(format!("Error cargando emisoras: {err}"))
+                        .size(13)
+                        .color(theme::ACCENT_CORAL),
+                    button(text("Reintentar").size(12))
+                        .padding([7, 14])
+                        .style(theme::hero_cta_button_style)
+                        .on_press(Message::ReloadRadio),
+                ]
+                .spacing(10),
             )
-            .padding(24)
+            .padding(20)
             .style(theme::bento_card_style)
             .into()
         } else {
             let mut grid = column![].spacing(12);
-            for chunk in self.radio_stations.chunks(3) {
+            for chunk in self.radio_stations.chunks(cols) {
                 let mut r = row![].spacing(12);
                 for st in chunk {
                     let key = format!("rad:{}", st.id);
@@ -2346,18 +3127,18 @@ impl AinsucaApp {
                             self.cover_element(
                                 st.artwork_url.as_ref().map(|_| key.as_str()),
                                 &st.name,
-                                62.0,
+                                58.0,
                                 12.0,
                             ),
                             column![
                                 text(truncate(&st.name, 26))
-                                    .size(14)
+                                    .size(13)
                                     .color(if playing {
                                         theme::ACCENT_AMBER_LIGHT
                                     } else {
                                         theme::TEXT_PRIMARY
                                     }),
-                                text(truncate(&st.tags, 32))
+                                text(truncate(&st.tags, 30))
                                     .size(11)
                                     .color(theme::TEXT_SECONDARY),
                                 row![
@@ -2388,7 +3169,7 @@ impl AinsucaApp {
                     .on_press(Message::PlayRadio(st.clone()));
                     r = r.push(card);
                 }
-                for _ in chunk.len()..3 {
+                for _ in chunk.len()..cols {
                     r = r.push(space::horizontal().width(Length::FillPortion(1)));
                 }
                 grid = grid.push(r);
@@ -2399,26 +3180,25 @@ impl AinsucaApp {
                 .into()
         };
 
-        column![header, body]
-            .spacing(14)
+        column![header, cats_row, body]
+            .spacing(12)
             .height(Length::Fill)
             .into()
     }
 
-    /// Vista de Streaming abierto: Audius, HearThis.at y Archive.org (descubiertos en EclipseTV).
-    fn view_streaming(&self) -> Element<'_, Message> {
-        if let Some((album, tracks)) = &self.selected_archive {
+    fn view_streaming(&self, cols: usize, is_mobile: bool) -> Element<'_, Message> {
+        if let Some((album, tracks)) = &self.selected_remote_album {
             let back = button(
                 row![
                     icon(Icon::ArrowLeft, 15.0, theme::TEXT_PRIMARY),
-                    text("Volver a Archive.org").size(13),
+                    text(format!("Volver a {}", album.source)).size(13),
                 ]
                 .spacing(6)
                 .align_y(Alignment::Center),
             )
             .padding([8, 14])
             .style(theme::toggle_pill_style(false))
-            .on_press(Message::CloseArchiveAlbum);
+            .on_press(Message::CloseRemoteAlbum);
 
             let key = format!("str:{}", album.id);
             let hero = container(
@@ -2426,25 +3206,27 @@ impl AinsucaApp {
                     self.cover_element(
                         album.artwork_url.as_ref().map(|_| key.as_str()),
                         &album.title,
-                        140.0,
+                        if is_mobile { 96.0 } else { 140.0 },
                         16.0,
                     ),
                     column![
-                        text("ARCHIVE.ORG · ÁLBUM / CONCIERTO")
+                        text(format!("{} · ÁLBUM", album.source.to_uppercase()))
                             .size(10)
                             .color(theme::ACCENT_EMERALD),
-                        text(&album.title).size(24).color(theme::TEXT_PRIMARY),
-                        text(&album.artist).size(15).color(theme::TEXT_SECONDARY),
-                        text(format!("{} pistas MP3 disponibles", tracks.len()))
+                        text(&album.title)
+                            .size(if is_mobile { 18 } else { 24 })
+                            .color(theme::TEXT_PRIMARY),
+                        text(&album.artist).size(14).color(theme::TEXT_SECONDARY),
+                        text(format!("{} canciones MP3", tracks.len()))
                             .size(12)
                             .color(theme::TEXT_MUTED),
                     ]
-                    .spacing(6),
+                    .spacing(5),
                 ]
-                .spacing(18)
+                .spacing(16)
                 .align_y(Alignment::Center),
             )
-            .padding(18)
+            .padding(16)
             .width(Length::Fill)
             .style(theme::hero_card_style);
 
@@ -2455,9 +3237,11 @@ impl AinsucaApp {
                         row![
                             text(format!("{:>2}", i + 1))
                                 .size(12)
-                                .width(28)
+                                .width(26)
                                 .color(theme::TEXT_MUTED),
-                            text(truncate(&t.title, 54)).size(14).width(Length::Fill),
+                            text(truncate(&t.title, if is_mobile { 24 } else { 52 }))
+                                .size(14)
+                                .width(Length::Fill),
                             text(t.duration_ms.map(format_ms).unwrap_or_else(|| "MP3".into()))
                                 .size(12)
                                 .color(theme::TEXT_SECONDARY),
@@ -2468,7 +3252,7 @@ impl AinsucaApp {
                     .padding([10, 14])
                     .width(Length::Fill)
                     .style(theme::row_button_style(false))
-                    .on_press(Message::PlayArchiveTrack(t.clone())),
+                    .on_press(Message::PlayRemoteTrack(t.clone())),
                 );
             }
             return scrollable(column![back, hero, list].spacing(12))
@@ -2477,43 +3261,101 @@ impl AinsucaApp {
                 .into();
         }
 
+        let source_row: Element<'_, Message> = if is_mobile {
+            scrollable(
+                row![
+                    button(text("MusicMP3").size(12))
+                        .padding([6, 12])
+                        .style(theme::filter_pill_style(
+                            self.streaming_source == StreamingSource::MusicMp3
+                        ))
+                        .on_press(Message::SelectStreamingSource(StreamingSource::MusicMp3)),
+                    button(text("Audius").size(12))
+                        .padding([6, 12])
+                        .style(theme::filter_pill_style(
+                            self.streaming_source == StreamingSource::Audius
+                        ))
+                        .on_press(Message::SelectStreamingSource(StreamingSource::Audius)),
+                    button(text("HearThis").size(12))
+                        .padding([6, 12])
+                        .style(theme::filter_pill_style(
+                            self.streaming_source == StreamingSource::HearThis
+                        ))
+                        .on_press(Message::SelectStreamingSource(StreamingSource::HearThis)),
+                    button(text("Archive.org").size(12))
+                        .padding([6, 12])
+                        .style(theme::filter_pill_style(
+                            self.streaming_source == StreamingSource::Archive
+                        ))
+                        .on_press(Message::SelectStreamingSource(StreamingSource::Archive)),
+                ]
+                .spacing(6),
+            )
+            .direction(scrollable::Direction::Horizontal(
+                scrollable::Scrollbar::hidden(),
+            ))
+            .into()
+        } else {
+            row![].into()
+        };
+
         let sub_filters: Element<'_, Message> = match self.streaming_source {
+            StreamingSource::MusicMp3 => {
+                let mut r = row![].spacing(6);
+                for c in MUSICMP3_CATEGORIES {
+                    r = r.push(
+                        button(text(c.label()).size(11))
+                            .padding([6, 11])
+                            .style(theme::toggle_pill_style(self.musicmp3_cat == c))
+                            .on_press(Message::SelectMusicMp3Category(c)),
+                    );
+                }
+                scrollable(r)
+                    .direction(scrollable::Direction::Horizontal(
+                        scrollable::Scrollbar::hidden(),
+                    ))
+                    .into()
+            }
             StreamingSource::Audius => {
                 let mut r = row![].spacing(6);
                 for g in AUDIUS_GENRES {
                     r = r.push(
-                        button(text(g.label()).size(12))
-                            .padding([6, 12])
+                        button(text(g.label()).size(11))
+                            .padding([6, 11])
                             .style(theme::toggle_pill_style(self.audius_genre == g))
                             .on_press(Message::SelectAudiusGenre(g)),
                     );
                 }
-                r.into()
+                scrollable(r)
+                    .direction(scrollable::Direction::Horizontal(
+                        scrollable::Scrollbar::hidden(),
+                    ))
+                    .into()
             }
             StreamingSource::Archive => {
                 let mut r = row![].spacing(6);
                 for c in ARCHIVE_CATS {
                     r = r.push(
-                        button(text(c.label()).size(12))
-                            .padding([6, 12])
+                        button(text(c.label()).size(11))
+                            .padding([6, 11])
                             .style(theme::toggle_pill_style(self.archive_cat == c))
                             .on_press(Message::SelectArchiveCategory(c)),
                     );
                 }
                 r.into()
             }
-            StreamingSource::HearThis => {
-                text("Sets, mezclas y música independiente popular")
-                    .size(12)
-                    .color(theme::TEXT_MUTED)
-                    .into()
-            }
+            StreamingSource::HearThis => text("Sets, mezclas y música independiente popular")
+                .size(12)
+                .color(theme::TEXT_MUTED)
+                .into(),
         };
 
         let header = row![
             column![
-                text("Streaming abierto").size(22).color(theme::TEXT_PRIMARY),
-                text("Audius · HearThis.at · Internet Archive (reproducido vía DSP/EQ Ainsuca)")
+                text("Streaming")
+                    .size(if is_mobile { 18 } else { 22 })
+                    .color(theme::TEXT_PRIMARY),
+                text("MusicMP3 ★ · Audius · HearThis.at · Archive.org")
                     .size(12)
                     .color(theme::TEXT_SECONDARY),
             ]
@@ -2533,7 +3375,7 @@ impl AinsucaApp {
         ]
         .align_y(Alignment::Center);
 
-        let body: Element<'_, Message> = if self.streaming_loading || self.archive_loading {
+        let body: Element<'_, Message> = if self.streaming_loading || self.remote_album_loading {
             container(
                 text("Cargando catálogo de streaming…")
                     .size(15)
@@ -2543,17 +3385,30 @@ impl AinsucaApp {
             .into()
         } else if let Some(ref err) = self.streaming_error {
             container(
-                text(format!("Error cargando streaming: {err}"))
-                    .size(14)
-                    .color(theme::ACCENT_CORAL),
+                column![
+                    text(format!("Error cargando streaming: {err}"))
+                        .size(13)
+                        .color(theme::ACCENT_CORAL),
+                    button(text("Reintentar").size(12))
+                        .padding([7, 14])
+                        .style(theme::hero_cta_button_style)
+                        .on_press(Message::ReloadStreaming),
+                ]
+                .spacing(10),
             )
-            .padding(24)
+            .padding(20)
             .style(theme::bento_card_style)
             .into()
         } else {
-            let mut grid = column![].spacing(14);
-            for chunk in self.streaming_items.chunks(4) {
-                let mut r = row![].spacing(14);
+            let img_sz = match cols {
+                1 => 220.0,
+                2 => 148.0,
+                3 => 176.0,
+                _ => 188.0,
+            };
+            let mut grid = column![].spacing(12);
+            for chunk in self.streaming_items.chunks(cols) {
+                let mut r = row![].spacing(12);
                 for it in chunk {
                     let key = format!("str:{}", it.id);
                     let badge_color = match it.kind {
@@ -2562,22 +3417,22 @@ impl AinsucaApp {
                     };
                     let badge_txt = match it.kind {
                         StreamingKind::Album => "ÁLBUM",
-                        StreamingKind::Track => "STREAM",
+                        StreamingKind::Track => "CANCIÓN",
                     };
                     let card = button(
                         column![
                             container(self.cover_element(
                                 it.artwork_url.as_ref().map(|_| key.as_str()),
                                 &it.title,
-                                182.0,
+                                img_sz,
                                 14.0,
                             ))
                             .width(Length::Fill)
                             .center_x(Length::Fill),
-                            text(truncate(&it.title, 24))
+                            text(truncate(&it.title, 22))
                                 .size(13)
                                 .color(theme::TEXT_PRIMARY),
-                            text(truncate(&it.artist, 24))
+                            text(truncate(&it.artist, 22))
                                 .size(11)
                                 .color(theme::TEXT_SECONDARY),
                             row![
@@ -2587,7 +3442,7 @@ impl AinsucaApp {
                                 text(
                                     it.duration_ms
                                         .map(format_ms)
-                                        .unwrap_or_else(|| truncate(&it.meta, 18))
+                                        .unwrap_or_else(|| truncate(&it.meta, 16))
                                 )
                                 .size(10)
                                 .color(theme::TEXT_MUTED),
@@ -2603,7 +3458,7 @@ impl AinsucaApp {
                     .on_press(Message::OpenStreamingItem(it.clone()));
                     r = r.push(card);
                 }
-                for _ in chunk.len()..4 {
+                for _ in chunk.len()..cols {
                     r = r.push(space::horizontal().width(Length::FillPortion(1)));
                 }
                 grid = grid.push(r);
@@ -2614,38 +3469,47 @@ impl AinsucaApp {
                 .into()
         };
 
-        column![header, sub_filters, body]
-            .spacing(12)
+        column![header, source_row, sub_filters, body]
+            .spacing(10)
             .height(Length::Fill)
             .into()
     }
 
     fn view_queue(&self) -> Element<'_, Message> {
         let header = row![
-            text(format!("Cola de reproducción ({})", self.queue.len()))
+            text(format!("Cola ({})", self.queue.len()))
                 .size(22)
                 .color(theme::TEXT_PRIMARY),
             space::horizontal().width(Length::Fill),
             button(
-                row![icon(Icon::Undo, 14.0, theme::TEXT_SECONDARY), text("Deshacer").size(12)]
-                    .spacing(5)
-                    .align_y(Alignment::Center)
+                row![
+                    icon(Icon::Undo, 14.0, theme::TEXT_SECONDARY),
+                    text("Deshacer").size(12)
+                ]
+                .spacing(5)
+                .align_y(Alignment::Center)
             )
             .padding([7, 12])
             .style(theme::toggle_pill_style(false))
             .on_press(Message::UndoQueue),
             button(
-                row![icon(Icon::Redo, 14.0, theme::TEXT_SECONDARY), text("Rehacer").size(12)]
-                    .spacing(5)
-                    .align_y(Alignment::Center)
+                row![
+                    icon(Icon::Redo, 14.0, theme::TEXT_SECONDARY),
+                    text("Rehacer").size(12)
+                ]
+                .spacing(5)
+                .align_y(Alignment::Center)
             )
             .padding([7, 12])
             .style(theme::toggle_pill_style(false))
             .on_press(Message::RedoQueue),
             button(
-                row![icon(Icon::Trash, 14.0, theme::ACCENT_CORAL), text("Vaciar").size(12)]
-                    .spacing(5)
-                    .align_y(Alignment::Center)
+                row![
+                    icon(Icon::Trash, 14.0, theme::ACCENT_CORAL),
+                    text("Vaciar").size(12)
+                ]
+                .spacing(5)
+                .align_y(Alignment::Center)
             )
             .padding([7, 12])
             .style(theme::toggle_pill_style(false))
@@ -2728,32 +3592,33 @@ impl AinsucaApp {
         .into()
     }
 
-    fn view_eq(&self) -> Element<'_, Message> {
-        let mut presets = row![text("Presets:").size(13).color(theme::TEXT_SECONDARY)].spacing(8);
+    fn view_eq(&self, is_mobile: bool) -> Element<'_, Message> {
+        let mut presets = row![].spacing(6);
         for (i, p) in EQ_PRESETS.iter().enumerate() {
             presets = presets.push(
-                button(text(p.name).size(13))
-                    .padding([7, 14])
+                button(text(p.name).size(12))
+                    .padding([6, 12])
                     .style(theme::filter_pill_style(self.eq_preset_name == p.name))
                     .on_press(Message::ApplyEqPreset(i)),
             );
         }
 
-        let mut rows_eq = column![].spacing(14);
-        for start in [0usize, 5usize] {
-            let mut r = row![].spacing(14);
-            for i in start..(start + 5) {
+        let per_row = if is_mobile { 2 } else { 5 };
+        let mut rows_eq = column![].spacing(12);
+        for chunk_start in (0..EQ_BAND_COUNT).step_by(per_row) {
+            let mut r = row![].spacing(12);
+            for i in chunk_start..(chunk_start + per_row).min(EQ_BAND_COUNT) {
                 let g = self.eq_gains[i];
                 r = r.push(
                     container(
                         column![
                             row![
                                 text(format!("{} Hz", EQ_LABELS[i]))
-                                    .size(13)
+                                    .size(12)
                                     .color(theme::TEXT_PRIMARY),
                                 space::horizontal().width(Length::Fill),
                                 text(format!("{g:+.1} dB"))
-                                    .size(12)
+                                    .size(11)
                                     .color(theme::ACCENT_AMBER_LIGHT),
                             ],
                             slider(-12.0..=12.0, g, move |v| Message::EqBandChanged(i, v))
@@ -2762,7 +3627,7 @@ impl AinsucaApp {
                         ]
                         .spacing(8),
                     )
-                    .padding(14)
+                    .padding(12)
                     .width(Length::FillPortion(1))
                     .style(theme::bento_card_style),
                 );
@@ -2771,48 +3636,57 @@ impl AinsucaApp {
         }
 
         let rg_card = container(
-            row![
-                column![
-                    text("ReplayGain 2.0 (EBU R128)")
-                        .size(15)
-                        .color(theme::TEXT_PRIMARY),
-                    text("Normaliza automáticamente el volumen percibido (-18 LUFS) con protección anti-clipping. Aplica a archivos locales.")
-                        .size(12)
-                        .color(theme::TEXT_SECONDARY),
+            column![
+                row![
+                    column![
+                        text("ReplayGain 2.0 (EBU R128)")
+                            .size(15)
+                            .color(theme::TEXT_PRIMARY),
+                        text("Normaliza el volumen percibido (-18 LUFS) en archivos locales.")
+                            .size(12)
+                            .color(theme::TEXT_SECONDARY),
+                    ]
+                    .spacing(3)
+                    .width(Length::Fill),
+                    button(text(if self.rg_enabled { "Activo" } else { "Inactivo" }).size(12))
+                        .padding([8, 14])
+                        .style(theme::toggle_pill_style(self.rg_enabled))
+                        .on_press(Message::ToggleReplayGain),
                 ]
-                .spacing(3)
-                .width(Length::Fill),
-                button(text(if self.rg_enabled { "Activado" } else { "Desactivado" }).size(13))
-                    .padding([8, 16])
-                    .style(theme::toggle_pill_style(self.rg_enabled))
-                    .on_press(Message::ToggleReplayGain),
-                column![
+                .spacing(12)
+                .align_y(Alignment::Center),
+                row![
                     text(format!("Preamp {:+.1} dB", self.preamp_db))
                         .size(12)
                         .color(theme::TEXT_SECONDARY),
                     slider(-12.0..=12.0, self.preamp_db, Message::PreampChanged)
                         .step(0.5_f32)
-                        .width(160)
                         .style(theme::amber_slider_style),
                 ]
-                .spacing(4),
+                .spacing(12)
+                .align_y(Alignment::Center),
             ]
-            .spacing(16)
-            .align_y(Alignment::Center),
+            .spacing(10),
         )
-        .padding(18)
+        .padding(16)
         .width(Length::Fill)
         .style(theme::bento_card_style);
 
-        column![
-            text("Ecualizador de 10 bandas")
-                .size(22)
-                .color(theme::TEXT_PRIMARY),
-            presets,
-            rows_eq,
-            rg_card,
-        ]
-        .spacing(16)
+        scrollable(
+            column![
+                text("Ecualizador de 10 bandas")
+                    .size(22)
+                    .color(theme::TEXT_PRIMARY),
+                scrollable(presets).direction(scrollable::Direction::Horizontal(
+                    scrollable::Scrollbar::hidden()
+                )),
+                rows_eq,
+                rg_card,
+            ]
+            .spacing(14),
+        )
+        .style(theme::clean_scrollable_style)
+        .height(Length::Fill)
         .into()
     }
 
@@ -2832,7 +3706,7 @@ impl AinsucaApp {
                 row![
                     icon(Icon::Duplicates, 20.0, theme::ACCENT_AMBER_LIGHT),
                     text("Duplicados detectados (solo lectura)")
-                        .size(22)
+                        .size(20)
                         .color(theme::TEXT_PRIMARY),
                 ]
                 .spacing(10)
@@ -2844,15 +3718,18 @@ impl AinsucaApp {
                     mb,
                     mb / 1024.0
                 ))
-                .size(13)
+                .size(12)
                 .color(theme::ACCENT_AMBER_LIGHT),
             ]
             .spacing(3),
             space::horizontal().width(Length::Fill),
             button(
-                row![icon(Icon::Refresh, 14.0, theme::TEXT_PRIMARY), text("Recalcular").size(13)]
-                    .spacing(6)
-                    .align_y(Alignment::Center)
+                row![
+                    icon(Icon::Refresh, 14.0, theme::TEXT_PRIMARY),
+                    text("Recalcular").size(12)
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center)
             )
             .padding([8, 14])
             .style(theme::toggle_pill_style(false))
@@ -2868,7 +3745,7 @@ impl AinsucaApp {
                     .color(theme::TEXT_PRIMARY)
                     .width(Length::Fill),
                 text(format!(
-                    "{:.1} MiB recuperables",
+                    "{:.1} MiB",
                     g.reclaimable_bytes as f64 / 1_048_576.0
                 ))
                 .size(12)
@@ -2887,26 +3764,25 @@ impl AinsucaApp {
                     row![
                         container(
                             text(if keep { "CONSERVAR" } else { "REDUND." })
-                                .size(10)
+                                .size(9)
                                 .color(badge_color)
                         )
                         .padding([2, 8])
                         .style(theme::pill_container_style(badge_color)),
                         text(format!(
-                            "{} · {}kbps · {:.1} MiB{}",
+                            "{} · {}k · {:.1} MiB",
                             t.format.to_uppercase(),
                             t.bitrate_kbps.unwrap_or(0),
-                            t.file_size as f64 / 1_048_576.0,
-                            if t.mood_path.is_some() { " · mood" } else { "" }
+                            t.file_size as f64 / 1_048_576.0
                         ))
-                        .size(12)
+                        .size(11)
                         .color(theme::TEXT_SECONDARY),
-                        text(truncate(&t.path, 68))
+                        text(truncate(&t.path, 60))
                             .size(11)
                             .color(theme::TEXT_MUTED)
                             .width(Length::Fill),
                     ]
-                    .spacing(10)
+                    .spacing(8)
                     .align_y(Alignment::Center),
                 );
             }
@@ -2920,9 +3796,6 @@ impl AinsucaApp {
 
         column![
             header,
-            text("Ainsuca nunca borra archivos automáticamente. Revisa las rutas antes de limpiar copias redundantes.")
-                .size(12)
-                .color(theme::TEXT_MUTED),
             scrollable(list)
                 .style(theme::clean_scrollable_style)
                 .height(Length::Fill),
@@ -2932,33 +3805,51 @@ impl AinsucaApp {
         .into()
     }
 
-    fn view_settings(&self) -> Element<'_, Message> {
+    fn view_settings(&self, is_mobile: bool) -> Element<'_, Message> {
         let gb = self.stats.total_size_bytes as f64 / 1_073_741_824.0;
         let stat_card = |label: &'static str, value: String, accent: iced::Color| {
             container(
                 column![
-                    text(label).size(12).color(theme::TEXT_SECONDARY),
-                    text(value).size(22).color(accent),
+                    text(label).size(11).color(theme::TEXT_SECONDARY),
+                    text(value).size(if is_mobile { 18 } else { 22 }).color(accent),
                 ]
                 .spacing(4),
             )
-            .padding(16)
+            .padding(14)
             .width(Length::FillPortion(1))
             .style(theme::bento_card_style)
         };
 
-        let kpis = row![
-            stat_card("Pistas", self.stats.total_tracks.to_string(), theme::TEXT_PRIMARY),
-            stat_card("Álbumes", self.stats.total_albums.to_string(), theme::ACCENT_AMBER_LIGHT),
-            stat_card("Tamaño", format!("{gb:.2} GiB"), theme::TEXT_PRIMARY),
-            stat_card("Moodbars", self.stats.with_moodbar.to_string(), theme::ACCENT_EMERALD),
-            stat_card(
-                "ReplayGain",
-                format!("{}/{}", self.stats.with_replaygain, self.stats.total_tracks),
-                theme::ACCENT_AMBER,
-            ),
-        ]
-        .spacing(12);
+        let kpis: Element<'_, Message> = if is_mobile {
+            column![
+                row![
+                    stat_card("Canciones", self.stats.total_tracks.to_string(), theme::TEXT_PRIMARY),
+                    stat_card("Álbumes", self.stats.total_albums.to_string(), theme::ACCENT_AMBER_LIGHT),
+                ]
+                .spacing(10),
+                row![
+                    stat_card("Tamaño", format!("{gb:.2} GiB"), theme::TEXT_PRIMARY),
+                    stat_card("ReplayGain", format!("{}/{}", self.stats.with_replaygain, self.stats.total_tracks), theme::ACCENT_EMERALD),
+                ]
+                .spacing(10),
+            ]
+            .spacing(10)
+            .into()
+        } else {
+            row![
+                stat_card("Canciones", self.stats.total_tracks.to_string(), theme::TEXT_PRIMARY),
+                stat_card("Álbumes", self.stats.total_albums.to_string(), theme::ACCENT_AMBER_LIGHT),
+                stat_card("Tamaño", format!("{gb:.2} GiB"), theme::TEXT_PRIMARY),
+                stat_card("Moodbars", self.stats.with_moodbar.to_string(), theme::ACCENT_EMERALD),
+                stat_card(
+                    "ReplayGain",
+                    format!("{}/{}", self.stats.with_replaygain, self.stats.total_tracks),
+                    theme::ACCENT_AMBER,
+                ),
+            ]
+            .spacing(12)
+            .into()
+        };
 
         let scan_card = container(
             column![
@@ -2969,29 +3860,29 @@ impl AinsucaApp {
                     text_input("/ruta/a/tu/musica", &self.scan_path_input)
                         .on_input(Message::ScanPathChanged)
                         .padding([10, 14])
-                        .size(14)
+                        .size(13)
                         .width(Length::Fill)
                         .style(theme::search_input_style),
                     button(
                         text(if self.scanning {
                             "Escaneando…"
                         } else {
-                            "Escanear ahora"
+                            "Escanear"
                         })
-                        .size(14)
+                        .size(13)
                     )
-                    .padding([10, 20])
+                    .padding([10, 18])
                     .style(theme::hero_cta_button_style)
                     .on_press(Message::StartScan),
                 ]
                 .spacing(10),
-                text(format!("Base de datos SQLite: {}", self.db_path.display()))
+                text(format!("SQLite: {}", self.db_path.display()))
                     .size(11)
                     .color(theme::TEXT_MUTED),
             ]
             .spacing(10),
         )
-        .padding(18)
+        .padding(16)
         .width(Length::Fill)
         .style(theme::bento_card_style);
 
@@ -3008,22 +3899,22 @@ impl AinsucaApp {
                 row![
                     column![
                         text("Análisis masivo EBU R128 / ReplayGain 2.0")
-                            .size(15)
+                            .size(14)
                             .color(theme::TEXT_PRIMARY),
-                        text("Guarda automáticamente en SQLite cada 25 pistas: puedes pausar cuando quieras sin perder el progreso.")
-                            .size(12)
+                        text("Guarda cada 25 canciones en SQLite (puedes pausar sin perder progreso).")
+                            .size(11)
                             .color(theme::TEXT_SECONDARY),
                     ]
                     .spacing(3)
                     .width(Length::Fill),
                     if self.rg_running {
-                        button(text("Pausar / Guardar").size(13))
-                            .padding([9, 18])
+                        button(text("Pausar").size(12))
+                            .padding([8, 16])
                             .style(theme::toggle_pill_style(true))
                             .on_press(Message::CancelReplayGain)
                     } else {
-                        button(text("Analizar pendientes").size(13))
-                            .padding([9, 18])
+                        button(text("Analizar").size(12))
+                            .padding([8, 16])
                             .style(theme::hero_cta_button_style)
                             .on_press(Message::StartReplayGain)
                     },
@@ -3032,13 +3923,10 @@ impl AinsucaApp {
                 .spacing(12),
                 iced::widget::progress_bar(0.0..=1.0, rg_progress_ratio),
                 text(if self.rg_running {
-                    format!(
-                        "Procesando {}/{} — guardadas en esta sesión: {}",
-                        self.rg_done, self.rg_total, self.rg_saved
-                    )
+                    format!("Procesando {}/{} — guardadas: {}", self.rg_done, self.rg_total, self.rg_saved)
                 } else {
                     format!(
-                        "Completado: {}/{} pistas ({:.1}%)",
+                        "Completado: {}/{} canciones ({:.1}%)",
                         self.stats.with_replaygain,
                         self.stats.total_tracks,
                         rg_progress_ratio * 100.0
@@ -3049,27 +3937,88 @@ impl AinsucaApp {
             ]
             .spacing(10),
         )
-        .padding(18)
+        .padding(16)
         .width(Length::Fill)
         .style(theme::bento_card_style);
 
-        column![
-            text("Biblioteca y ajustes")
-                .size(22)
-                .color(theme::TEXT_PRIMARY),
-            kpis,
-            scan_card,
-            rg_card,
-            text(format!("Estado: {}", self.toast))
-                .size(12)
-                .color(theme::TEXT_SECONDARY),
-        ]
-        .spacing(16)
+        scrollable(
+            column![
+                text("Biblioteca y ajustes")
+                    .size(22)
+                    .color(theme::TEXT_PRIMARY),
+                kpis,
+                scan_card,
+                rg_card,
+                text(format!("Estado: {}", self.toast))
+                    .size(12)
+                    .color(theme::TEXT_SECONDARY),
+            ]
+            .spacing(14),
+        )
+        .style(theme::clean_scrollable_style)
+        .height(Length::Fill)
+        .into()
+    }
+
+    fn view_mobile_player(&self) -> Element<'_, Message> {
+        let is_playing = self.snap.state == PlaybackState::Playing;
+        let (title, sub, cover_key, fallback) = if let Some(meta) = &self.now_playing {
+            (
+                truncate(&meta.title, 22),
+                truncate(&meta.artist, 24),
+                meta.cover_key.as_deref(),
+                meta.cover_fallback.clone(),
+            )
+        } else {
+            ("Ainsuca listo".into(), "Toca para explorar".into(), None, "A".into())
+        };
+
+        let left_btn = button(
+            row![
+                self.cover_element(cover_key, &fallback, 44.0, 10.0),
+                column![
+                    text(title).size(13).color(theme::TEXT_PRIMARY),
+                    text(sub).size(11).color(theme::TEXT_SECONDARY),
+                ]
+                .spacing(1)
+                .width(Length::Fill),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center),
+        )
+        .padding(4)
+        .width(Length::Fill)
+        .style(theme::ghost_icon_button_style)
+        .on_press(Message::OpenNowPlaying);
+
+        container(
+            row![
+                left_btn,
+                button(icon(
+                    if is_playing { Icon::Pause } else { Icon::Play },
+                    16.0,
+                    theme::INK_ON_LIGHT
+                ))
+                .width(36)
+                .height(36)
+                .style(theme::play_circle_style)
+                .on_press(Message::TogglePlayPause),
+                button(icon(Icon::Next, 16.0, theme::TEXT_PRIMARY))
+                    .padding(6)
+                    .style(theme::ghost_icon_button_style)
+                    .on_press(Message::NextTrack),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+        )
+        .width(Length::Fill)
+        .padding([6, 10])
+        .style(theme::floating_player_style)
         .into()
     }
 
     fn view_floating_player(&self) -> Element<'_, Message> {
-        let left: Element<'_, Message> = if let Some(meta) = &self.now_playing {
+        let left_inner: Element<'_, Message> = if let Some(meta) = &self.now_playing {
             let badge_color = if meta.is_live {
                 theme::ACCENT_CORAL
             } else if meta.is_remote {
@@ -3094,7 +4043,6 @@ impl AinsucaApp {
             ]
             .spacing(12)
             .align_y(Alignment::Center)
-            .width(Length::FillPortion(3))
             .into()
         } else {
             row![
@@ -3113,9 +4061,14 @@ impl AinsucaApp {
             ]
             .spacing(12)
             .align_y(Alignment::Center)
-            .width(Length::FillPortion(3))
             .into()
         };
+
+        let left = button(left_inner)
+            .padding(2)
+            .width(Length::FillPortion(3))
+            .style(theme::ghost_icon_button_style)
+            .on_press(Message::OpenNowPlaying);
 
         let is_playing = self.snap.state == PlaybackState::Playing;
         let repeat_icon = match self.queue.repeat_mode() {
@@ -3188,31 +4141,28 @@ impl AinsucaApp {
         .width(Length::Fill)
         .height(24);
 
-        let left_time = if self.snap.is_live {
-            "LIVE".into()
-        } else {
-            format_ms(self.snap.position_ms)
-        };
-        let right_time = if self.snap.is_live {
-            "∞".into()
-        } else {
-            format_ms(dur_ms)
-        };
-
         let seek_row = row![
-            text(left_time)
-                .size(11)
-                .color(if self.snap.is_live {
-                    theme::ACCENT_CORAL
-                } else {
-                    theme::TEXT_SECONDARY
-                })
-                .width(38),
+            text(if self.snap.is_live {
+                "LIVE".into()
+            } else {
+                format_ms(self.snap.position_ms)
+            })
+            .size(11)
+            .color(if self.snap.is_live {
+                theme::ACCENT_CORAL
+            } else {
+                theme::TEXT_SECONDARY
+            })
+            .width(38),
             mood_bar,
-            text(right_time)
-                .size(11)
-                .color(theme::TEXT_SECONDARY)
-                .width(38),
+            text(if self.snap.is_live {
+                "∞".into()
+            } else {
+                format_ms(dur_ms)
+            })
+            .size(11)
+            .color(theme::TEXT_SECONDARY)
+            .width(38),
         ]
         .spacing(8)
         .align_y(Alignment::Center)
@@ -3225,17 +4175,29 @@ impl AinsucaApp {
 
         let right = row![
             button(icon(
-                Icon::Queue,
+                Icon::Lyrics,
                 16.0,
-                if self.page == Page::Queue {
+                if self.page == Page::NowPlaying && self.stage_mode == StageMode::Lyrics {
                     theme::ACCENT_AMBER_LIGHT
                 } else {
                     theme::TEXT_SECONDARY
                 }
             ))
-            .padding(8)
+            .padding(7)
             .style(theme::ghost_icon_button_style)
-            .on_press(Message::Navigate(Page::Queue)),
+            .on_press(Message::Navigate(Page::NowPlaying)),
+            button(icon(
+                Icon::Expand,
+                16.0,
+                if self.page == Page::NowPlaying {
+                    theme::ACCENT_AMBER_LIGHT
+                } else {
+                    theme::TEXT_SECONDARY
+                }
+            ))
+            .padding(7)
+            .style(theme::ghost_icon_button_style)
+            .on_press(Message::OpenNowPlaying),
             button(icon(
                 Icon::Eq,
                 16.0,
@@ -3245,7 +4207,7 @@ impl AinsucaApp {
                     theme::TEXT_SECONDARY
                 }
             ))
-            .padding(8)
+            .padding(7)
             .style(theme::ghost_icon_button_style)
             .on_press(Message::Navigate(Page::Eq)),
             button(icon(
@@ -3257,30 +4219,30 @@ impl AinsucaApp {
                 17.0,
                 theme::TEXT_PRIMARY
             ))
-            .padding(8)
+            .padding(7)
             .style(theme::ghost_icon_button_style)
             .on_press(Message::ToggleMute),
             slider(0.0..=1.2, self.volume, Message::VolumeChanged)
                 .step(0.02_f32)
-                .width(102)
+                .width(92)
                 .style(theme::amber_slider_style),
             text(format!("{:>3}%", (self.volume * 100.0).round() as i32))
                 .size(11)
                 .color(theme::TEXT_SECONDARY)
                 .width(34),
         ]
-        .spacing(4)
+        .spacing(2)
         .align_y(Alignment::Center)
         .width(Length::FillPortion(3));
 
         container(
             row![left, center, right]
-                .spacing(16)
+                .spacing(12)
                 .align_y(Alignment::Center),
         )
         .width(Length::Fill)
         .height(92)
-        .padding([12, 20])
+        .padding([12, 18])
         .style(theme::floating_player_style)
         .into()
     }
@@ -3299,7 +4261,7 @@ fn main() -> iced::Result {
         .subscription(AinsucaApp::subscription)
         .window(window::Settings {
             size: Size::new(1280.0, 820.0),
-            min_size: Some(Size::new(980.0, 640.0)),
+            min_size: Some(Size::new(360.0, 600.0)),
             ..Default::default()
         })
         .run()

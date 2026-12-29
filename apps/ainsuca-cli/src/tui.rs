@@ -93,6 +93,7 @@ fn track_to_play_item(t: &Track) -> PlayItem {
         rg_peak: t.rg_track_peak,
         is_live: false,
         referer: None,
+        user_agent: None,
         duration_hint_ms: Some(t.duration_ms),
     }
 }

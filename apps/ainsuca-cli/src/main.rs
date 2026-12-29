@@ -462,6 +462,7 @@ fn main() -> Result<()> {
                         rg_peak: t.rg_track_peak,
                         is_live: false,
                         referer: None,
+                        user_agent: None,
                         duration_hint_ms: Some(t.duration_ms),
                     }
                 } else {

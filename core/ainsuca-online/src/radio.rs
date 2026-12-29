@@ -5,7 +5,8 @@ use crate::http::{OnlineError, Result, get_json, url_encode};
 const RADIO_BROWSER_MIRRORS: &[&str] = &[
     "https://de1.api.radio-browser.info",
     "https://at1.api.radio-browser.info",
-    "https://nl1.api.radio-browser.info",
+    "https://fi1.api.radio-browser.info",
+    "https://all.api.radio-browser.info",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -154,7 +155,7 @@ pub fn fetch_radio_browser(
         }
     };
 
-    let mut last_err = OnlineError::Empty;
+    let mut errors: Vec<String> = Vec::new();
     for mirror in RADIO_BROWSER_MIRRORS {
         let url = format!("{mirror}{path}");
         match get_json::<Vec<RbStation>>(&url) {
@@ -210,10 +211,14 @@ pub fn fetch_radio_browser(
                     .collect();
                 return Ok(stations);
             }
-            Err(e) => last_err = e,
+            Err(e) => errors.push(format!("{mirror}: {e}")),
         }
     }
-    Err(last_err)
+    Err(if errors.is_empty() {
+        OnlineError::Empty
+    } else {
+        OnlineError::Http(errors.join(" | "))
+    })
 }
 
 fn tag_path(tag: &str, limit: usize) -> String {

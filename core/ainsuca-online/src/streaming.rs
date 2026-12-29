@@ -5,6 +5,7 @@ use crate::http::{Result, decode_html_entities, get_json, url_encode};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StreamingSource {
+    MusicMp3,
     Audius,
     HearThis,
     Archive,
@@ -85,6 +86,7 @@ pub struct StreamingItem {
     pub artwork_url: Option<String>,
     pub stream_url: Option<String>,
     pub referer: Option<String>,
+    pub user_agent: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -166,6 +168,7 @@ pub fn fetch_audius_tracks(
                     url_encode(&t.id)
                 )),
                 referer: None,
+                user_agent: None,
             }
         })
         .collect();
@@ -237,6 +240,7 @@ pub fn fetch_hearthis_tracks(query: Option<&str>, limit: usize) -> Result<Vec<St
                 artwork_url: art,
                 stream_url: Some(stream_url),
                 referer: Some("https://hearthis.at/".into()),
+                user_agent: None,
             })
         })
         .collect();
@@ -326,6 +330,7 @@ pub fn fetch_archive_albums(
                 )),
                 stream_url: None,
                 referer: Some("https://archive.org/".into()),
+                user_agent: None,
             }
         })
         .collect();
@@ -404,6 +409,7 @@ pub fn fetch_archive_tracks(identifier: &str) -> Result<Vec<StreamingItem>> {
                 artwork_url: Some(artwork.clone()),
                 stream_url: Some(stream_url),
                 referer: Some("https://archive.org/".into()),
+                user_agent: None,
             })
         })
         .take(80)

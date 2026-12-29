@@ -27,7 +27,8 @@ core/ainsuca-online    ──┘
 
 ### 2. `ainsuca-audio`
 - **Decodificador local (`decoder.rs`):** `Symphonia 0.6.1` con entrega de PCM `f32` entrelazado, información exacta de flujo (`StreamInfo`), búsqueda temporal (`seek_to_ms`) y manejo de EOF `Ok(None)` de 0.6.
-- **Decodificador de red (`stream.rs`):** `FfmpegStreamReader` decodifica HTTP/HTTPS, Icecast/SHOUTcast, AAC+, MP3, OGG, FLAC y HLS hacia PCM `f32le` 48 kHz estéreo, pasando por el mismo `PipeWireCatSink` y `GraphicEq` de 10 bandas. Soporta `Referer` (p. ej. HearThis.at) y reconexión automática en emisoras en vivo.
+- **Decodificador de red (`stream.rs`):** `FfmpegStreamReader` decodifica HTTP/HTTPS, Icecast/SHOUTcast, AAC+, MP3, OGG, FLAC y HLS hacia PCM `f32le` 48 kHz estéreo, pasando por el mismo `PipeWireCatSink` y `GraphicEq` de 10 bandas. Soporta `Referer` y `User-Agent` personalizados (p. ej. MusicMP3 y HearThis.at) y reconexión automática en emisoras en vivo.
+- **Visualizador en tiempo real (`visualizer.rs`):** `SpectrumAnalyzer` (banco Goertzel de 32 bandas logarítmicas + ventana Hann + suavizado exponencial + 96 puntos de osciloscopio y pico) publicado en `PlaybackSnapshot.visualizer`.
 - **DSP (`dsp.rs`):**
   - Ecualizador gráfico/paramétrico de **10 bandas Biquad** (RBJ Cookbook: 31, 62, 125, 250, 500, 1k, 2k, 4k, 8k, 16k Hz) con bypass automático cuando está plano y *soft-clip* preventivo (`tanh`).
   - Multiplicador **ReplayGain 2.0** con protección contra *clipping* (`min(gain, 1.0 / peak)`).
@@ -46,17 +47,21 @@ core/ainsuca-online    ──┘
 - Historial acotado y pila **Undo / Redo** de mutaciones de cola.
 
 ### 4. `ainsuca-online`
-- Cliente HTTP ligero (`ureq 3.6` + `native-tls` OpenSSL del sistema).
-- **`radio.rs`:** Radio Browser API (con *fallback* de mirrors `de1`/`at1`/`nl1`: Colombia, Top Mundial, Rock, Electrónica, Jazz, Salsa, Ambient, Clásica y búsqueda) + SomaFM (`channels.json` + streams Icecast 128k MP3).
+- Cliente HTTP ligero (`ureq 3.6` configurado explícitamente con `TlsProvider::NativeTls` + `RootCerts::PlatformVerifier` usando OpenSSL y el almacén de certificados del sistema / `SSL_CERT_FILE`).
+- **`radio.rs`:** Radio Browser API (con *fallback* de mirrors `de1`/`at1`/`fi1`/`all` y reporte agregado de errores: Colombia, Top Mundial, Rock, Electrónica, Jazz, Salsa, Ambient, Clásica y búsqueda) + SomaFM (`channels.json` + streams Icecast 128k MP3).
+- **`musicmp3.rs`:** Fuente principal de Streaming (`genres.html`, `new_albums.html`, géneros, búsqueda de canciones/álbumes y extracción de pistas `rel` hacia `listen.musicmp3.ru` con headers compatibles).
 - **`streaming.rs`:** Audius (tendencias/géneros/búsqueda), HearThis.at (sets populares/búsqueda) y Archive.org (`netlabels`, conciertos `etree`, `En español` + carga de pistas MP3 por álbum).
+- **`lyrics.rs`:** Cliente **LRCLIB** en cascada (`get` exacto → `search` campos → `search` q → `search` título) con parser LRC (`[mm:ss.xx]`).
 
 ### 5. `apps/ainsuca-desktop` (App nativa Obsidian Glass — `iced 0.14`)
-- Estética **Obsidian Glass** inspirada en EclipseTV: negro cálido `#0A0907`, halos radiales (`ObsidianBackdrop`), dock flotante en cápsula (`82px`), botones crema `#F7F4EF`, vidrio ahumado y acentos ámbar/esmeralda/coral.
+- Estética **Obsidian Glass** inspirada en EclipseTV: negro cálido `#0A0907`, halos radiales suaves de 48 capas sin *banding* (`ObsidianBackdrop`), dock flotante en cápsula (`86px`), botones crema `#F7F4EF`, vidrio ahumado y acentos ámbar/esmeralda/coral.
+- **Diseño adaptable (`responsive`):** `min_size` `360×600`; en ancho `< 700 px` (vertical móvil) cambia automáticamente a barra inferior compacta, mini-player táctil y grillas de 1–2 columnas.
+- **Escenario `NowPlaying`:** vista centrada con selector `Portada` (carátula grande), `Visuales` (`AudioVisualizer` en Canvas impulsado por PCM real) y `Letras` (`LRCLIB` sincronizadas con clic para saltar al verso).
 - **Íconos (`icons.rs`):** kit completo de SVG vectoriales embebidos (cero dependencia de glifos de fuente).
 - **Portadas (`covers.rs`):** pool de 3 hilos para extraer carátulas locales (`extract_cover_bytes`) y descargar portadas remotas (Radio/Streaming), cacheadas en `~/.cache/ainsuca/covers/`.
-- **Widgets `Canvas` (`widgets.rs`):** `AinsucaLogo`, `ObsidianBackdrop`, `PlaceholderCover` y **`MoodbarSeekBar`** (24-bit clicable/arrastrable en local; onda animada `EN VIVO` en radio).
+- **Widgets `Canvas` (`widgets.rs`):** `AinsucaLogo`, `ObsidianBackdrop`, `AudioVisualizer`, `PlaceholderCover` y **`MoodbarSeekBar`** (24-bit clicable/arrastrable en local; onda animada `EN VIVO` en radio).
 - **Scroll continuo:** sin botones de página ni tope de 400 pistas; carga progresiva automática al acercarse al 80% del scroll.
-- **Vistas:** `Inicio` (Bento), `Álbumes`, `Temas`, `Artistas`, `Radio`, `Streaming`, `Cola`, `EQ`, `Duplicados` y `Ajustes`.
+- **Vistas:** `Inicio` (Bento), `NowPlaying`, `Álbumes`, `Canciones`, `Artistas`, `Radio`, `Streaming`, `Cola`, `EQ`, `Duplicados` y `Ajustes`.
 
 ### 6. `apps/ainsuca-cli` (CLI + TUI `ratatui`)
 - Comandos: `scan`, `stats`, `search`, `artists`, `duplicates`, `replaygain` (lote paralelo con `std::thread::scope` y guardado en SQLite cada 25 pistas), `mood`, `loudness`, `play` (`--replaygain`, `--eq`, `--shuffle`) y `tui`.

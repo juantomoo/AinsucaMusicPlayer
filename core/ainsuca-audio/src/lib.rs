@@ -4,6 +4,7 @@ pub mod engine;
 pub mod error;
 pub mod sink;
 pub mod stream;
+pub mod visualizer;
 
 pub use decoder::{DecodedChunk, StreamInfo, TrackDecoder};
 pub use dsp::{
@@ -14,3 +15,4 @@ pub use engine::{EngineCommand, EngineHandle, PlayItem, PlaybackSnapshot, Playba
 pub use error::{AudioError, Result};
 pub use sink::{AudioSink, NullSink, PipeWireCatSink};
 pub use stream::FfmpegStreamReader;
+pub use visualizer::{SPECTRUM_BARS, SpectrumAnalyzer, VisualizerFrame, WAVE_POINTS};
