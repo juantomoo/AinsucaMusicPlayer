@@ -55,7 +55,7 @@ impl<Message> Program<Message> for AinsucaLogo {
             );
             b.close();
         });
-        frame.fill(&wing, theme::ACCENT_AMBER);
+        frame.fill(&wing, theme::accent());
 
         // Onda acústica inferior en esmeralda
         let wave = Path::new(|b| {
@@ -107,7 +107,12 @@ impl<Message> Program<Message> for ObsidianBackdrop {
         let w = bounds.width;
         let h = bounds.height;
 
-        frame.fill_rectangle(Point::ORIGIN, bounds.size(), theme::BG_OBSIDIAN);
+        let st = theme::current();
+        frame.fill_rectangle(Point::ORIGIN, bounds.size(), st.bg_base);
+
+        if st.halo_intensity <= 0.01 {
+            return vec![frame.into_geometry()];
+        }
 
         // 48 capas finas con caída cuadrática: difuminado continuo sin anillos discretos.
         let amber_c = Point::new(w * 0.24, h * 0.12);
@@ -116,10 +121,13 @@ impl<Message> Program<Message> for ObsidianBackdrop {
         for step in (1..=layers).rev() {
             let t = step as f32 / layers as f32;
             let falloff = (1.0 - t) * (1.0 - t);
-            let alpha = 0.0042 * (0.35 + falloff * 1.45);
+            let alpha = 0.0036 * st.halo_intensity * (0.35 + falloff * 1.45);
             frame.fill(
                 &Path::circle(amber_c, amber_r * t),
-                Color::from_rgba(0.961, 0.620, 0.043, alpha),
+                Color {
+                    a: alpha,
+                    ..st.halo_primary
+                },
             );
         }
 
@@ -128,12 +136,12 @@ impl<Message> Program<Message> for ObsidianBackdrop {
         for step in (1..=40).rev() {
             let t = step as f32 / 40.0;
             let falloff = (1.0 - t) * (1.0 - t);
-            let alpha = 0.0030 * (0.30 + falloff * 1.40);
+            let alpha = 0.0026 * st.halo_intensity * (0.30 + falloff * 1.40);
             frame.fill(
                 &Path::circle(violet_c, violet_r * t),
                 Color {
                     a: alpha,
-                    ..theme::ACCENT_VIOLET
+                    ..st.halo_secondary
                 },
             );
         }
@@ -421,7 +429,7 @@ impl<'a, Message> Program<Message> for MoodbarSeekBar<'a, Message> {
                         Size::new(cursor_x, track_h),
                         2.25.into(),
                     ),
-                    theme::ACCENT_AMBER,
+                    theme::accent(),
                 );
             }
         }
@@ -444,7 +452,7 @@ impl<'a, Message> Program<Message> for MoodbarSeekBar<'a, Message> {
         );
         frame.fill(
             &Path::circle(Point::new(cursor_x.clamp(3.0, (w - 3.0).max(3.0)), h * 0.5), 4.0),
-            theme::ACCENT_AMBER_LIGHT,
+            theme::accent_light(),
         );
 
         vec![frame.into_geometry()]

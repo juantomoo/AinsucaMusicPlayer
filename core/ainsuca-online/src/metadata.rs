@@ -19,8 +19,42 @@ struct DeezerArtistResp {
     data: Option<Vec<DeezerArtist>>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SuggestedArtist {
+    pub name: String,
+    pub image_url: Option<String>,
+    pub seed: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SuggestedAlbum {
+    pub title: String,
+    pub artist: String,
+    pub cover_url: Option<String>,
+    pub seed: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SuggestedTrack {
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub cover_url: Option<String>,
+    pub seed: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DiscoverySuggestions {
+    pub seed_label: String,
+    pub artists: Vec<SuggestedArtist>,
+    pub albums: Vec<SuggestedAlbum>,
+    pub tracks: Vec<SuggestedTrack>,
+}
+
 #[derive(Debug, Deserialize)]
 struct DeezerArtist {
+    id: Option<u64>,
+    name: Option<String>,
     picture_xl: Option<String>,
     picture_big: Option<String>,
 }
@@ -32,7 +66,32 @@ struct DeezerAlbumResp {
 
 #[derive(Debug, Deserialize)]
 struct DeezerAlbum {
+    title: Option<String>,
     cover_xl: Option<String>,
+    cover_big: Option<String>,
+    artist: Option<DeezerRefName>,
+}
+
+#[derive(Debug, Deserialize)]
+struct DeezerRefName {
+    name: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct DeezerTrackResp {
+    data: Option<Vec<DeezerTrack>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct DeezerTrack {
+    title: Option<String>,
+    artist: Option<DeezerRefName>,
+    album: Option<DeezerAlbumLite>,
+}
+
+#[derive(Debug, Deserialize)]
+struct DeezerAlbumLite {
+    title: Option<String>,
     cover_big: Option<String>,
 }
 
@@ -193,4 +252,118 @@ pub fn fetch_rich_media_info(artist: &str, album: &str) -> RichMediaInfo {
     }
 
     info
+}
+
+fn fetch_deezer_artist_id(artist: &str) -> Option<(u64, String)> {
+    let url = format!(
+        "https://api.deezer.com/search/artist?q={}&limit=1",
+        url_encode(artist)
+    );
+    let resp: DeezerArtistResp = get_json(&url).ok()?;
+    let a = resp.data?.into_iter().next()?;
+    let id = a.id?;
+    let name = a.name.unwrap_or_else(|| artist.to_string());
+    Some((id, name))
+}
+
+/// Sugiere artistas, álbumes y canciones relacionados desde Deezer (sin API keys),
+/// listos para abrir o reproducir en Streaming.
+pub fn fetch_discovery_suggestions(seed_artists: &[String]) -> DiscoverySuggestions {
+    let mut out = DiscoverySuggestions::default();
+    let mut seen_artists = std::collections::HashSet::new();
+    let mut seen_albums = std::collections::HashSet::new();
+    let mut seen_tracks = std::collections::HashSet::new();
+
+    for raw in seed_artists.iter().take(3) {
+        let seed = clean_name(raw);
+        if seed.is_empty() || seed.eq_ignore_ascii_case("artista") {
+            continue;
+        }
+        let Some((id, resolved_name)) = fetch_deezer_artist_id(&seed) else {
+            continue;
+        };
+        if out.seed_label.is_empty() {
+            out.seed_label = resolved_name.clone();
+        }
+        seen_artists.insert(resolved_name.to_lowercase());
+
+        if let Ok(rel) = get_json::<DeezerArtistResp>(&format!(
+            "https://api.deezer.com/artist/{id}/related?limit=6"
+        )) && let Some(items) = rel.data
+        {
+            for a in items {
+                let Some(name) = a.name.filter(|n| !n.trim().is_empty()) else {
+                    continue;
+                };
+                if seen_artists.insert(name.to_lowercase()) && out.artists.len() < 6 {
+                    out.artists.push(SuggestedArtist {
+                        name,
+                        image_url: a.picture_xl.or(a.picture_big),
+                        seed: resolved_name.clone(),
+                    });
+                }
+            }
+        }
+
+        if let Ok(albs) = get_json::<DeezerAlbumResp>(&format!(
+            "https://api.deezer.com/artist/{id}/albums?limit=4"
+        )) && let Some(items) = albs.data
+        {
+            for al in items {
+                let Some(title) = al.title.filter(|t| !t.trim().is_empty()) else {
+                    continue;
+                };
+                let art = al
+                    .artist
+                    .and_then(|x| x.name)
+                    .unwrap_or_else(|| resolved_name.clone());
+                let key = format!("{}::{}", art.to_lowercase(), title.to_lowercase());
+                if seen_albums.insert(key) && out.albums.len() < 6 {
+                    out.albums.push(SuggestedAlbum {
+                        title,
+                        artist: art,
+                        cover_url: al.cover_xl.or(al.cover_big),
+                        seed: resolved_name.clone(),
+                    });
+                }
+            }
+        }
+
+        if let Ok(top) = get_json::<DeezerTrackResp>(&format!(
+            "https://api.deezer.com/artist/{id}/top?limit=4"
+        )) && let Some(items) = top.data
+        {
+            for tr in items {
+                let Some(title) = tr.title.filter(|t| !t.trim().is_empty()) else {
+                    continue;
+                };
+                let art = tr
+                    .artist
+                    .and_then(|x| x.name)
+                    .unwrap_or_else(|| resolved_name.clone());
+                let alb = tr
+                    .album
+                    .as_ref()
+                    .and_then(|x| x.title.clone())
+                    .unwrap_or_default();
+                let cov = tr.album.and_then(|x| x.cover_big);
+                let key = format!("{}::{}", art.to_lowercase(), title.to_lowercase());
+                if seen_tracks.insert(key) && out.tracks.len() < 6 {
+                    out.tracks.push(SuggestedTrack {
+                        title,
+                        artist: art,
+                        album: alb,
+                        cover_url: cov,
+                        seed: resolved_name.clone(),
+                    });
+                }
+            }
+        }
+
+        if out.artists.len() >= 6 && out.albums.len() >= 6 && out.tracks.len() >= 6 {
+            break;
+        }
+    }
+
+    out
 }

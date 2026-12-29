@@ -224,21 +224,21 @@ fn load_or_build_thumbnail(cache_dir: &Path, req: &CoverRequest) -> Option<Handl
     }
 }
 
-/// Genera un fondo ambiental cinematográfico: recorte panorámico, Gaussian blur y scrim oscuro cálido.
+/// Genera un fondo ambiental cinematográfico oscuro: recorte panorámico, Gaussian blur y scrim Obsidian profundo.
 fn load_or_build_backdrop(backdrop_dir: &Path, req: &CoverRequest) -> Option<Handle> {
-    let path = backdrop_dir.join(format!("{}.jpg", fnv1a_hex(&req.key)));
+    let path = backdrop_dir.join(format!("{}_v2.jpg", fnv1a_hex(&req.key)));
     if path.is_file() {
         return Some(Handle::from_path(path));
     }
     let raw = fetch_raw_bytes(req)?;
     let img = image::load_from_memory(&raw).ok()?;
     let cropped = img.resize_to_fill(BACKDROP_W, BACKDROP_H, FilterType::Triangle);
-    let mut blurred = blur(&cropped, 16.0);
-    // Oscurece y añade ligera calidez Obsidian para garantizar contraste AAA del texto/letras encima.
+    let mut blurred = blur(&cropped, 18.0);
+    // Oscurecimiento profundo para contraste AAA de letras y UI; el usuario puede oscurecer aún más con el scrim en vivo.
     for px in blurred.pixels_mut() {
-        let r = ((px[0] as f32 * 0.34) + 8.0).clamp(0.0, 255.0) as u8;
-        let g = ((px[1] as f32 * 0.30) + 6.0).clamp(0.0, 255.0) as u8;
-        let b = ((px[2] as f32 * 0.30) + 4.0).clamp(0.0, 255.0) as u8;
+        let r = ((px[0] as f32 * 0.22) + 4.0).clamp(0.0, 255.0) as u8;
+        let g = ((px[1] as f32 * 0.20) + 3.0).clamp(0.0, 255.0) as u8;
+        let b = ((px[2] as f32 * 0.20) + 3.0).clamp(0.0, 255.0) as u8;
         px[0] = r;
         px[1] = g;
         px[2] = b;

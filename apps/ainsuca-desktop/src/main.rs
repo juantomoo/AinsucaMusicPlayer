@@ -1,6 +1,10 @@
 mod covers;
 mod icons;
+mod lyrics_layout;
+mod panels;
+mod settings;
 mod theme;
+mod ui_types;
 mod widgets;
 
 use std::path::{Path, PathBuf};
@@ -14,16 +18,18 @@ use ainsuca_audio::{
     measure_file_loudness,
 };
 use ainsuca_library::{
-    AlbumSummary, ArtistSummary, DuplicateReport, LibraryDb, LibraryStats, Moodbar, Track,
-    find_duplicates, normalize_key_part, scan_directory,
+    AlbumSummary, ArtistSummary, DuplicateReport, LibraryDb, LibraryStats, Moodbar, Playlist,
+    SuggestedPlaylist, Track, export_playlist_m3u8, find_duplicates, import_playlist_file,
+    normalize_key_part, scan_directory, suggest_playlists,
 };
 use ainsuca_online::{
-    ArchiveCategory, AudiusGenre, LyricCue, LyricsResult, MUSICMP3_CATEGORIES, MusicMp3Category,
-    RADIO_CATEGORIES, RadioCategory, RadioStation, RichMediaInfo, StreamingItem, StreamingKind,
-    StreamingSource, fetch_archive_albums, fetch_archive_tracks, fetch_audius_tracks,
-    fetch_hearthis_tracks, fetch_lrclib_candidates, fetch_lrclib_lyrics,
-    fetch_musicmp3_album_tracks, fetch_musicmp3_catalog, fetch_radio_browser,
-    fetch_rich_media_info, format_lrc, lyrics_from_raw_text,
+    ArchiveCategory, AudiusGenre, DiscoverySuggestions, LyricsResult, MUSICMP3_CATEGORIES,
+    MusicMp3Category, RADIO_CATEGORIES, RadioCategory, RadioStation, RichMediaInfo, StreamingItem,
+    StreamingKind, StreamingSource, download_file_with_headers, fetch_archive_albums,
+    fetch_archive_tracks, fetch_audius_tracks, fetch_discovery_suggestions, fetch_hearthis_tracks,
+    fetch_lrclib_candidates, fetch_lrclib_lyrics, fetch_musicmp3_album_tracks,
+    fetch_musicmp3_catalog, fetch_radio_browser, fetch_rich_media_info, format_lrc,
+    lyrics_from_raw_text,
 };
 use ainsuca_queue::{PlayQueue, RepeatMode};
 use iced::widget::{
@@ -37,6 +43,11 @@ use iced::{
 
 use covers::CoverCache;
 use icons::{Icon, icon};
+use settings::{AccentPreset, CardStyle, CornerRadius, ThemePreset, UiSettings};
+use ui_types::{
+    AlbumFilter, AlbumSort, ArtistSort, QueueTab, RadioSort, StreamFilter, StreamSort,
+    TrackFilter, TrackSort, sanitize_filename,
+};
 use widgets::{
     AinsucaLogo, AudioVisualizer, MoodbarSeekBar, ObsidianBackdrop, PlaceholderCover,
 };
@@ -173,6 +184,17 @@ enum BgEvent {
         req_id: u64,
         info: RichMediaInfo,
     },
+    DiscoveryLoaded {
+        req_id: u64,
+        data: DiscoverySuggestions,
+    },
+    DownloadFinished {
+        title: String,
+        dest: String,
+        bytes: u64,
+        indexed: bool,
+        error: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -247,6 +269,65 @@ enum Message {
     AdjustLyricsOffset(i64),
     ToggleInfoDrawer,
     RetryRichInfo,
+    WindowResized(Size),
+    LyricsScrolled(scrollable::Viewport),
+    // Apariencia y rutas
+    SetThemePreset(ThemePreset),
+    SetAccentPreset(AccentPreset),
+    SetCardStyle(CardStyle),
+    SetCornerRadius(CornerRadius),
+    SetFontScale(f32),
+    SetBackdropDarkness(f32),
+    SetHaloIntensity(f32),
+    ToggleBackdropEnabled,
+    ResetAppearance,
+    DownloadsPathChanged(String),
+    // Filtros y ordenamiento
+    SetAlbumSort(AlbumSort),
+    SetAlbumFilter(AlbumFilter),
+    SetTrackSort(TrackSort),
+    SetTrackFilter(TrackFilter),
+    SetArtistSort(ArtistSort),
+    SetRadioSort(RadioSort),
+    SetStreamFilter(StreamFilter),
+    SetStreamSort(StreamSort),
+    // Playlists y sugerencias
+    SetQueueTab(QueueTab),
+    NewPlaylistNameChanged(String),
+    CreatePlaylist,
+    SaveQueueAsPlaylist,
+    SelectPlaylist(i64),
+    RenamePlaylistInputChanged(String),
+    RenameSelectedPlaylist,
+    DeleteSelectedPlaylist,
+    PlaySelectedPlaylist,
+    EnqueueSelectedPlaylist,
+    PlayPlaylistFrom(usize),
+    MovePlaylistTrackUp(usize),
+    MovePlaylistTrackDown(usize),
+    RemovePlaylistTrack(usize),
+    PlaylistAddQueryChanged(String),
+    AddTrackToSelectedPlaylist(i64),
+    PlaylistImportPathChanged(String),
+    ImportPlaylistFile,
+    PlaylistExportPathChanged(String),
+    ExportSelectedPlaylist,
+    OpenPlaylistPicker(Track),
+    ClosePlaylistPicker,
+    PickPlaylistForTrack(i64),
+    CreatePlaylistWithPickedTrack,
+    RefreshSuggestedPlaylists,
+    PlaySuggestedPlaylist(usize),
+    EnqueueSuggestedPlaylist(usize),
+    SaveSuggestedPlaylist(usize),
+    // Descubrimiento modesto desde streaming
+    ToggleDiscovery,
+    RefreshDiscovery,
+    SearchInStreaming(String),
+    // Descarga de canciones desde streaming
+    OpenDownloadModal(StreamingItem),
+    CloseDownloadModal,
+    ConfirmDownload { organize_in_library: bool },
     KeyPressed(keyboard::Key, keyboard::Modifiers),
 }
 
@@ -281,6 +362,13 @@ struct AinsucaApp {
     lyrics_candidates_error: Option<String>,
     lyrics_editing: bool,
     lyrics_editor_content: text_editor::Content,
+    lyrics_viewport_h: f32,
+    last_auto_scroll_y: f32,
+    lyrics_manual_hold_ticks: u32,
+    window_size: Size,
+
+    // Personalización visual y rutas
+    ui_settings: UiSettings,
 
     // Fondos ambientales e información enriquecida (Deezer + Wikipedia)
     rich_info: Option<RichMediaInfo>,
@@ -290,6 +378,41 @@ struct AinsucaApp {
     show_info_drawer: bool,
     preferred_backdrop_key: Option<String>,
     fallback_backdrop_key: Option<String>,
+
+    // Filtros y ordenamiento
+    album_sort: AlbumSort,
+    album_filter: AlbumFilter,
+    track_sort: TrackSort,
+    track_filter: TrackFilter,
+    artist_sort: ArtistSort,
+    radio_sort: RadioSort,
+    stream_filter: StreamFilter,
+    stream_sort: StreamSort,
+
+    // Playlists y sugerencias algorítmicas
+    queue_tab: QueueTab,
+    playlists: Vec<Playlist>,
+    selected_playlist_id: Option<i64>,
+    selected_playlist_tracks: Vec<Track>,
+    new_playlist_name: String,
+    rename_playlist_input: String,
+    playlist_add_query: String,
+    playlist_add_results: Vec<Track>,
+    playlist_import_path: String,
+    playlist_export_path: String,
+    playlist_picker_track: Option<Track>,
+    suggested_playlists: Vec<SuggestedPlaylist>,
+
+    // Descubrimiento desde streaming (modesto y ocultable)
+    show_discovery: bool,
+    discovery: Option<DiscoverySuggestions>,
+    discovery_loading: bool,
+    discovery_req_id: u64,
+
+    // Descarga de streaming
+    current_streaming_item: Option<StreamingItem>,
+    download_modal_item: Option<StreamingItem>,
+    active_downloads: usize,
 
     page: Page,
     search_query: String,
@@ -369,20 +492,6 @@ fn default_db_path() -> PathBuf {
         return PathBuf::from(home).join(".local/share/ainsuca/library.db");
     }
     PathBuf::from("ainsuca-library.db")
-}
-
-fn default_music_dir() -> String {
-    let candidate = PathBuf::from("/home/juan/Datos/Datos Juan/Music");
-    if candidate.is_dir() {
-        return candidate.to_string_lossy().into_owned();
-    }
-    if let Ok(home) = std::env::var("HOME") {
-        let m = PathBuf::from(home).join("Music");
-        if m.is_dir() {
-            return m.to_string_lossy().into_owned();
-        }
-    }
-    String::new()
 }
 
 fn track_to_play_item(t: &Track) -> PlayItem {
@@ -468,25 +577,12 @@ fn strip_leading_lrc_tags(line: &str) -> &str {
     rest
 }
 
-/// Estima la posición vertical Y de una línea de letra (considerando saltos de línea)
-/// para centrarla suavemente en el scrollable sin saltos bruscos.
-fn estimate_lyric_y(cues: &[LyricCue], active_idx: usize) -> f32 {
-    let mut y = 110.0_f32; // spacer superior
-    for (i, cue) in cues.iter().enumerate() {
-        if i == active_idx {
-            break;
-        }
-        let chars = cue.text.chars().count().max(1) as f32;
-        let wrapped_lines = (chars / 46.0).ceil().max(1.0);
-        y += wrapped_lines * 23.0 + 22.0; // padding + spacing editorial
-    }
-    (y - 165.0).max(0.0)
-}
-
 impl AinsucaApp {
     fn boot() -> (Self, Task<Message>) {
         let db_path = default_db_path();
         let db = LibraryDb::open(&db_path).expect("no se pudo abrir la base de datos de Ainsuca");
+        let ui_settings = UiSettings::load_from_db(&db);
+        theme::apply_settings(&ui_settings);
         let engine = EngineHandle::spawn_pipewire();
         let volume = 0.85_f32;
         let _ = engine.send(EngineCommand::SetVolume(volume));
@@ -512,6 +608,7 @@ impl AinsucaApp {
             Page::Settings
         };
 
+        let scan_init = ui_settings.music_dir.clone();
         let mut app = Self {
             db_path,
             db,
@@ -541,6 +638,11 @@ impl AinsucaApp {
             lyrics_candidates_error: None,
             lyrics_editing: false,
             lyrics_editor_content: text_editor::Content::new(),
+            lyrics_viewport_h: 420.0,
+            last_auto_scroll_y: 0.0,
+            lyrics_manual_hold_ticks: 0,
+            window_size: Size::new(1280.0, 820.0),
+            ui_settings,
             rich_info: None,
             rich_info_req_id: 0,
             rich_info_sig: String::new(),
@@ -548,6 +650,33 @@ impl AinsucaApp {
             show_info_drawer: false,
             preferred_backdrop_key: None,
             fallback_backdrop_key: None,
+            album_sort: AlbumSort::AlbumAsc,
+            album_filter: AlbumFilter::All,
+            track_sort: TrackSort::ArtistAsc,
+            track_filter: TrackFilter::All,
+            artist_sort: ArtistSort::NameAsc,
+            radio_sort: RadioSort::Default,
+            stream_filter: StreamFilter::All,
+            stream_sort: StreamSort::Relevance,
+            queue_tab: QueueTab::Queue,
+            playlists: Vec::new(),
+            selected_playlist_id: None,
+            selected_playlist_tracks: Vec::new(),
+            new_playlist_name: String::new(),
+            rename_playlist_input: String::new(),
+            playlist_add_query: String::new(),
+            playlist_add_results: Vec::new(),
+            playlist_import_path: String::new(),
+            playlist_export_path: String::new(),
+            playlist_picker_track: None,
+            suggested_playlists: Vec::new(),
+            show_discovery: false,
+            discovery: None,
+            discovery_loading: false,
+            discovery_req_id: 0,
+            current_streaming_item: None,
+            download_modal_item: None,
+            active_downloads: 0,
             page: start_page,
             search_query: String::new(),
             search_id: iced::widget::Id::unique(),
@@ -592,7 +721,7 @@ impl AinsucaApp {
             preamp_db: 0.0,
             eq_gains: [0.0; EQ_BAND_COUNT],
             eq_preset_name: "Plano",
-            scan_path_input: default_music_dir(),
+            scan_path_input: scan_init,
             scanning: false,
             rg_running: false,
             rg_done: 0,
@@ -605,8 +734,146 @@ impl AinsucaApp {
         };
 
         app.reload_library_views();
+        app.reload_playlists();
+        app.refresh_suggested_playlists();
         app.request_home_covers();
         (app, Task::none())
+    }
+
+    fn reload_playlists(&mut self) {
+        self.playlists = self.db.list_playlists().unwrap_or_default();
+        if let Some(pid) = self.selected_playlist_id {
+            if let Some(pl) = self.playlists.iter().find(|p| p.id == pid) {
+                self.selected_playlist_tracks =
+                    self.db.get_playlist_tracks(pid).unwrap_or_default();
+                self.rename_playlist_input = pl.name.clone();
+                if self.playlist_export_path.is_empty() {
+                    self.playlist_export_path = self.default_export_path(&pl.name);
+                }
+            } else {
+                self.selected_playlist_id = None;
+                self.selected_playlist_tracks.clear();
+            }
+        }
+    }
+
+    fn default_export_path(&self, name: &str) -> String {
+        let base = if !self.ui_settings.music_dir.trim().is_empty() {
+            PathBuf::from(&self.ui_settings.music_dir).join("Playlists")
+        } else {
+            PathBuf::from(&self.ui_settings.downloads_dir)
+        };
+        base.join(format!("{}.m3u8", sanitize_filename(name, "playlist")))
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    fn refresh_suggested_playlists(&mut self) {
+        let all = self.db.list_tracks(None).unwrap_or_default();
+        self.suggested_playlists = suggest_playlists(&all);
+    }
+
+    fn start_discovery(&mut self) {
+        let mut seeds = Vec::new();
+        if let Some(np) = &self.now_playing
+            && !np.is_live
+            && !np.artist.trim().is_empty()
+        {
+            seeds.push(np.artist.clone());
+        }
+        if let Ok(top) = self.db.list_artists(5) {
+            for (name, _) in top {
+                if !seeds.iter().any(|s| s.eq_ignore_ascii_case(&name)) {
+                    seeds.push(name);
+                }
+                if seeds.len() >= 3 {
+                    break;
+                }
+            }
+        }
+        if seeds.is_empty() {
+            self.toast = "Escanea música o reproduce un artista para sugerencias".into();
+            return;
+        }
+        self.discovery_req_id += 1;
+        let req_id = self.discovery_req_id;
+        self.discovery_loading = true;
+        let tx = self.bg_tx.clone();
+        thread::spawn(move || {
+            let data = fetch_discovery_suggestions(&seeds);
+            let _ = tx.send(BgEvent::DiscoveryLoaded { req_id, data });
+        });
+    }
+
+    fn start_download(&mut self, item: StreamingItem, organize_in_library: bool) {
+        let Some(url) = item.stream_url.clone() else {
+            self.toast = "Esta canción no tiene enlace directo de descarga".into();
+            return;
+        };
+        let artist_s = sanitize_filename(&item.artist, "Artista");
+        let title_s = sanitize_filename(&item.title, "Cancion");
+        let album_raw = if item.meta.trim().is_empty() || item.meta.eq_ignore_ascii_case("MP3") {
+            "Singles".to_string()
+        } else {
+            item.meta.clone()
+        };
+        let album_s = sanitize_filename(&album_raw, "Singles");
+        let dest = if organize_in_library && !self.ui_settings.music_dir.trim().is_empty() {
+            PathBuf::from(&self.ui_settings.music_dir)
+                .join(&artist_s)
+                .join(&album_s)
+                .join(format!("{title_s}.mp3"))
+        } else {
+            PathBuf::from(&self.ui_settings.downloads_dir)
+                .join(format!("{artist_s} - {title_s}.mp3"))
+        };
+
+        self.active_downloads += 1;
+        self.toast = format!("Descargando «{}»…", item.title);
+        let title = item.title;
+        let referer = item.referer;
+        let user_agent = item.user_agent;
+        let db_path = self.db_path.clone();
+        let music_dir = PathBuf::from(&self.ui_settings.music_dir);
+        let tx = self.bg_tx.clone();
+        thread::spawn(move || {
+            let res = download_file_with_headers(
+                &url,
+                &dest,
+                referer.as_deref(),
+                user_agent.as_deref(),
+                180 * 1024 * 1024,
+            );
+            match res {
+                Ok(bytes) => {
+                    let mut indexed = false;
+                    if organize_in_library
+                        && music_dir.is_dir()
+                        && let Ok(mut db) = LibraryDb::open(&db_path)
+                        && let Some(parent) = dest.parent()
+                        && scan_directory(&mut db, parent, false).is_ok()
+                    {
+                        indexed = true;
+                    }
+                    let _ = tx.send(BgEvent::DownloadFinished {
+                        title,
+                        dest: dest.to_string_lossy().into_owned(),
+                        bytes,
+                        indexed,
+                        error: None,
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(BgEvent::DownloadFinished {
+                        title,
+                        dest: dest.to_string_lossy().into_owned(),
+                        bytes: 0,
+                        indexed: false,
+                        error: Some(e.to_string()),
+                    });
+                }
+            }
+        });
     }
 
     fn reload_library_views(&mut self) {
@@ -616,19 +883,107 @@ impl AinsucaApp {
         let q = self.search_query.trim();
         let q_opt = if q.is_empty() { None } else { Some(q) };
 
-        if let Ok(a) = self.db.list_albums(q_opt) {
+        if let Ok(mut a) = self.db.list_albums(q_opt) {
+            a.retain(|alb| match self.album_filter {
+                AlbumFilter::All => true,
+                AlbumFilter::Flac => alb.format.eq_ignore_ascii_case("flac"),
+                AlbumFilter::Mp3 => alb.format.eq_ignore_ascii_case("mp3"),
+                AlbumFilter::WithCover => alb.has_embedded_cover || alb.cover_path.is_some(),
+            });
+            match self.album_sort {
+                AlbumSort::AlbumAsc => {
+                    a.sort_by(|x, y| x.album.to_lowercase().cmp(&y.album.to_lowercase()));
+                }
+                AlbumSort::ArtistAsc => {
+                    a.sort_by(|x, y| {
+                        x.artist
+                            .to_lowercase()
+                            .cmp(&y.artist.to_lowercase())
+                            .then_with(|| x.album.to_lowercase().cmp(&y.album.to_lowercase()))
+                    });
+                }
+                AlbumSort::YearDesc => {
+                    a.sort_by(|x, y| y.year.unwrap_or(0).cmp(&x.year.unwrap_or(0)));
+                }
+                AlbumSort::YearAsc => {
+                    a.sort_by(|x, y| x.year.unwrap_or(9999).cmp(&y.year.unwrap_or(9999)));
+                }
+                AlbumSort::TracksDesc => {
+                    a.sort_by(|x, y| y.track_count.cmp(&x.track_count));
+                }
+                AlbumSort::DurationDesc => {
+                    a.sort_by(|x, y| y.duration_ms.cmp(&x.duration_ms));
+                }
+            }
             self.albums = a;
             self.albums_visible = INITIAL_ALBUMS_SHOWN.min(self.albums.len());
         }
-        self.tracks = if q.is_empty() {
+        let mut tracks = if q.is_empty() {
             self.db.list_tracks(None).unwrap_or_default()
         } else {
             self.db.search(q, 2_000).unwrap_or_default()
         };
+        tracks.retain(|t| match self.track_filter {
+            TrackFilter::All => true,
+            TrackFilter::Flac => t.format.eq_ignore_ascii_case("flac"),
+            TrackFilter::Mp3 => t.format.eq_ignore_ascii_case("mp3"),
+            TrackFilter::WithRg => t.rg_track_gain_db.is_some(),
+            TrackFilter::WithMood => t.mood_path.is_some(),
+        });
+        match self.track_sort {
+            TrackSort::ArtistAsc => {
+                tracks.sort_by(|x, y| {
+                    x.artist
+                        .to_lowercase()
+                        .cmp(&y.artist.to_lowercase())
+                        .then_with(|| x.album.to_lowercase().cmp(&y.album.to_lowercase()))
+                        .then_with(|| x.track_number.cmp(&y.track_number))
+                });
+            }
+            TrackSort::TitleAsc => {
+                tracks.sort_by(|x, y| x.title.to_lowercase().cmp(&y.title.to_lowercase()));
+            }
+            TrackSort::AlbumAsc => {
+                tracks.sort_by(|x, y| {
+                    x.album
+                        .to_lowercase()
+                        .cmp(&y.album.to_lowercase())
+                        .then_with(|| x.track_number.cmp(&y.track_number))
+                });
+            }
+            TrackSort::DurationDesc => {
+                tracks.sort_by(|x, y| y.duration_ms.cmp(&x.duration_ms));
+            }
+            TrackSort::PlaysDesc => {
+                tracks.sort_by(|x, y| {
+                    y.play_count
+                        .cmp(&x.play_count)
+                        .then_with(|| x.title.to_lowercase().cmp(&y.title.to_lowercase()))
+                });
+            }
+            TrackSort::YearDesc => {
+                tracks.sort_by(|x, y| y.year.unwrap_or(0).cmp(&x.year.unwrap_or(0)));
+            }
+        }
+        self.tracks = tracks;
         self.tracks_visible = INITIAL_TRACKS_SHOWN.min(self.tracks.len());
         self.featured_tracks = self.db.list_top_tracks(8).unwrap_or_default();
 
-        if let Ok(artists) = self.db.list_artist_summaries(q_opt) {
+        if let Ok(mut artists) = self.db.list_artist_summaries(q_opt) {
+            match self.artist_sort {
+                ArtistSort::NameAsc => {
+                    artists.sort_by(|x, y| x.artist.to_lowercase().cmp(&y.artist.to_lowercase()));
+                }
+                ArtistSort::TracksDesc => {
+                    artists.sort_by(|x, y| y.track_count.cmp(&x.track_count));
+                }
+                ArtistSort::AlbumsDesc => {
+                    artists.sort_by(|x, y| y.album_count.cmp(&x.album_count));
+                }
+                ArtistSort::DurationDesc => {
+                    artists.sort_by(|x, y| y.duration_ms.cmp(&x.duration_ms));
+                }
+            }
             self.artists = artists;
             if self.selected_artist.is_none()
                 && let Some(first) = self.artists.first()
@@ -805,11 +1160,23 @@ impl AinsucaApp {
         });
     }
 
+    fn lyrics_panel_width(&self) -> f32 {
+        let is_mobile = self.window_size.width < 700.0;
+        let available = if is_mobile {
+            self.window_size.width - 16.0 - 24.0 - 28.0
+        } else {
+            let drawer = if self.show_info_drawer { 316.0 + 18.0 } else { 0.0 };
+            self.window_size.width - 36.0 - 86.0 - 16.0 - 44.0 - 24.0 - drawer
+        };
+        available.clamp(220.0, 760.0)
+    }
+
     fn maybe_autoscroll_lyrics(&mut self) -> Task<Message> {
         if self.page != Page::NowPlaying
             || self.stage_mode != StageMode::Lyrics
             || self.lyrics_editing
             || self.lyrics_search_open
+            || self.lyrics_manual_hold_ticks > 0
         {
             return Task::none();
         }
@@ -827,7 +1194,24 @@ impl AinsucaApp {
             .unwrap_or(0);
         if self.last_active_lyric_idx != Some(active_idx) {
             self.last_active_lyric_idx = Some(active_idx);
-            let y = estimate_lyric_y(&data.cues, active_idx);
+            let is_mobile = self.window_size.width < 700.0;
+            let stage_h = if self.lyrics_viewport_h > 80.0 {
+                self.lyrics_viewport_h
+            } else if is_mobile {
+                280.0
+            } else {
+                420.0
+            };
+            let panel_w = self.lyrics_panel_width();
+            let y = lyrics_layout::compute_lyric_scroll_y(
+                &data.cues,
+                active_idx,
+                panel_w,
+                stage_h,
+                is_mobile,
+                self.ui_settings.font_scale,
+            );
+            self.last_auto_scroll_y = y;
             return operation::scroll_to(
                 self.lyrics_scroll_id.clone(),
                 scrollable::AbsoluteOffset {
@@ -909,6 +1293,11 @@ impl AinsucaApp {
             self.lyrics_search_query.clear();
             self.lyrics_candidates.clear();
             self.lyrics_candidates_error = None;
+            self.lyrics_manual_hold_ticks = 0;
+            self.last_auto_scroll_y = 0.0;
+        }
+        if !meta.is_remote {
+            self.current_streaming_item = None;
         }
         let info_sig = format!(
             "{}::{}",
@@ -1053,6 +1442,7 @@ impl AinsucaApp {
         let item = PlayItem::from_stream(st.stream_url.clone(), None, None, true, None);
         let _ = self.engine.send(EngineCommand::PlayNow(item));
         self.current_mood = None;
+        self.current_streaming_item = None;
         let cover_key = format!("rad:{}", st.id);
         if let Some(ref url) = st.artwork_url {
             self.covers.request_url(cover_key.clone(), url.clone());
@@ -1095,6 +1485,7 @@ impl AinsucaApp {
         );
         let _ = self.engine.send(EngineCommand::PlayNow(play));
         self.current_mood = None;
+        self.current_streaming_item = Some(item.clone());
         let cover_key = format!("str:{}", item.id);
         if let Some(ref art) = item.artwork_url {
             self.covers.request_url(cover_key.clone(), art.clone());
@@ -1302,6 +1693,7 @@ impl AinsucaApp {
                     } else {
                         self.reload_library_views();
                         self.request_home_covers();
+                        self.refresh_suggested_playlists();
                         self.duplicates = None;
                         self.toast = format!(
                             "Escaneo listo ({elapsed_ms} ms): +{added} act., {skipped} sin cambios"
@@ -1453,6 +1845,34 @@ impl AinsucaApp {
                     }
                     self.rich_info = Some(info);
                 }
+                BgEvent::DiscoveryLoaded { req_id, data } => {
+                    if req_id != self.discovery_req_id {
+                        continue;
+                    }
+                    self.discovery_loading = false;
+                    self.discovery = Some(data);
+                }
+                BgEvent::DownloadFinished {
+                    title,
+                    dest,
+                    bytes,
+                    indexed,
+                    error,
+                } => {
+                    self.active_downloads = self.active_downloads.saturating_sub(1);
+                    if let Some(err) = error {
+                        self.toast = format!("Error descargando «{title}»: {err}");
+                    } else {
+                        let mb = bytes as f64 / 1_048_576.0;
+                        if indexed {
+                            self.reload_library_views();
+                            self.refresh_suggested_playlists();
+                            self.toast = format!("Descargada e indexada ({mb:.1} MiB): {title}");
+                        } else {
+                            self.toast = format!("Descargada ({mb:.1} MiB): {dest}");
+                        }
+                    }
+                }
             }
         }
         lyrics_changed
@@ -1464,6 +1884,12 @@ impl AinsucaApp {
                 self.snap = self.engine.snapshot();
                 if self.snap.state == PlaybackState::Playing {
                     self.pulse_phase += 0.16;
+                }
+                if self.lyrics_manual_hold_ticks > 0 {
+                    self.lyrics_manual_hold_ticks -= 1;
+                    if self.lyrics_manual_hold_ticks == 0 {
+                        self.last_active_lyric_idx = None;
+                    }
                 }
                 if self.snap.auto_transitions > self.last_transitions {
                     let delta = self.snap.auto_transitions - self.last_transitions;
@@ -1664,12 +2090,405 @@ impl AinsucaApp {
                 if self.show_info_drawer && self.rich_info.is_none() && !self.rich_info_loading {
                     self.ensure_rich_info_loaded(true);
                 }
+                self.last_active_lyric_idx = None;
+                return self.maybe_autoscroll_lyrics();
             }
             Message::RetryRichInfo => self.ensure_rich_info_loaded(true),
+            Message::WindowResized(sz) => {
+                self.window_size = sz;
+                self.last_active_lyric_idx = None;
+                return self.maybe_autoscroll_lyrics();
+            }
+            Message::LyricsScrolled(vp) => {
+                let h = vp.bounds().height;
+                if h > 60.0 {
+                    self.lyrics_viewport_h = h;
+                }
+                let y = vp.absolute_offset().y;
+                if (y - self.last_auto_scroll_y).abs() > 48.0 {
+                    self.lyrics_manual_hold_ticks = 60; // ~4 s respetando scroll manual
+                }
+            }
+            Message::SetThemePreset(p) => {
+                self.ui_settings.theme_preset = p;
+                theme::apply_settings(&self.ui_settings);
+                self.ui_settings.save_to_db(&self.db);
+            }
+            Message::SetAccentPreset(a) => {
+                self.ui_settings.accent_preset = a;
+                theme::apply_settings(&self.ui_settings);
+                self.ui_settings.save_to_db(&self.db);
+            }
+            Message::SetCardStyle(c) => {
+                self.ui_settings.card_style = c;
+                theme::apply_settings(&self.ui_settings);
+                self.ui_settings.save_to_db(&self.db);
+            }
+            Message::SetCornerRadius(r) => {
+                self.ui_settings.corner_radius = r;
+                theme::apply_settings(&self.ui_settings);
+                self.ui_settings.save_to_db(&self.db);
+            }
+            Message::SetFontScale(v) => {
+                self.ui_settings.font_scale = v.clamp(0.88, 1.25);
+                theme::apply_settings(&self.ui_settings);
+                self.ui_settings.save_to_db(&self.db);
+                self.last_active_lyric_idx = None;
+            }
+            Message::SetBackdropDarkness(v) => {
+                self.ui_settings.backdrop_darkness = v.clamp(0.35, 0.96);
+                theme::apply_settings(&self.ui_settings);
+                self.ui_settings.save_to_db(&self.db);
+            }
+            Message::SetHaloIntensity(v) => {
+                self.ui_settings.halo_intensity = v.clamp(0.0, 1.0);
+                theme::apply_settings(&self.ui_settings);
+                self.ui_settings.save_to_db(&self.db);
+            }
+            Message::ToggleBackdropEnabled => {
+                self.ui_settings.backdrop_enabled = !self.ui_settings.backdrop_enabled;
+                self.ui_settings.save_to_db(&self.db);
+            }
+            Message::ResetAppearance => {
+                self.ui_settings.reset_appearance();
+                theme::apply_settings(&self.ui_settings);
+                self.ui_settings.save_to_db(&self.db);
+                self.last_active_lyric_idx = None;
+                self.toast = "Apariencia restablecida".into();
+            }
+            Message::DownloadsPathChanged(p) => {
+                self.ui_settings.downloads_dir = p;
+                self.ui_settings.save_to_db(&self.db);
+            }
+            Message::SetAlbumSort(s) => {
+                self.album_sort = s;
+                self.reload_library_views();
+            }
+            Message::SetAlbumFilter(f) => {
+                self.album_filter = f;
+                self.reload_library_views();
+            }
+            Message::SetTrackSort(s) => {
+                self.track_sort = s;
+                self.reload_library_views();
+            }
+            Message::SetTrackFilter(f) => {
+                self.track_filter = f;
+                self.reload_library_views();
+            }
+            Message::SetArtistSort(s) => {
+                self.artist_sort = s;
+                self.reload_library_views();
+            }
+            Message::SetRadioSort(s) => {
+                self.radio_sort = s;
+                match s {
+                    RadioSort::NameAsc => self
+                        .radio_stations
+                        .sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase())),
+                    RadioSort::BitrateDesc => self
+                        .radio_stations
+                        .sort_by(|a, b| b.bitrate_kbps.cmp(&a.bitrate_kbps)),
+                    RadioSort::Default => {}
+                }
+            }
+            Message::SetStreamFilter(f) => self.stream_filter = f,
+            Message::SetStreamSort(s) => {
+                self.stream_sort = s;
+                match s {
+                    StreamSort::TitleAsc => self
+                        .streaming_items
+                        .sort_by(|a, b| a.title.to_lowercase().cmp(&b.title.to_lowercase())),
+                    StreamSort::DurationDesc => self
+                        .streaming_items
+                        .sort_by(|a, b| b.duration_ms.unwrap_or(0).cmp(&a.duration_ms.unwrap_or(0))),
+                    StreamSort::Relevance => {}
+                }
+            }
+            Message::SetQueueTab(tab) => {
+                self.queue_tab = tab;
+                match tab {
+                    QueueTab::Playlists => self.reload_playlists(),
+                    QueueTab::Suggested if self.suggested_playlists.is_empty() => {
+                        self.refresh_suggested_playlists();
+                    }
+                    _ => {}
+                }
+            }
+            Message::NewPlaylistNameChanged(s) => self.new_playlist_name = s,
+            Message::CreatePlaylist => {
+                let name = self.new_playlist_name.trim().to_string();
+                if name.is_empty() {
+                    self.toast = "Escribe un nombre para la playlist".into();
+                } else {
+                    match self.db.create_playlist(&name, None) {
+                        Ok(pid) => {
+                            self.new_playlist_name.clear();
+                            self.selected_playlist_id = Some(pid);
+                            self.playlist_export_path = self.default_export_path(&name);
+                            self.reload_playlists();
+                            self.toast = format!("Playlist creada: {name}");
+                        }
+                        Err(e) => self.toast = format!("No se pudo crear: {e}"),
+                    }
+                }
+            }
+            Message::SaveQueueAsPlaylist => {
+                let items = self.queue.ordered_items();
+                if items.is_empty() {
+                    self.toast = "La cola está vacía".into();
+                } else {
+                    let name = if self.new_playlist_name.trim().is_empty() {
+                        format!("Cola guardada ({})", self.playlists.len() + 1)
+                    } else {
+                        self.new_playlist_name.trim().to_string()
+                    };
+                    match self.db.create_playlist(&name, Some("Guardada desde la cola")) {
+                        Ok(pid) => {
+                            let ids: Vec<i64> = items.into_iter().map(|t| t.id).collect();
+                            let _ = self.db.add_tracks_to_playlist(pid, &ids);
+                            self.new_playlist_name.clear();
+                            self.selected_playlist_id = Some(pid);
+                            self.playlist_export_path = self.default_export_path(&name);
+                            self.reload_playlists();
+                            self.queue_tab = QueueTab::Playlists;
+                            self.toast = format!("Cola guardada en «{name}»");
+                        }
+                        Err(e) => self.toast = format!("Error guardando playlist: {e}"),
+                    }
+                }
+            }
+            Message::SelectPlaylist(pid) => {
+                self.selected_playlist_id = Some(pid);
+                self.playlist_export_path.clear();
+                self.reload_playlists();
+            }
+            Message::RenamePlaylistInputChanged(s) => self.rename_playlist_input = s,
+            Message::RenameSelectedPlaylist => {
+                if let Some(pid) = self.selected_playlist_id {
+                    let new_name = self.rename_playlist_input.trim().to_string();
+                    if !new_name.is_empty() {
+                        match self.db.rename_playlist(pid, &new_name) {
+                            Ok(()) => {
+                                self.playlist_export_path = self.default_export_path(&new_name);
+                                self.reload_playlists();
+                                self.toast = format!("Renombrada a «{new_name}»");
+                            }
+                            Err(e) => self.toast = format!("Error renombrando: {e}"),
+                        }
+                    }
+                }
+            }
+            Message::DeleteSelectedPlaylist => {
+                if let Some(pid) = self.selected_playlist_id {
+                    let _ = self.db.delete_playlist(pid);
+                    self.selected_playlist_id = None;
+                    self.selected_playlist_tracks.clear();
+                    self.reload_playlists();
+                    self.toast = "Playlist eliminada".into();
+                }
+            }
+            Message::PlaySelectedPlaylist => {
+                let items = self.selected_playlist_tracks.clone();
+                self.play_collection(items, 0);
+            }
+            Message::EnqueueSelectedPlaylist => {
+                let n = self.selected_playlist_tracks.len();
+                self.queue
+                    .extend(self.selected_playlist_tracks.iter().cloned());
+                self.sync_upcoming();
+                self.toast = format!("{n} canciones añadidas a la cola");
+            }
+            Message::PlayPlaylistFrom(idx) => {
+                let items = self.selected_playlist_tracks.clone();
+                self.play_collection(items, idx);
+            }
+            Message::MovePlaylistTrackUp(idx) => {
+                if let Some(pid) = self.selected_playlist_id
+                    && idx > 0
+                {
+                    let _ = self.db.move_track_in_playlist(pid, idx, idx - 1);
+                    self.reload_playlists();
+                }
+            }
+            Message::MovePlaylistTrackDown(idx) => {
+                if let Some(pid) = self.selected_playlist_id
+                    && idx + 1 < self.selected_playlist_tracks.len()
+                {
+                    let _ = self.db.move_track_in_playlist(pid, idx, idx + 1);
+                    self.reload_playlists();
+                }
+            }
+            Message::RemovePlaylistTrack(idx) => {
+                if let Some(pid) = self.selected_playlist_id {
+                    let _ = self.db.remove_track_from_playlist(pid, idx);
+                    self.reload_playlists();
+                }
+            }
+            Message::PlaylistAddQueryChanged(q) => {
+                self.playlist_add_query = q.clone();
+                if q.trim().is_empty() {
+                    self.playlist_add_results.clear();
+                } else {
+                    self.playlist_add_results = self.db.search(q.trim(), 8).unwrap_or_default();
+                }
+            }
+            Message::AddTrackToSelectedPlaylist(tid) => {
+                if let Some(pid) = self.selected_playlist_id {
+                    let _ = self.db.add_track_to_playlist(pid, tid);
+                    self.reload_playlists();
+                    self.toast = "Canción añadida a la playlist".into();
+                }
+            }
+            Message::PlaylistImportPathChanged(p) => self.playlist_import_path = p,
+            Message::ImportPlaylistFile => {
+                let path = PathBuf::from(self.playlist_import_path.trim());
+                if !path.is_file() {
+                    self.toast = "El archivo de playlist no existe".into();
+                } else {
+                    let all = self.db.list_tracks(None).unwrap_or_default();
+                    match import_playlist_file(&path, &all) {
+                        Ok(imp) => {
+                            let mut pl_name = imp.name.clone();
+                            if self
+                                .playlists
+                                .iter()
+                                .any(|p| p.name.eq_ignore_ascii_case(&pl_name))
+                            {
+                                pl_name = format!("{pl_name} (imp)");
+                            }
+                            match self.db.create_playlist(&pl_name, Some("Importada")) {
+                                Ok(pid) => {
+                                    let _ = self.db.add_tracks_to_playlist(pid, &imp.track_ids);
+                                    self.selected_playlist_id = Some(pid);
+                                    self.playlist_import_path.clear();
+                                    self.playlist_export_path = self.default_export_path(&pl_name);
+                                    self.reload_playlists();
+                                    self.toast = format!(
+                                        "Importada «{pl_name}»: {} pistas ({} omitidas)",
+                                        imp.track_ids.len(),
+                                        imp.skipped
+                                    );
+                                }
+                                Err(e) => self.toast = format!("Error creando playlist: {e}"),
+                            }
+                        }
+                        Err(e) => self.toast = format!("Error importando archivo: {e}"),
+                    }
+                }
+            }
+            Message::PlaylistExportPathChanged(p) => self.playlist_export_path = p,
+            Message::ExportSelectedPlaylist => {
+                if let Some(pid) = self.selected_playlist_id
+                    && let Some(pl) = self.playlists.iter().find(|p| p.id == pid)
+                {
+                    let out_path = if self.playlist_export_path.trim().is_empty() {
+                        PathBuf::from(self.default_export_path(&pl.name))
+                    } else {
+                        PathBuf::from(self.playlist_export_path.trim())
+                    };
+                    match export_playlist_m3u8(&out_path, &pl.name, &self.selected_playlist_tracks) {
+                        Ok(()) => {
+                            self.toast = format!("Exportada a {}", out_path.display());
+                        }
+                        Err(e) => self.toast = format!("Error exportando M3U8: {e}"),
+                    }
+                }
+            }
+            Message::OpenPlaylistPicker(track) => {
+                self.playlist_picker_track = Some(track);
+                self.reload_playlists();
+            }
+            Message::ClosePlaylistPicker => self.playlist_picker_track = None,
+            Message::PickPlaylistForTrack(pid) => {
+                if let Some(t) = self.playlist_picker_track.take() {
+                    let _ = self.db.add_track_to_playlist(pid, t.id);
+                    self.reload_playlists();
+                    self.toast = format!("Añadida «{}» a playlist", t.title);
+                }
+            }
+            Message::CreatePlaylistWithPickedTrack => {
+                let name = self.new_playlist_name.trim().to_string();
+                if let Some(t) = self.playlist_picker_track.clone()
+                    && !name.is_empty()
+                    && let Ok(pid) = self.db.create_playlist(&name, None)
+                {
+                    let _ = self.db.add_track_to_playlist(pid, t.id);
+                    self.new_playlist_name.clear();
+                    self.playlist_picker_track = None;
+                    self.reload_playlists();
+                    self.toast = format!("Creada «{name}» con «{}»", t.title);
+                }
+            }
+            Message::RefreshSuggestedPlaylists => {
+                self.refresh_suggested_playlists();
+                self.toast = "Playlists sugeridas actualizadas".into();
+            }
+            Message::PlaySuggestedPlaylist(idx) => {
+                if let Some(sp) = self.suggested_playlists.get(idx).cloned() {
+                    self.play_collection(sp.tracks, 0);
+                }
+            }
+            Message::EnqueueSuggestedPlaylist(idx) => {
+                if let Some(sp) = self.suggested_playlists.get(idx) {
+                    self.queue.extend(sp.tracks.iter().cloned());
+                    self.sync_upcoming();
+                    self.toast = format!("Sugerida añadida a cola: {}", sp.name);
+                }
+            }
+            Message::SaveSuggestedPlaylist(idx) => {
+                if let Some(sp) = self.suggested_playlists.get(idx).cloned() {
+                    let mut name = sp.name.clone();
+                    if self
+                        .playlists
+                        .iter()
+                        .any(|p| p.name.eq_ignore_ascii_case(&name))
+                    {
+                        name = format!("{name} ({})", self.playlists.len() + 1);
+                    }
+                    if let Ok(pid) = self.db.create_playlist(&name, Some(&sp.reason)) {
+                        let ids: Vec<i64> = sp.tracks.iter().map(|t| t.id).collect();
+                        let _ = self.db.add_tracks_to_playlist(pid, &ids);
+                        self.selected_playlist_id = Some(pid);
+                        self.reload_playlists();
+                        self.queue_tab = QueueTab::Playlists;
+                        self.toast = format!("Guardada «{name}»");
+                    }
+                }
+            }
+            Message::ToggleDiscovery => {
+                self.show_discovery = !self.show_discovery;
+                if self.show_discovery && self.discovery.is_none() && !self.discovery_loading {
+                    self.start_discovery();
+                }
+            }
+            Message::RefreshDiscovery => self.start_discovery(),
+            Message::SearchInStreaming(q) => {
+                self.streaming_source = StreamingSource::MusicMp3;
+                self.streaming_query = q;
+                self.show_discovery = false;
+                self.prev_page = Page::Streaming;
+                self.page = Page::Streaming;
+                self.load_streaming();
+            }
+            Message::OpenDownloadModal(item) => {
+                self.download_modal_item = Some(item);
+            }
+            Message::CloseDownloadModal => {
+                self.download_modal_item = None;
+            }
+            Message::ConfirmDownload {
+                organize_in_library,
+            } => {
+                if let Some(item) = self.download_modal_item.take() {
+                    self.start_download(item, organize_in_library);
+                }
+            }
             Message::SeekMs(ms) => {
                 if !self.snap.is_live {
                     let _ = self.engine.send(EngineCommand::SeekMs(ms));
                     self.snap.position_ms = ms;
+                    self.lyrics_manual_hold_ticks = 0;
                     self.last_active_lyric_idx = None;
                     return self.maybe_autoscroll_lyrics();
                 }
@@ -1955,7 +2774,11 @@ impl AinsucaApp {
                     let _ = self.engine.send(EngineCommand::SetEqGains(self.eq_gains));
                 }
             }
-            Message::ScanPathChanged(p) => self.scan_path_input = p,
+            Message::ScanPathChanged(p) => {
+                self.scan_path_input = p.clone();
+                self.ui_settings.music_dir = p;
+                self.ui_settings.save_to_db(&self.db);
+            }
             Message::StartScan => self.start_scan(),
             Message::StartReplayGain => self.start_replaygain_batch(),
             Message::CancelReplayGain => {
@@ -1995,7 +2818,8 @@ impl AinsucaApp {
             }
             _ => None,
         });
-        Subscription::batch([ticks, keys])
+        let resizes = window::resize_events().map(|(_id, sz)| Message::WindowResized(sz));
+        Subscription::batch([ticks, keys, resizes])
     }
 
     fn cover_element(
@@ -2061,7 +2885,7 @@ impl AinsucaApp {
             Page::Artists => self.view_artists(is_mobile),
             Page::Radio => self.view_radio(radio_cols, is_mobile),
             Page::Streaming => self.view_streaming(grid_cols, is_mobile),
-            Page::Queue => self.view_queue(),
+            Page::Queue => self.view_queue_and_playlists(is_mobile),
             Page::Eq => self.view_eq(is_mobile),
             Page::Duplicates => self.view_duplicates(),
             Page::Settings => self.view_settings(is_mobile),
@@ -2082,19 +2906,15 @@ impl AinsucaApp {
         .style(theme::shell_panel_style);
 
         let foreground: Element<'_, Message> = if is_mobile {
-            let bottom_nav = self.view_mobile_nav();
-            let mini_player = if self.page == Page::NowPlaying {
-                Element::from(space::vertical().height(0))
-            } else {
-                self.view_mobile_player()
-            };
+            let top_nav = self.view_mobile_nav();
+            let fixed_player = self.view_mobile_player();
             container(
-                column![main_shell, mini_player, bottom_nav]
-                    .spacing(8)
+                column![top_nav, main_shell, fixed_player]
+                    .spacing(6)
                     .width(Length::Fill)
                     .height(Length::Fill),
             )
-            .padding([8, 8])
+            .padding([6, 6])
             .width(Length::Fill)
             .height(Length::Fill)
             .into()
@@ -2117,7 +2937,7 @@ impl AinsucaApp {
             .into()
         };
 
-        let ambient_handle = if self.page == Page::NowPlaying {
+        let ambient_handle = if self.page == Page::NowPlaying && self.ui_settings.backdrop_enabled {
             self.preferred_backdrop_key
                 .as_deref()
                 .and_then(|k| self.covers.get(k))
@@ -2130,31 +2950,36 @@ impl AinsucaApp {
             None
         };
 
+        let mut layers = stack![backdrop];
         if let Some(handle) = ambient_handle {
-            stack![
-                backdrop,
+            layers = layers.push(
                 img_widget(handle.clone())
                     .width(Length::Fill)
                     .height(Length::Fill)
                     .content_fit(ContentFit::Cover),
-                foreground,
-            ]
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .into()
-        } else {
-            stack![backdrop, foreground]
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .into()
+            );
+            layers = layers.push(
+                container(space::vertical().height(Length::Fill))
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .style(theme::scrim_overlay_style(self.ui_settings.backdrop_darkness)),
+            );
         }
+        layers = layers.push(foreground);
+        if let Some(modal) = self.view_download_modal() {
+            layers = layers.push(modal);
+        }
+        if let Some(modal) = self.view_playlist_picker_modal() {
+            layers = layers.push(modal);
+        }
+        layers.width(Length::Fill).height(Length::Fill).into()
     }
 
     fn view_floating_dock(&self) -> Element<'_, Message> {
         let dock_btn = |kind: Icon, label: &'static str, target: Page| {
             let active = self.page == target;
             let ic_color = if active {
-                theme::ACCENT_AMBER_LIGHT
+                theme::accent_light()
             } else {
                 theme::TEXT_SECONDARY
             };
@@ -2209,43 +3034,50 @@ impl AinsucaApp {
                 column![
                     icon(
                         kind,
-                        18.0,
+                        16.0,
                         if active {
-                            theme::ACCENT_AMBER_LIGHT
+                            theme::accent_light()
                         } else {
                             theme::TEXT_SECONDARY
                         }
                     ),
-                    text(label).size(9).color(if active {
+                    text(label).size(9.0).color(if active {
                         theme::TEXT_PRIMARY
                     } else {
                         theme::TEXT_MUTED
                     }),
                 ]
                 .spacing(2)
-                .align_x(Alignment::Center)
-                .width(Length::Fill),
+                .align_x(Alignment::Center),
             )
-            .padding([6, 2])
-            .width(Length::FillPortion(1))
+            .padding([6, 10])
             .style(theme::dock_button_style(active))
             .on_press(Message::Navigate(target))
         };
 
         container(
-            row![
-                nav(Icon::Home, "Inicio", Page::Home),
-                nav(Icon::Albums, "Álbumes", Page::Albums),
-                nav(Icon::Tracks, "Canciones", Page::Tracks),
-                nav(Icon::Radio, "Radio", Page::Radio),
-                nav(Icon::Stream, "Stream", Page::Streaming),
-                nav(Icon::Settings, "Ajustes", Page::Settings),
-            ]
-            .spacing(2)
-            .align_y(Alignment::Center),
+            scrollable(
+                row![
+                    canvas(AinsucaLogo).width(26).height(26),
+                    nav(Icon::Home, "Inicio", Page::Home),
+                    nav(Icon::Albums, "Álbumes", Page::Albums),
+                    nav(Icon::Tracks, "Canciones", Page::Tracks),
+                    nav(Icon::Artists, "Artistas", Page::Artists),
+                    nav(Icon::Radio, "Radio", Page::Radio),
+                    nav(Icon::Stream, "Stream", Page::Streaming),
+                    nav(Icon::Queue, "Cola", Page::Queue),
+                    nav(Icon::Eq, "EQ", Page::Eq),
+                    nav(Icon::Settings, "Ajustes", Page::Settings),
+                ]
+                .spacing(4)
+                .align_y(Alignment::Center),
+            )
+            .direction(scrollable::Direction::Horizontal(
+                scrollable::Scrollbar::hidden(),
+            )),
         )
         .width(Length::Fill)
-        .padding([6, 6])
+        .padding([5, 6])
         .style(theme::floating_dock_style)
         .into()
     }
@@ -2281,26 +3113,7 @@ impl AinsucaApp {
         .style(theme::glass_chip_style);
 
         if is_mobile {
-            let title_row = row![
-                canvas(AinsucaLogo).width(28).height(28),
-                text("Ainsuca").size(16).color(theme::TEXT_PRIMARY),
-                space::horizontal().width(Length::Fill),
-                button(icon(Icon::Queue, 16.0, theme::TEXT_SECONDARY))
-                    .padding(6)
-                    .style(theme::ghost_icon_button_style)
-                    .on_press(Message::Navigate(Page::Queue)),
-                button(icon(Icon::Eq, 16.0, theme::TEXT_SECONDARY))
-                    .padding(6)
-                    .style(theme::ghost_icon_button_style)
-                    .on_press(Message::Navigate(Page::Eq)),
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center);
-
-            return column![title_row, search]
-                .spacing(8)
-                .padding([12, 12])
-                .into();
+            return container(search).padding([4, 8]).into();
         }
 
         let pill = |label: &'static str, target: Page| {
@@ -2426,7 +3239,7 @@ impl AinsucaApp {
                             Icon::Info,
                             14.0,
                             if self.show_info_drawer {
-                                theme::ACCENT_AMBER_LIGHT
+                                theme::accent_light()
                             } else {
                                 theme::TEXT_SECONDARY
                             }
@@ -2561,7 +3374,7 @@ impl AinsucaApp {
         } else if meta.is_remote {
             theme::ACCENT_EMERALD
         } else {
-            theme::ACCENT_AMBER_LIGHT
+            theme::accent_light()
         };
 
         let mut layout_col = column![
@@ -2569,11 +3382,11 @@ impl AinsucaApp {
             center_stage,
             column![
                 text(&meta.title)
-                    .size(if is_mobile { 22 } else { 30 })
+                    .size(theme::fs(if is_mobile { 21.0 } else { 30.0 }))
                     .color(theme::TEXT_PRIMARY),
                 row![
                     text(&meta.subtitle)
-                        .size(if is_mobile { 13 } else { 15 })
+                        .size(theme::fs(if is_mobile { 12.5 } else { 15.0 }))
                         .color(theme::TEXT_SECONDARY),
                     container(text(&meta.badge).size(10).color(badge_color))
                         .padding([2, 8])
@@ -2589,48 +3402,23 @@ impl AinsucaApp {
         .align_x(Alignment::Center)
         .width(Length::Fill);
 
+        if let Some(ref st_item) = self.current_streaming_item {
+            layout_col = layout_col.push(
+                button(
+                    row![
+                        icon(Icon::Download, 14.0, theme::accent_light()),
+                        text("Descargar canción").size(theme::fs(12.0)),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
+                )
+                .padding([7, 14])
+                .style(theme::toggle_pill_style(false))
+                .on_press(Message::OpenDownloadModal(st_item.clone())),
+            );
+        }
+
         if is_mobile {
-            let dur_ms = self.snap.duration_ms.unwrap_or(0);
-            let progress = if dur_ms > 0 {
-                self.snap.position_ms as f32 / dur_ms as f32
-            } else {
-                0.0
-            };
-            layout_col = layout_col.push(
-                canvas(MoodbarSeekBar {
-                    mood: self.current_mood.as_ref(),
-                    progress,
-                    is_live: self.snap.is_live,
-                    pulse_phase: self.pulse_phase,
-                    playing: is_playing,
-                    on_seek: Box::new(Message::SeekRatio),
-                })
-                .width(Length::Fill)
-                .height(26),
-            );
-            layout_col = layout_col.push(
-                row![
-                    button(icon(Icon::Prev, 20.0, theme::TEXT_PRIMARY))
-                        .padding(10)
-                        .style(theme::ghost_icon_button_style)
-                        .on_press(Message::PrevTrack),
-                    button(icon(
-                        if is_playing { Icon::Pause } else { Icon::Play },
-                        22.0,
-                        theme::INK_ON_LIGHT
-                    ))
-                    .width(52)
-                    .height(52)
-                    .style(theme::play_circle_style)
-                    .on_press(Message::TogglePlayPause),
-                    button(icon(Icon::Next, 20.0, theme::TEXT_PRIMARY))
-                        .padding(10)
-                        .style(theme::ghost_icon_button_style)
-                        .on_press(Message::NextTrack),
-                ]
-                .spacing(16)
-                .align_y(Alignment::Center),
-            );
             if self.show_info_drawer {
                 layout_col = layout_col.push(self.view_info_drawer(meta, true));
             }
@@ -2638,7 +3426,7 @@ impl AinsucaApp {
                 container(layout_col)
                     .width(Length::Fill)
                     .center_x(Length::Fill)
-                    .padding([10, 14]),
+                    .padding([8, 10]),
             )
             .style(theme::clean_scrollable_style)
             .height(Length::Fill)
@@ -2687,7 +3475,7 @@ impl AinsucaApp {
         } else if self.rich_info_loading && self.rich_info.is_none() {
             text("Buscando fotos y biografía en Deezer y Wikipedia…")
                 .size(13)
-                .color(theme::ACCENT_AMBER_LIGHT)
+                .color(theme::accent_light())
                 .into()
         } else if let Some(info) = &self.rich_info {
             let art_key = format!("art:{}", normalize_key_part(&info.artist_name));
@@ -2877,7 +3665,7 @@ impl AinsucaApp {
                         text(format!("Sync {:+.1}s", self.lyrics_offset_ms as f32 / 1000.0))
                             .size(11)
                             .color(if self.lyrics_offset_ms != 0 {
-                                theme::ACCENT_AMBER_LIGHT
+                                theme::accent_light()
                             } else {
                                 theme::TEXT_MUTED
                             }),
@@ -2952,7 +3740,7 @@ impl AinsucaApp {
                 container(
                     text("Buscando coincidencias en LRCLIB…")
                         .size(14)
-                        .color(theme::ACCENT_AMBER_LIGHT),
+                        .color(theme::accent_light()),
                 )
                 .padding(24)
                 .into()
@@ -3040,7 +3828,7 @@ impl AinsucaApp {
             let actions = row![
                 button(
                     row![
-                        icon(Icon::Visuals, 13.0, theme::ACCENT_AMBER_LIGHT),
+                        icon(Icon::Visuals, 13.0, theme::accent_light()),
                         text(format!("Marcar {}", format_ms(self.snap.position_ms))).size(12),
                     ]
                     .spacing(6)
@@ -3084,7 +3872,7 @@ impl AinsucaApp {
             container(
                 text("Buscando letra en LRCLIB…")
                     .size(15)
-                    .color(theme::ACCENT_AMBER_LIGHT),
+                    .color(theme::accent_light()),
             )
             .width(Length::Fill)
             .height(stage_h)
@@ -3113,8 +3901,10 @@ impl AinsucaApp {
         } else if let Some(data) = &self.lyrics_data
             && data.found
         {
-            let mut lines_col = column![space::vertical().height(110)]
-                .spacing(14)
+            let top_pad = (self.lyrics_viewport_h * 0.40).max(90.0);
+            let bottom_pad = (self.lyrics_viewport_h * 0.50).max(120.0);
+            let mut lines_col = column![space::vertical().height(top_pad)]
+                .spacing(lyrics_layout::LYRICS_SPACING)
                 .width(Length::Fill)
                 .align_x(Alignment::Center);
 
@@ -3129,28 +3919,31 @@ impl AinsucaApp {
                 for (i, cue) in data.cues.iter().enumerate() {
                     let is_active = i == active_idx;
                     let distance = i.abs_diff(active_idx);
-                    let (font_sz, color) = if is_active {
-                        (if is_mobile { 21 } else { 25 }, theme::ACCENT_AMBER_LIGHT)
+                    let font_sz =
+                        lyrics_layout::cue_font_size(distance, is_mobile, self.ui_settings.font_scale);
+                    let color = if is_active {
+                        theme::accent_light()
                     } else if distance == 1 {
-                        (
-                            if is_mobile { 16 } else { 18 },
-                            Color::from_rgba(0.96, 0.94, 0.91, 0.78),
-                        )
+                        Color::from_rgba(0.96, 0.94, 0.91, 0.80)
                     } else if distance == 2 {
-                        (if is_mobile { 14 } else { 16 }, theme::TEXT_SECONDARY)
+                        theme::TEXT_SECONDARY
                     } else {
-                        (if is_mobile { 13 } else { 15 }, theme::TEXT_MUTED)
+                        theme::TEXT_MUTED
                     };
                     let seek_target = ((cue.time_ms as i64) + self.lyrics_offset_ms).max(0) as u64;
                     let line_inner: Element<'_, Message> = if is_active {
                         row![
                             text(&cue.text)
                                 .size(font_sz)
+                                .line_height(lyrics_layout::LYRICS_LINE_HEIGHT_REL)
                                 .color(color)
                                 .width(Length::Fill),
                             text(format_ms(seek_target))
                                 .size(10)
-                                .color(Color::from_rgba(0.988, 0.804, 0.369, 0.55)),
+                                .color(Color {
+                                    a: 0.55,
+                                    ..theme::accent_light()
+                                }),
                         ]
                         .spacing(10)
                         .align_y(Alignment::Center)
@@ -3158,13 +3951,17 @@ impl AinsucaApp {
                     } else {
                         text(&cue.text)
                             .size(font_sz)
+                            .line_height(lyrics_layout::LYRICS_LINE_HEIGHT_REL)
                             .color(color)
                             .width(Length::Fill)
                             .into()
                     };
                     lines_col = lines_col.push(
                         button(line_inner)
-                            .padding([4, 10])
+                            .padding([
+                                lyrics_layout::LYRICS_PAD_V,
+                                lyrics_layout::LYRICS_PAD_H,
+                            ])
                             .width(Length::Fill)
                             .style(theme::lyric_line_button_style)
                             .on_press(Message::SeekMs(seek_target)),
@@ -3174,16 +3971,18 @@ impl AinsucaApp {
                 for line in &data.plain_lines {
                     lines_col = lines_col.push(
                         text(line)
-                            .size(if is_mobile { 15 } else { 17 })
+                            .size(theme::fs(if is_mobile { 15.0 } else { 17.0 }))
+                            .line_height(lyrics_layout::LYRICS_LINE_HEIGHT_REL)
                             .color(theme::TEXT_PRIMARY)
                             .width(Length::Fill),
                     );
                 }
             }
-            lines_col = lines_col.push(space::vertical().height(130));
+            lines_col = lines_col.push(space::vertical().height(bottom_pad));
 
             scrollable(lines_col)
                 .id(self.lyrics_scroll_id.clone())
+                .on_scroll(Message::LyricsScrolled)
                 .style(theme::clean_scrollable_style)
                 .width(Length::Fill)
                 .height(stage_h)
@@ -3262,10 +4061,10 @@ impl AinsucaApp {
                                     track_count_label(a.track_count)
                                 ))
                                 .size(10)
-                                .color(theme::ACCENT_AMBER_LIGHT)
+                                .color(theme::accent_light())
                             )
                             .padding([2, 8])
-                            .style(theme::pill_container_style(theme::ACCENT_AMBER)),
+                            .style(theme::pill_container_style(theme::accent())),
                         ]
                         .spacing(4)
                         .width(Length::Fill),
@@ -3335,10 +4134,10 @@ impl AinsucaApp {
                         hero.format.to_uppercase()
                     ))
                     .size(10)
-                    .color(theme::ACCENT_AMBER_LIGHT)
+                    .color(theme::accent_light())
                 )
                 .padding([4, 10])
-                .style(theme::pill_container_style(theme::ACCENT_AMBER)),
+                .style(theme::pill_container_style(theme::accent())),
                 text(truncate(&hero.album, 26))
                     .size(if stacked { 24 } else { 32 })
                     .color(theme::TEXT_PRIMARY),
@@ -3508,7 +4307,31 @@ impl AinsucaApp {
                 .into()
         };
 
-        scrollable(body)
+        let discover_toggle = row![
+            button(
+                row![
+                    icon(Icon::Sparkles, 13.0, theme::accent_light()),
+                    text(if self.show_discovery {
+                        "Ocultar sugerencias de streaming"
+                    } else {
+                        "Sugerencias desde streaming"
+                    })
+                    .size(theme::fs(12.0)),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+            )
+            .padding([6, 12])
+            .style(theme::toggle_pill_style(self.show_discovery))
+            .on_press(Message::ToggleDiscovery),
+        ];
+
+        let mut home_col = column![body, discover_toggle].spacing(12).width(Length::Fill);
+        if self.show_discovery {
+            home_col = home_col.push(self.view_discovery_panel());
+        }
+
+        scrollable(home_col)
             .style(theme::clean_scrollable_style)
             .height(Length::Fill)
             .into()
@@ -3562,10 +4385,10 @@ impl AinsucaApp {
                 container(
                     text(album.format.to_uppercase())
                         .size(10)
-                        .color(theme::ACCENT_AMBER_LIGHT)
+                        .color(theme::accent_light())
                 )
                 .padding([3, 9])
-                .style(theme::pill_container_style(theme::ACCENT_AMBER)),
+                .style(theme::pill_container_style(theme::accent())),
                 text(&album.album)
                     .size(if is_mobile { 22 } else { 28 })
                     .color(theme::TEXT_PRIMARY),
@@ -3642,7 +4465,7 @@ impl AinsucaApp {
                                     .size(12)
                                     .width(26)
                                     .color(if playing {
-                                        theme::ACCENT_AMBER_LIGHT
+                                        theme::accent_light()
                                     } else {
                                         theme::TEXT_MUTED
                                     }),
@@ -3661,6 +4484,10 @@ impl AinsucaApp {
                         .width(Length::Fill)
                         .style(theme::row_button_style(playing))
                         .on_press(Message::PlayTrack(t.clone())),
+                        button(icon(Icon::ListPlus, 15.0, theme::TEXT_SECONDARY))
+                            .padding(8)
+                            .style(theme::ghost_icon_button_style)
+                            .on_press(Message::OpenPlaylistPicker(t.clone())),
                         button(icon(Icon::Plus, 15.0, theme::TEXT_SECONDARY))
                             .padding(8)
                             .style(theme::ghost_icon_button_style)
@@ -3680,11 +4507,44 @@ impl AinsucaApp {
         let shown = self.albums_visible.min(self.albums.len());
         let visible = &self.albums[..shown];
 
+        let mut filters_row = row![].spacing(6).align_y(Alignment::Center);
+        for f in AlbumFilter::ALL {
+            filters_row = filters_row.push(
+                button(text(f.label()).size(theme::fs(11.0)))
+                    .padding([5, 10])
+                    .style(theme::filter_pill_style(self.album_filter == f))
+                    .on_press(Message::SetAlbumFilter(f)),
+            );
+        }
+        filters_row = filters_row.push(space::horizontal().width(8));
+        for s in AlbumSort::ALL {
+            filters_row = filters_row.push(
+                button(text(s.label()).size(theme::fs(11.0)))
+                    .padding([5, 10])
+                    .style(theme::toggle_pill_style(self.album_sort == s))
+                    .on_press(Message::SetAlbumSort(s)),
+            );
+        }
+        let filters_bar = scrollable(filters_row).direction(scrollable::Direction::Horizontal(
+            scrollable::Scrollbar::hidden(),
+        ));
+
         let header = row![
             text(format!("Álbumes · {}", self.albums.len()))
-                .size(if is_mobile { 18 } else { 22 })
+                .size(theme::fs(if is_mobile { 18.0 } else { 22.0 }))
                 .color(theme::TEXT_PRIMARY),
             space::horizontal().width(Length::Fill),
+            button(
+                row![
+                    icon(Icon::Sparkles, 13.0, theme::accent_light()),
+                    text("Descubrir").size(theme::fs(11.0)),
+                ]
+                .spacing(4)
+                .align_y(Alignment::Center),
+            )
+            .padding([5, 10])
+            .style(theme::toggle_pill_style(self.show_discovery))
+            .on_press(Message::ToggleDiscovery),
             text(if shown < self.albums.len() {
                 format!("{shown} / {}", self.albums.len())
             } else {
@@ -3693,19 +4553,21 @@ impl AinsucaApp {
             .size(12)
             .color(theme::TEXT_MUTED),
         ]
+        .spacing(8)
         .align_y(Alignment::Center);
 
         if visible.is_empty() {
             return column![
                 header,
+                filters_bar,
                 container(
-                    text("No hay álbumes que coincidan con tu búsqueda.")
+                    text("No hay álbumes que coincidan con tus filtros.")
                         .size(15)
                         .color(theme::TEXT_MUTED)
                 )
                 .padding(40)
             ]
-            .spacing(12)
+            .spacing(10)
             .into();
         }
 
@@ -3772,25 +4634,61 @@ impl AinsucaApp {
             );
         }
 
-        column![
-            header,
+        let mut root = column![header, filters_bar]
+            .spacing(10)
+            .height(Length::Fill);
+        if self.show_discovery {
+            root = root.push(self.view_discovery_panel());
+        }
+        root.push(
             scrollable(grid)
                 .on_scroll(Message::AlbumsScrolled)
                 .style(theme::clean_scrollable_style)
                 .height(Length::Fill),
-        ]
-        .spacing(12)
-        .height(Length::Fill)
+        )
         .into()
     }
 
     fn view_tracks(&self, is_mobile: bool) -> Element<'_, Message> {
         let shown = self.tracks_visible.min(self.tracks.len());
+        let mut t_filters = row![].spacing(6).align_y(Alignment::Center);
+        for f in TrackFilter::ALL {
+            t_filters = t_filters.push(
+                button(text(f.label()).size(theme::fs(11.0)))
+                    .padding([5, 10])
+                    .style(theme::filter_pill_style(self.track_filter == f))
+                    .on_press(Message::SetTrackFilter(f)),
+            );
+        }
+        t_filters = t_filters.push(space::horizontal().width(8));
+        for s in TrackSort::ALL {
+            t_filters = t_filters.push(
+                button(text(s.label()).size(theme::fs(11.0)))
+                    .padding([5, 10])
+                    .style(theme::toggle_pill_style(self.track_sort == s))
+                    .on_press(Message::SetTrackSort(s)),
+            );
+        }
+        let filters_bar = scrollable(t_filters).direction(scrollable::Direction::Horizontal(
+            scrollable::Scrollbar::hidden(),
+        ));
+
         let header = row![
             text(format!("Canciones · {}", self.tracks.len()))
-                .size(if is_mobile { 18 } else { 22 })
+                .size(theme::fs(if is_mobile { 18.0 } else { 22.0 }))
                 .color(theme::TEXT_PRIMARY),
             space::horizontal().width(Length::Fill),
+            button(
+                row![
+                    icon(Icon::Sparkles, 13.0, theme::accent_light()),
+                    text("Descubrir").size(theme::fs(11.0)),
+                ]
+                .spacing(4)
+                .align_y(Alignment::Center),
+            )
+            .padding([5, 10])
+            .style(theme::toggle_pill_style(self.show_discovery))
+            .on_press(Message::ToggleDiscovery),
             text(if shown < self.tracks.len() {
                 format!("{shown} / {}", self.tracks.len())
             } else {
@@ -3799,6 +4697,7 @@ impl AinsucaApp {
             .size(12)
             .color(theme::TEXT_MUTED),
         ]
+        .spacing(8)
         .align_y(Alignment::Center);
 
         let current_path = self.queue.current().map(|t| t.path.as_str());
@@ -3818,7 +4717,7 @@ impl AinsucaApp {
                                 if playing { Icon::Play } else { Icon::Disc },
                                 14.0,
                                 if playing {
-                                    theme::ACCENT_AMBER_LIGHT
+                                    theme::accent_light()
                                 } else {
                                     theme::TEXT_MUTED
                                 }
@@ -3864,6 +4763,10 @@ impl AinsucaApp {
                             .on_press(Message::PlayNextTrack(t.clone()))
                             .into()
                     },
+                    button(icon(Icon::ListPlus, 15.0, theme::TEXT_SECONDARY))
+                        .padding(7)
+                        .style(theme::ghost_icon_button_style)
+                        .on_press(Message::OpenPlaylistPicker(t.clone())),
                     button(icon(Icon::Plus, 15.0, theme::TEXT_SECONDARY))
                         .padding(7)
                         .style(theme::ghost_icon_button_style)
@@ -3890,20 +4793,32 @@ impl AinsucaApp {
             );
         }
 
-        column![
-            header,
+        let mut root = column![header, filters_bar]
+            .spacing(10)
+            .height(Length::Fill);
+        if self.show_discovery {
+            root = root.push(self.view_discovery_panel());
+        }
+        root.push(
             scrollable(list)
                 .on_scroll(Message::TracksScrolled)
                 .style(theme::clean_scrollable_style)
                 .height(Length::Fill),
-        ]
-        .spacing(10)
-        .height(Length::Fill)
+        )
         .into()
     }
 
     fn view_artists(&self, is_mobile: bool) -> Element<'_, Message> {
-        let mut left_list = column![].spacing(3);
+        let mut sort_row = row![].spacing(4);
+        for s in ArtistSort::ALL {
+            sort_row = sort_row.push(
+                button(text(s.label()).size(theme::fs(10.5)))
+                    .padding([4, 8])
+                    .style(theme::toggle_pill_style(self.artist_sort == s))
+                    .on_press(Message::SetArtistSort(s)),
+            );
+        }
+        let mut left_list = column![sort_row].spacing(4);
         for a in &self.artists {
             let active = self.selected_artist.as_deref() == Some(a.artist.as_str());
             left_list = left_list.push(
@@ -3957,7 +4872,7 @@ impl AinsucaApp {
                             if playing { Icon::Play } else { Icon::Tracks },
                             14.0,
                             if playing {
-                                theme::ACCENT_AMBER_LIGHT
+                                theme::accent_light()
                             } else {
                                 theme::TEXT_MUTED
                             }
@@ -4055,10 +4970,20 @@ impl AinsucaApp {
             }
         };
 
+        let mut r_sort = row![].spacing(6).align_y(Alignment::Center);
+        for s in RadioSort::ALL {
+            r_sort = r_sort.push(
+                button(text(s.label()).size(theme::fs(11.0)))
+                    .padding([5, 10])
+                    .style(theme::filter_pill_style(self.radio_sort == s))
+                    .on_press(Message::SetRadioSort(s)),
+            );
+        }
+
         let header = row![
             column![
                 text("Radio en vivo")
-                    .size(if is_mobile { 18 } else { 22 })
+                    .size(theme::fs(if is_mobile { 18.0 } else { 22.0 }))
                     .color(theme::TEXT_PRIMARY),
                 text("Radio Browser API & SomaFM")
                     .size(12)
@@ -4066,6 +4991,7 @@ impl AinsucaApp {
             ]
             .spacing(2),
             space::horizontal().width(Length::Fill),
+            r_sort,
             button(
                 row![
                     icon(Icon::Refresh, 14.0, theme::TEXT_PRIMARY),
@@ -4085,7 +5011,7 @@ impl AinsucaApp {
             container(
                 text("Sintonizando emisoras…")
                     .size(15)
-                    .color(theme::ACCENT_AMBER_LIGHT),
+                    .color(theme::accent_light()),
             )
             .padding(32)
             .into()
@@ -4129,7 +5055,7 @@ impl AinsucaApp {
                                 text(truncate(&st.name, 26))
                                     .size(13)
                                     .color(if playing {
-                                        theme::ACCENT_AMBER_LIGHT
+                                        theme::accent_light()
                                     } else {
                                         theme::TEXT_PRIMARY
                                     }),
@@ -4228,26 +5154,34 @@ impl AinsucaApp {
             let mut list = column![].spacing(4);
             for (i, t) in tracks.iter().enumerate() {
                 list = list.push(
-                    button(
-                        row![
-                            text(format!("{:>2}", i + 1))
-                                .size(12)
-                                .width(26)
-                                .color(theme::TEXT_MUTED),
-                            text(truncate(&t.title, if is_mobile { 24 } else { 52 }))
-                                .size(14)
-                                .width(Length::Fill),
-                            text(t.duration_ms.map(format_ms).unwrap_or_else(|| "MP3".into()))
-                                .size(12)
-                                .color(theme::TEXT_SECONDARY),
-                        ]
-                        .spacing(8)
-                        .align_y(Alignment::Center),
-                    )
-                    .padding([10, 14])
-                    .width(Length::Fill)
-                    .style(theme::row_button_style(false))
-                    .on_press(Message::PlayRemoteTrack(t.clone())),
+                    row![
+                        button(
+                            row![
+                                text(format!("{:>2}", i + 1))
+                                    .size(12)
+                                    .width(26)
+                                    .color(theme::TEXT_MUTED),
+                                text(truncate(&t.title, if is_mobile { 22 } else { 48 }))
+                                    .size(14)
+                                    .width(Length::Fill),
+                                text(t.duration_ms.map(format_ms).unwrap_or_else(|| "MP3".into()))
+                                    .size(12)
+                                    .color(theme::TEXT_SECONDARY),
+                            ]
+                            .spacing(8)
+                            .align_y(Alignment::Center),
+                        )
+                        .padding([10, 12])
+                        .width(Length::Fill)
+                        .style(theme::row_button_style(false))
+                        .on_press(Message::PlayRemoteTrack(t.clone())),
+                        button(icon(Icon::Download, 15.0, theme::TEXT_SECONDARY))
+                            .padding(8)
+                            .style(theme::ghost_icon_button_style)
+                            .on_press(Message::OpenDownloadModal(t.clone())),
+                    ]
+                    .spacing(4)
+                    .align_y(Alignment::Center),
                 );
             }
             return scrollable(column![back, hero, list].spacing(12))
@@ -4402,17 +5336,35 @@ impl AinsucaApp {
                 _ => 188.0,
             };
             let mut grid = column![].spacing(12);
-            for chunk in self.streaming_items.chunks(cols) {
+            let filtered_items: Vec<&StreamingItem> = self
+                .streaming_items
+                .iter()
+                .filter(|it| match self.stream_filter {
+                    StreamFilter::All => true,
+                    StreamFilter::Albums => it.kind == StreamingKind::Album,
+                    StreamFilter::Tracks => it.kind == StreamingKind::Track,
+                })
+                .collect();
+            for chunk in filtered_items.chunks(cols) {
                 let mut r = row![].spacing(12);
                 for it in chunk {
                     let key = format!("str:{}", it.id);
                     let badge_color = match it.kind {
                         StreamingKind::Album => theme::ACCENT_EMERALD,
-                        StreamingKind::Track => theme::ACCENT_AMBER,
+                        StreamingKind::Track => theme::accent(),
                     };
                     let badge_txt = match it.kind {
                         StreamingKind::Album => "ÁLBUM",
                         StreamingKind::Track => "CANCIÓN",
+                    };
+                    let dl_btn: Element<'_, Message> = if it.stream_url.is_some() {
+                        button(icon(Icon::Download, 14.0, theme::TEXT_SECONDARY))
+                            .padding(5)
+                            .style(theme::ghost_icon_button_style)
+                            .on_press(Message::OpenDownloadModal((*it).clone()))
+                            .into()
+                    } else {
+                        space::horizontal().width(0).into()
                     };
                     let card = button(
                         column![
@@ -4425,10 +5377,10 @@ impl AinsucaApp {
                             .width(Length::Fill)
                             .center_x(Length::Fill),
                             text(truncate(&it.title, 22))
-                                .size(13)
+                                .size(theme::fs(13.0))
                                 .color(theme::TEXT_PRIMARY),
                             text(truncate(&it.artist, 22))
-                                .size(11)
+                                .size(theme::fs(11.0))
                                 .color(theme::TEXT_SECONDARY),
                             row![
                                 container(text(badge_txt).size(9).color(badge_color))
@@ -4437,10 +5389,12 @@ impl AinsucaApp {
                                 text(
                                     it.duration_ms
                                         .map(format_ms)
-                                        .unwrap_or_else(|| truncate(&it.meta, 16))
+                                        .unwrap_or_else(|| truncate(&it.meta, 14))
                                 )
                                 .size(10)
-                                .color(theme::TEXT_MUTED),
+                                .color(theme::TEXT_MUTED)
+                                .width(Length::Fill),
+                                dl_btn,
                             ]
                             .spacing(6)
                             .align_y(Alignment::Center),
@@ -4450,7 +5404,7 @@ impl AinsucaApp {
                     .padding(10)
                     .width(Length::FillPortion(1))
                     .style(theme::media_card_button_style)
-                    .on_press(Message::OpenStreamingItem(it.clone()));
+                    .on_press(Message::OpenStreamingItem((*it).clone()));
                     r = r.push(card);
                 }
                 for _ in chunk.len()..cols {
@@ -4458,133 +5412,48 @@ impl AinsucaApp {
                 }
                 grid = grid.push(r);
             }
-            scrollable(grid)
-                .style(theme::clean_scrollable_style)
-                .height(Length::Fill)
-                .into()
+            let mut s_filters = row![].spacing(6).align_y(Alignment::Center);
+            for f in StreamFilter::ALL {
+                s_filters = s_filters.push(
+                    button(text(f.label()).size(theme::fs(11.0)))
+                        .padding([4, 9])
+                        .style(theme::filter_pill_style(self.stream_filter == f))
+                        .on_press(Message::SetStreamFilter(f)),
+                );
+            }
+            s_filters = s_filters.push(space::horizontal().width(6));
+            for s in StreamSort::ALL {
+                s_filters = s_filters.push(
+                    button(text(s.label()).size(theme::fs(11.0)))
+                        .padding([4, 9])
+                        .style(theme::toggle_pill_style(self.stream_sort == s))
+                        .on_press(Message::SetStreamSort(s)),
+                );
+            }
+            if self.active_downloads > 0 {
+                s_filters = s_filters.push(
+                    text(format!("Descargando ({})", self.active_downloads))
+                        .size(11)
+                        .color(theme::accent_light()),
+                );
+            }
+            column![
+                scrollable(s_filters).direction(scrollable::Direction::Horizontal(
+                    scrollable::Scrollbar::hidden(),
+                )),
+                scrollable(grid)
+                    .style(theme::clean_scrollable_style)
+                    .height(Length::Fill),
+            ]
+            .spacing(8)
+            .height(Length::Fill)
+            .into()
         };
 
         column![header, source_row, sub_filters, body]
             .spacing(10)
             .height(Length::Fill)
             .into()
-    }
-
-    fn view_queue(&self) -> Element<'_, Message> {
-        let header = row![
-            text(format!("Cola ({})", self.queue.len()))
-                .size(22)
-                .color(theme::TEXT_PRIMARY),
-            space::horizontal().width(Length::Fill),
-            button(
-                row![
-                    icon(Icon::Undo, 14.0, theme::TEXT_SECONDARY),
-                    text("Deshacer").size(12)
-                ]
-                .spacing(5)
-                .align_y(Alignment::Center)
-            )
-            .padding([7, 12])
-            .style(theme::toggle_pill_style(false))
-            .on_press(Message::UndoQueue),
-            button(
-                row![
-                    icon(Icon::Redo, 14.0, theme::TEXT_SECONDARY),
-                    text("Rehacer").size(12)
-                ]
-                .spacing(5)
-                .align_y(Alignment::Center)
-            )
-            .padding([7, 12])
-            .style(theme::toggle_pill_style(false))
-            .on_press(Message::RedoQueue),
-            button(
-                row![
-                    icon(Icon::Trash, 14.0, theme::ACCENT_CORAL),
-                    text("Vaciar").size(12)
-                ]
-                .spacing(5)
-                .align_y(Alignment::Center)
-            )
-            .padding([7, 12])
-            .style(theme::toggle_pill_style(false))
-            .on_press(Message::ClearQueue),
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center);
-
-        let ordered = self.queue.ordered_items();
-        if ordered.is_empty() {
-            return column![
-                header,
-                container(
-                    text("La cola está vacía. Elige un álbum o una canción para empezar.")
-                        .size(15)
-                        .color(theme::TEXT_MUTED)
-                )
-                .padding(40)
-            ]
-            .spacing(12)
-            .into();
-        }
-
-        let current_path = self.queue.current().map(|t| t.path.as_str());
-        let mut list = column![].spacing(4);
-        for (i, t) in ordered.iter().enumerate() {
-            let playing = current_path == Some(t.path.as_str());
-            list = list.push(
-                row![
-                    button(
-                        row![
-                            text(format!("{:>2}", i + 1))
-                                .size(12)
-                                .width(28)
-                                .color(if playing {
-                                    theme::ACCENT_AMBER_LIGHT
-                                } else {
-                                    theme::TEXT_MUTED
-                                }),
-                            text(format!("{} — {}", t.artist, t.title))
-                                .size(13)
-                                .width(Length::Fill),
-                            text(format_ms(t.duration_ms))
-                                .size(12)
-                                .color(theme::TEXT_SECONDARY),
-                        ]
-                        .spacing(8)
-                        .align_y(Alignment::Center),
-                    )
-                    .padding([8, 12])
-                    .width(Length::Fill)
-                    .style(theme::row_button_style(playing))
-                    .on_press(Message::JumpQueue(i)),
-                    button(icon(Icon::ArrowUp, 14.0, theme::TEXT_SECONDARY))
-                        .padding(6)
-                        .style(theme::ghost_icon_button_style)
-                        .on_press(Message::MoveQueueUp(i)),
-                    button(icon(Icon::ArrowDown, 14.0, theme::TEXT_SECONDARY))
-                        .padding(6)
-                        .style(theme::ghost_icon_button_style)
-                        .on_press(Message::MoveQueueDown(i)),
-                    button(icon(Icon::Close, 14.0, theme::TEXT_MUTED))
-                        .padding(6)
-                        .style(theme::ghost_icon_button_style)
-                        .on_press(Message::RemoveQueue(i)),
-                ]
-                .spacing(4)
-                .align_y(Alignment::Center),
-            );
-        }
-
-        column![
-            header,
-            scrollable(list)
-                .style(theme::clean_scrollable_style)
-                .height(Length::Fill),
-        ]
-        .spacing(12)
-        .height(Length::Fill)
-        .into()
     }
 
     fn view_eq(&self, is_mobile: bool) -> Element<'_, Message> {
@@ -4614,7 +5483,7 @@ impl AinsucaApp {
                                 space::horizontal().width(Length::Fill),
                                 text(format!("{g:+.1} dB"))
                                     .size(11)
-                                    .color(theme::ACCENT_AMBER_LIGHT),
+                                    .color(theme::accent_light()),
                             ],
                             slider(-12.0..=12.0, g, move |v| Message::EqBandChanged(i, v))
                                 .step(0.5_f32)
@@ -4699,7 +5568,7 @@ impl AinsucaApp {
         let header = row![
             column![
                 row![
-                    icon(Icon::Duplicates, 20.0, theme::ACCENT_AMBER_LIGHT),
+                    icon(Icon::Duplicates, 20.0, theme::accent_light()),
                     text("Duplicados detectados (solo lectura)")
                         .size(20)
                         .color(theme::TEXT_PRIMARY),
@@ -4714,7 +5583,7 @@ impl AinsucaApp {
                     mb / 1024.0
                 ))
                 .size(12)
-                .color(theme::ACCENT_AMBER_LIGHT),
+                .color(theme::accent_light()),
             ]
             .spacing(3),
             space::horizontal().width(Length::Fill),
@@ -4744,7 +5613,7 @@ impl AinsucaApp {
                     g.reclaimable_bytes as f64 / 1_048_576.0
                 ))
                 .size(12)
-                .color(theme::ACCENT_AMBER_LIGHT),
+                .color(theme::accent_light()),
             ]]
             .spacing(6);
 
@@ -4819,7 +5688,7 @@ impl AinsucaApp {
             column![
                 row![
                     stat_card("Canciones", self.stats.total_tracks.to_string(), theme::TEXT_PRIMARY),
-                    stat_card("Álbumes", self.stats.total_albums.to_string(), theme::ACCENT_AMBER_LIGHT),
+                    stat_card("Álbumes", self.stats.total_albums.to_string(), theme::accent_light()),
                 ]
                 .spacing(10),
                 row![
@@ -4833,13 +5702,13 @@ impl AinsucaApp {
         } else {
             row![
                 stat_card("Canciones", self.stats.total_tracks.to_string(), theme::TEXT_PRIMARY),
-                stat_card("Álbumes", self.stats.total_albums.to_string(), theme::ACCENT_AMBER_LIGHT),
+                stat_card("Álbumes", self.stats.total_albums.to_string(), theme::accent_light()),
                 stat_card("Tamaño", format!("{gb:.2} GiB"), theme::TEXT_PRIMARY),
                 stat_card("Moodbars", self.stats.with_moodbar.to_string(), theme::ACCENT_EMERALD),
                 stat_card(
                     "ReplayGain",
                     format!("{}/{}", self.stats.with_replaygain, self.stats.total_tracks),
-                    theme::ACCENT_AMBER,
+                    theme::accent(),
                 ),
             ]
             .spacing(12)
@@ -4939,13 +5808,14 @@ impl AinsucaApp {
         scrollable(
             column![
                 text("Biblioteca y ajustes")
-                    .size(22)
+                    .size(theme::fs(22.0))
                     .color(theme::TEXT_PRIMARY),
                 kpis,
+                self.view_appearance_settings(is_mobile),
                 scan_card,
                 rg_card,
                 text(format!("Estado: {}", self.toast))
-                    .size(12)
+                    .size(theme::fs(12.0))
                     .color(theme::TEXT_SECONDARY),
             ]
             .spacing(14),
@@ -4959,8 +5829,8 @@ impl AinsucaApp {
         let is_playing = self.snap.state == PlaybackState::Playing;
         let (title, sub, cover_key, fallback) = if let Some(meta) = &self.now_playing {
             (
-                truncate(&meta.title, 22),
-                truncate(&meta.artist, 24),
+                truncate(&meta.title, 20),
+                truncate(&meta.artist, 22),
                 meta.cover_key.as_deref(),
                 meta.cover_fallback.clone(),
             )
@@ -4968,48 +5838,69 @@ impl AinsucaApp {
             ("Ainsuca listo".into(), "Toca para explorar".into(), None, "A".into())
         };
 
+        let dur_ms = self.snap.duration_ms.unwrap_or(0);
+        let progress = if dur_ms > 0 {
+            self.snap.position_ms as f32 / dur_ms as f32
+        } else {
+            0.0
+        };
+        let seek_bar = canvas(MoodbarSeekBar {
+            mood: self.current_mood.as_ref(),
+            progress,
+            is_live: self.snap.is_live,
+            pulse_phase: self.pulse_phase,
+            playing: is_playing,
+            on_seek: Box::new(Message::SeekRatio),
+        })
+        .width(Length::Fill)
+        .height(14);
+
         let left_btn = button(
             row![
-                self.cover_element(cover_key, &fallback, 44.0, 10.0),
+                self.cover_element(cover_key, &fallback, 40.0, 9.0),
                 column![
-                    text(title).size(13).color(theme::TEXT_PRIMARY),
-                    text(sub).size(11).color(theme::TEXT_SECONDARY),
+                    text(title).size(theme::fs(12.5)).color(theme::TEXT_PRIMARY),
+                    text(sub).size(theme::fs(10.5)).color(theme::TEXT_SECONDARY),
                 ]
                 .spacing(1)
                 .width(Length::Fill),
             ]
-            .spacing(10)
+            .spacing(8)
             .align_y(Alignment::Center),
         )
-        .padding(4)
+        .padding(3)
         .width(Length::Fill)
         .style(theme::ghost_icon_button_style)
         .on_press(Message::OpenNowPlaying);
 
-        container(
-            row![
-                left_btn,
-                button(icon(
-                    if is_playing { Icon::Pause } else { Icon::Play },
-                    16.0,
-                    theme::INK_ON_LIGHT
-                ))
-                .width(36)
-                .height(36)
-                .style(theme::play_circle_style)
-                .on_press(Message::TogglePlayPause),
-                button(icon(Icon::Next, 16.0, theme::TEXT_PRIMARY))
-                    .padding(6)
-                    .style(theme::ghost_icon_button_style)
-                    .on_press(Message::NextTrack),
-            ]
-            .spacing(6)
-            .align_y(Alignment::Center),
-        )
-        .width(Length::Fill)
-        .padding([6, 10])
-        .style(theme::floating_player_style)
-        .into()
+        let controls = row![
+            left_btn,
+            button(icon(Icon::Prev, 15.0, theme::TEXT_PRIMARY))
+                .padding(5)
+                .style(theme::ghost_icon_button_style)
+                .on_press(Message::PrevTrack),
+            button(icon(
+                if is_playing { Icon::Pause } else { Icon::Play },
+                15.0,
+                theme::INK_ON_LIGHT
+            ))
+            .width(34)
+            .height(34)
+            .style(theme::play_circle_style)
+            .on_press(Message::TogglePlayPause),
+            button(icon(Icon::Next, 15.0, theme::TEXT_PRIMARY))
+                .padding(5)
+                .style(theme::ghost_icon_button_style)
+                .on_press(Message::NextTrack),
+        ]
+        .spacing(4)
+        .align_y(Alignment::Center);
+
+        container(column![seek_bar, controls].spacing(4))
+            .width(Length::Fill)
+            .padding([5, 8])
+            .style(theme::floating_player_style)
+            .into()
     }
 
     fn view_floating_player(&self) -> Element<'_, Message> {
@@ -5019,7 +5910,7 @@ impl AinsucaApp {
             } else if meta.is_remote {
                 theme::ACCENT_EMERALD
             } else {
-                theme::ACCENT_AMBER_LIGHT
+                theme::accent_light()
             };
             row![
                 self.cover_element(meta.cover_key.as_deref(), &meta.cover_fallback, 58.0, 12.0),
@@ -5078,7 +5969,7 @@ impl AinsucaApp {
                 Icon::Shuffle,
                 16.0,
                 if shuffle_active {
-                    theme::ACCENT_AMBER_LIGHT
+                    theme::accent_light()
                 } else {
                     theme::TEXT_SECONDARY
                 }
@@ -5107,7 +5998,7 @@ impl AinsucaApp {
                 repeat_icon,
                 16.0,
                 if repeat_active {
-                    theme::ACCENT_AMBER_LIGHT
+                    theme::accent_light()
                 } else {
                     theme::TEXT_SECONDARY
                 }
@@ -5173,7 +6064,7 @@ impl AinsucaApp {
                 Icon::Lyrics,
                 16.0,
                 if self.page == Page::NowPlaying && self.stage_mode == StageMode::Lyrics {
-                    theme::ACCENT_AMBER_LIGHT
+                    theme::accent_light()
                 } else {
                     theme::TEXT_SECONDARY
                 }
@@ -5185,7 +6076,7 @@ impl AinsucaApp {
                 Icon::Expand,
                 16.0,
                 if self.page == Page::NowPlaying {
-                    theme::ACCENT_AMBER_LIGHT
+                    theme::accent_light()
                 } else {
                     theme::TEXT_SECONDARY
                 }
@@ -5197,7 +6088,7 @@ impl AinsucaApp {
                 Icon::Eq,
                 16.0,
                 if self.page == Page::Eq {
-                    theme::ACCENT_AMBER_LIGHT
+                    theme::accent_light()
                 } else {
                     theme::TEXT_SECONDARY
                 }

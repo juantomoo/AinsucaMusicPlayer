@@ -1,4 +1,6 @@
-use std::io::Read;
+use std::fs;
+use std::io::{self, Read};
+use std::path::Path;
 use std::time::Duration;
 
 use thiserror::Error;
@@ -78,6 +80,69 @@ pub fn download_bytes(url: &str, max_bytes: usize) -> Result<Vec<u8>> {
         .read_to_end(&mut buf)
         .map_err(|e| OnlineError::Http(e.to_string()))?;
     Ok(buf)
+}
+
+/// Descarga un stream/archivo de audio a disco usando `.part` temporal y renombrado atómico.
+/// Respeta `Referer` y `User-Agent` (indispensable para fuentes como MusicMP3 y HearThis.at).
+pub fn download_file_with_headers(
+    url: &str,
+    dest_path: &Path,
+    referer: Option<&str>,
+    user_agent: Option<&str>,
+    max_bytes: u64,
+) -> Result<u64> {
+    if let Some(parent) = dest_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|e| OnlineError::Http(e.to_string()))?;
+    }
+    let tls = TlsConfig::builder()
+        .provider(TlsProvider::NativeTls)
+        .root_certs(RootCerts::PlatformVerifier)
+        .build();
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .tls_config(tls)
+        .timeout_global(Some(Duration::from_secs(180)))
+        .timeout_connect(Some(Duration::from_secs(10)))
+        .user_agent(user_agent.unwrap_or(USER_AGENT))
+        .http_status_as_error(true)
+        .build()
+        .into();
+
+    let mut req = agent.get(url);
+    if let Some(r) = referer {
+        req = req.header("Referer", r);
+    }
+    let resp = req.call().map_err(|e| OnlineError::Http(e.to_string()))?;
+
+    let part_path = dest_path.with_extension(format!(
+        "{}.part",
+        dest_path
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("mp3")
+    ));
+    let mut file = fs::File::create(&part_path).map_err(|e| OnlineError::Http(e.to_string()))?;
+    let mut limited = resp.into_body().into_reader().take(max_bytes);
+    let written = match io::copy(&mut limited, &mut file) {
+        Ok(n) => n,
+        Err(e) => {
+            let _ = fs::remove_file(&part_path);
+            return Err(OnlineError::Http(e.to_string()));
+        }
+    };
+    if written < 1024 {
+        let _ = fs::remove_file(&part_path);
+        return Err(OnlineError::Http(
+            "el archivo descargado es demasiado pequeño o inválido".into(),
+        ));
+    }
+    drop(file);
+    fs::rename(&part_path, dest_path).map_err(|e| {
+        let _ = fs::remove_file(&part_path);
+        OnlineError::Http(e.to_string())
+    })?;
+    Ok(written)
 }
 
 /// Codificación RFC-3986 mínima para query params.

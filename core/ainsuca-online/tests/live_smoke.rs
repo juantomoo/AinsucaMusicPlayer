@@ -1,8 +1,8 @@
 use ainsuca_online::{
     ArchiveCategory, AudiusGenre, MusicMp3Category, RadioCategory, fetch_archive_albums,
-    fetch_audius_tracks, fetch_hearthis_tracks, fetch_lrclib_candidates, fetch_lrclib_lyrics,
-    fetch_musicmp3_album_tracks, fetch_musicmp3_catalog, fetch_radio_browser,
-    fetch_rich_media_info, fetch_somafm_channels,
+    fetch_audius_tracks, fetch_discovery_suggestions, fetch_hearthis_tracks,
+    fetch_lrclib_candidates, fetch_lrclib_lyrics, fetch_musicmp3_album_tracks,
+    fetch_musicmp3_catalog, fetch_radio_browser, fetch_rich_media_info, fetch_somafm_channels,
 };
 
 #[test]
@@ -77,4 +77,15 @@ fn live_https_endpoints_all_succeed() {
     );
     assert!(info.artist_image_url.is_some());
     assert!(info.artist_bio.is_some());
+
+    let disc = fetch_discovery_suggestions(&["Gnarls Barkley".to_string()]);
+    println!(
+        "Discovery: seed={} artists={} albums={} tracks={}",
+        disc.seed_label,
+        disc.artists.len(),
+        disc.albums.len(),
+        disc.tracks.len()
+    );
+    assert!(!disc.artists.is_empty());
+    assert!(!disc.tracks.is_empty());
 }

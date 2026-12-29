@@ -90,6 +90,11 @@ CREATE TABLE IF NOT EXISTS saved_lyrics (
     offset_ms  INTEGER NOT NULL DEFAULT 0,
     source     TEXT    NOT NULL DEFAULT 'user'
 );
+
+CREATE TABLE IF NOT EXISTS app_settings (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
 "#;
 
 const TRACK_COLUMNS: &str = "id, path, title, artist, album, album_artist, genre, year, \
@@ -371,6 +376,37 @@ impl LibraryDb {
         Ok(())
     }
 
+    pub fn get_setting(&self, key: &str) -> Result<Option<String>> {
+        self.conn
+            .query_row(
+                "SELECT value FROM app_settings WHERE key = ?1",
+                params![key],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub fn set_setting(&self, key: &str, value: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO app_settings (key, value) VALUES (?1, ?2) \
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_all_settings(&self) -> Result<HashMap<String, String>> {
+        let mut stmt = self.conn.prepare("SELECT key, value FROM app_settings")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        let mut map = HashMap::new();
+        for row in rows {
+            let (k, v) = row?;
+            map.insert(k, v);
+        }
+        Ok(map)
+    }
+
     pub fn increment_play_count(&self, track_id: i64) -> Result<()> {
         self.conn.execute(
             "UPDATE tracks SET play_count = play_count + 1 WHERE id = ?1",
@@ -566,6 +602,19 @@ impl LibraryDb {
         Ok(self.conn.last_insert_rowid())
     }
 
+    pub fn rename_playlist(&self, playlist_id: i64, new_name: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE playlists SET name = ?1 WHERE id = ?2",
+            params![new_name, playlist_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_playlist(&self, playlist_id: i64) -> Result<()> {
+        self.conn.execute("DELETE FROM playlists WHERE id = ?1", params![playlist_id])?;
+        Ok(())
+    }
+
     pub fn add_track_to_playlist(&self, playlist_id: i64, track_id: i64) -> Result<()> {
         let next_pos: i64 = self.conn.query_row(
             "SELECT COALESCE(MAX(position) + 1, 0) FROM playlist_tracks WHERE playlist_id = ?1",
@@ -577,6 +626,94 @@ impl LibraryDb {
             params![playlist_id, next_pos, track_id],
         )?;
         Ok(())
+    }
+
+    pub fn add_tracks_to_playlist(&mut self, playlist_id: i64, track_ids: &[i64]) -> Result<usize> {
+        let tx = self.conn.transaction()?;
+        let mut next_pos: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(position) + 1, 0) FROM playlist_tracks WHERE playlist_id = ?1",
+            params![playlist_id],
+            |r| r.get(0),
+        )?;
+        let mut added = 0usize;
+        {
+            let mut stmt = tx.prepare_cached(
+                "INSERT INTO playlist_tracks (playlist_id, position, track_id) VALUES (?1, ?2, ?3)",
+            )?;
+            for &tid in track_ids {
+                stmt.execute(params![playlist_id, next_pos, tid])?;
+                next_pos += 1;
+                added += 1;
+            }
+        }
+        tx.commit()?;
+        Ok(added)
+    }
+
+    pub fn replace_playlist_tracks(&mut self, playlist_id: i64, track_ids: &[i64]) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "DELETE FROM playlist_tracks WHERE playlist_id = ?1",
+            params![playlist_id],
+        )?;
+        {
+            let mut stmt = tx.prepare_cached(
+                "INSERT INTO playlist_tracks (playlist_id, position, track_id) VALUES (?1, ?2, ?3)",
+            )?;
+            for (i, &tid) in track_ids.iter().enumerate() {
+                stmt.execute(params![playlist_id, i as i64, tid])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn get_playlist_tracks(&self, playlist_id: i64) -> Result<Vec<Track>> {
+        let cols = TRACK_COLUMNS
+            .split(", ")
+            .map(|c| format!("t.{c}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!(
+            "SELECT {cols} FROM playlist_tracks pt \
+             JOIN tracks t ON t.id = pt.track_id \
+             WHERE pt.playlist_id = ?1 \
+             ORDER BY pt.position ASC"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(params![playlist_id], row_to_track)?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into)
+    }
+
+    pub fn remove_track_from_playlist(&mut self, playlist_id: i64, position: usize) -> Result<()> {
+        let ids: Vec<i64> = self
+            .get_playlist_tracks(playlist_id)?
+            .into_iter()
+            .enumerate()
+            .filter(|(i, _)| *i != position)
+            .map(|(_, t)| t.id)
+            .collect();
+        self.replace_playlist_tracks(playlist_id, &ids)
+    }
+
+    pub fn move_track_in_playlist(
+        &mut self,
+        playlist_id: i64,
+        from_pos: usize,
+        to_pos: usize,
+    ) -> Result<()> {
+        let mut ids: Vec<i64> = self
+            .get_playlist_tracks(playlist_id)?
+            .into_iter()
+            .map(|t| t.id)
+            .collect();
+        if from_pos >= ids.len() || to_pos >= ids.len() || from_pos == to_pos {
+            return Ok(());
+        }
+        let item = ids.remove(from_pos);
+        ids.insert(to_pos, item);
+        self.replace_playlist_tracks(playlist_id, &ids)
     }
 
     pub fn list_playlists(&self) -> Result<Vec<Playlist>> {
@@ -713,5 +850,26 @@ mod tests {
         db.add_track_to_playlist(pid, found[0].id).unwrap();
         let pls = db.list_playlists().unwrap();
         assert_eq!(pls[0].track_count, 1);
+
+        db.rename_playlist(pid, "Joyas").unwrap();
+        assert_eq!(db.list_playlists().unwrap()[0].name, "Joyas");
+
+        let t2 = sample_track("/d.flac", "Segunda", "Artista", "Álbum");
+        db.upsert_tracks(&[t2]).unwrap();
+        let s2 = db.get_track_by_path("/d.flac").unwrap().unwrap();
+        db.add_track_to_playlist(pid, s2.id).unwrap();
+        assert_eq!(db.get_playlist_tracks(pid).unwrap().len(), 2);
+
+        db.move_track_in_playlist(pid, 1, 0).unwrap();
+        assert_eq!(db.get_playlist_tracks(pid).unwrap()[0].title, "Segunda");
+
+        db.remove_track_from_playlist(pid, 0).unwrap();
+        assert_eq!(db.get_playlist_tracks(pid).unwrap().len(), 1);
+
+        db.set_setting("theme", "oled").unwrap();
+        assert_eq!(db.get_setting("theme").unwrap().as_deref(), Some("oled"));
+
+        db.delete_playlist(pid).unwrap();
+        assert!(db.list_playlists().unwrap().is_empty());
     }
 }
