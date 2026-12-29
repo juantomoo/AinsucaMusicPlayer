@@ -1,0 +1,13 @@
+[package]
+name = "ainsuca-library"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+
+[dependencies]
+lofty.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+walkdir.workspace = true

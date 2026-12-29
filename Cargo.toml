@@ -1,0 +1,52 @@
+[workspace]
+resolver = "3"
+members = [
+    "core/ainsuca-library",
+    "core/ainsuca-audio",
+    "core/ainsuca-queue",
+    "apps/ainsuca-cli",
+]
+
+[workspace.package]
+version = "0.1.0-alpha.0"
+edition = "2024"
+rust-version = "1.89"
+authors = ["Juan Manuel Gómez García"]
+# Licencia: por definir antes de la primera publicación pública.
+
+[workspace.dependencies]
+ainsuca-library = { path = "core/ainsuca-library" }
+ainsuca-audio = { path = "core/ainsuca-audio" }
+ainsuca-queue = { path = "core/ainsuca-queue" }
+
+anyhow = "1.0"
+clap = { version = "4.6", features = ["derive"] }
+ebur128 = "0.1"
+lofty = "0.26"
+rusqlite = { version = "0.44", features = ["bundled"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+symphonia = { version = "0.6", default-features = false, features = [
+    "aac",
+    "aiff",
+    "alac",
+    "flac",
+    "id3v1",
+    "id3v2",
+    "isomp4",
+    "mkv",
+    "mp1",
+    "mp2",
+    "mp3",
+    "ogg",
+    "pcm",
+    "vorbis",
+    "wav",
+] }
+thiserror = "2.0"
+walkdir = "3.1"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

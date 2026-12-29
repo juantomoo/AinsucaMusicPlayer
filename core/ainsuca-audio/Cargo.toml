@@ -1,0 +1,11 @@
+[package]
+name = "ainsuca-audio"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+
+[dependencies]
+ebur128.workspace = true
+symphonia.workspace = true
+thiserror.workspace = true

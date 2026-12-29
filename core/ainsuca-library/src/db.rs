@@ -1,0 +1,496 @@
+use std::collections::HashMap;
+use std::fs;
+use std::path::Path;
+
+use rusqlite::{Connection, OptionalExtension, Row, params};
+
+use crate::error::{LibraryError, Result};
+use crate::model::{FormatCount, LibraryStats, Playlist, Track, TrackInput};
+
+const SCHEMA_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS tracks (
+    id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+    path               TEXT    NOT NULL UNIQUE,
+    title              TEXT    NOT NULL,
+    artist             TEXT    NOT NULL,
+    album              TEXT    NOT NULL,
+    album_artist       TEXT,
+    genre              TEXT,
+    year               INTEGER,
+    track_number       INTEGER,
+    disc_number        INTEGER,
+    duration_ms        INTEGER NOT NULL DEFAULT 0,
+    bitrate_kbps       INTEGER,
+    sample_rate_hz     INTEGER,
+    channels           INTEGER,
+    format             TEXT    NOT NULL,
+    file_size          INTEGER NOT NULL,
+    mtime_secs         INTEGER NOT NULL,
+    cover_path         TEXT,
+    has_embedded_cover INTEGER NOT NULL DEFAULT 0,
+    mood_path          TEXT,
+    rg_track_gain_db   REAL,
+    rg_track_peak      REAL,
+    rg_album_gain_db   REAL,
+    rg_album_peak      REAL,
+    play_count         INTEGER NOT NULL DEFAULT 0,
+    rating             INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE INDEX IF NOT EXISTS idx_tracks_artist ON tracks(artist);
+CREATE INDEX IF NOT EXISTS idx_tracks_album  ON tracks(album);
+CREATE INDEX IF NOT EXISTS idx_tracks_format ON tracks(format);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS tracks_fts USING fts5(
+    title,
+    artist,
+    album,
+    genre,
+    path,
+    content='tracks',
+    content_rowid='id',
+    tokenize='unicode61 remove_diacritics 2'
+);
+
+CREATE TRIGGER IF NOT EXISTS tracks_ai AFTER INSERT ON tracks BEGIN
+    INSERT INTO tracks_fts(rowid, title, artist, album, genre, path)
+    VALUES (new.id, new.title, new.artist, new.album, COALESCE(new.genre, ''), new.path);
+END;
+
+CREATE TRIGGER IF NOT EXISTS tracks_ad AFTER DELETE ON tracks BEGIN
+    INSERT INTO tracks_fts(tracks_fts, rowid, title, artist, album, genre, path)
+    VALUES ('delete', old.id, old.title, old.artist, old.album, COALESCE(old.genre, ''), old.path);
+END;
+
+CREATE TRIGGER IF NOT EXISTS tracks_au AFTER UPDATE ON tracks BEGIN
+    INSERT INTO tracks_fts(tracks_fts, rowid, title, artist, album, genre, path)
+    VALUES ('delete', old.id, old.title, old.artist, old.album, COALESCE(old.genre, ''), old.path);
+    INSERT INTO tracks_fts(rowid, title, artist, album, genre, path)
+    VALUES (new.id, new.title, new.artist, new.album, COALESCE(new.genre, ''), new.path);
+END;
+
+CREATE TABLE IF NOT EXISTS playlists (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    name        TEXT    NOT NULL UNIQUE,
+    description TEXT
+);
+
+CREATE TABLE IF NOT EXISTS playlist_tracks (
+    playlist_id INTEGER NOT NULL,
+    position    INTEGER NOT NULL,
+    track_id    INTEGER NOT NULL,
+    PRIMARY KEY (playlist_id, position),
+    FOREIGN KEY (playlist_id) REFERENCES playlists(id) ON DELETE CASCADE,
+    FOREIGN KEY (track_id)    REFERENCES tracks(id)    ON DELETE CASCADE
+);
+"#;
+
+const TRACK_COLUMNS: &str = "id, path, title, artist, album, album_artist, genre, year, \
+    track_number, disc_number, duration_ms, bitrate_kbps, sample_rate_hz, channels, format, \
+    file_size, mtime_secs, cover_path, has_embedded_cover, mood_path, rg_track_gain_db, \
+    rg_track_peak, rg_album_gain_db, rg_album_peak, play_count, rating";
+
+pub struct LibraryDb {
+    conn: Connection,
+}
+
+impl LibraryDb {
+    pub fn open(path: &Path) -> Result<Self> {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent).map_err(|source| LibraryError::Io {
+                path: parent.to_path_buf(),
+                source,
+            })?;
+        }
+        let conn = Connection::open(path)?;
+        Self::init(conn)
+    }
+
+    pub fn open_in_memory() -> Result<Self> {
+        let conn = Connection::open_in_memory()?;
+        Self::init(conn)
+    }
+
+    fn init(conn: Connection) -> Result<Self> {
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
+        conn.execute_batch(SCHEMA_SQL)?;
+        Ok(Self { conn })
+    }
+
+    pub fn existing_fingerprints(&self) -> Result<HashMap<String, (u64, i64)>> {
+        let mut stmt = self.conn.prepare("SELECT path, file_size, mtime_secs FROM tracks")?;
+        let rows = stmt.query_map([], |row| {
+            let path: String = row.get(0)?;
+            let size: i64 = row.get(1)?;
+            let mtime: i64 = row.get(2)?;
+            Ok((path, (size.max(0) as u64, mtime)))
+        })?;
+        let mut map = HashMap::new();
+        for row in rows {
+            let (p, fp) = row?;
+            map.insert(p, fp);
+        }
+        Ok(map)
+    }
+
+    pub fn upsert_tracks(&mut self, tracks: &[TrackInput]) -> Result<usize> {
+        let tx = self.conn.transaction()?;
+        {
+            let mut stmt = tx.prepare_cached(
+                "INSERT INTO tracks (
+                    path, title, artist, album, album_artist, genre, year,
+                    track_number, disc_number, duration_ms, bitrate_kbps,
+                    sample_rate_hz, channels, format, file_size, mtime_secs,
+                    cover_path, has_embedded_cover, mood_path, rg_track_gain_db,
+                    rg_track_peak, rg_album_gain_db, rg_album_peak
+                ) VALUES (
+                    ?1, ?2, ?3, ?4, ?5, ?6, ?7,
+                    ?8, ?9, ?10, ?11,
+                    ?12, ?13, ?14, ?15, ?16,
+                    ?17, ?18, ?19, ?20,
+                    ?21, ?22, ?23
+                )
+                ON CONFLICT(path) DO UPDATE SET
+                    title = excluded.title,
+                    artist = excluded.artist,
+                    album = excluded.album,
+                    album_artist = excluded.album_artist,
+                    genre = excluded.genre,
+                    year = excluded.year,
+                    track_number = excluded.track_number,
+                    disc_number = excluded.disc_number,
+                    duration_ms = excluded.duration_ms,
+                    bitrate_kbps = excluded.bitrate_kbps,
+                    sample_rate_hz = excluded.sample_rate_hz,
+                    channels = excluded.channels,
+                    format = excluded.format,
+                    file_size = excluded.file_size,
+                    mtime_secs = excluded.mtime_secs,
+                    cover_path = excluded.cover_path,
+                    has_embedded_cover = excluded.has_embedded_cover,
+                    mood_path = excluded.mood_path,
+                    rg_track_gain_db = excluded.rg_track_gain_db,
+                    rg_track_peak = excluded.rg_track_peak,
+                    rg_album_gain_db = excluded.rg_album_gain_db,
+                    rg_album_peak = excluded.rg_album_peak",
+            )?;
+            for t in tracks {
+                stmt.execute(params![
+                    t.path,
+                    t.title,
+                    t.artist,
+                    t.album,
+                    t.album_artist,
+                    t.genre,
+                    t.year,
+                    t.track_number,
+                    t.disc_number,
+                    t.duration_ms as i64,
+                    t.bitrate_kbps,
+                    t.sample_rate_hz,
+                    t.channels,
+                    t.format,
+                    t.file_size as i64,
+                    t.mtime_secs,
+                    t.cover_path,
+                    if t.has_embedded_cover { 1i64 } else { 0i64 },
+                    t.mood_path,
+                    t.rg_track_gain_db,
+                    t.rg_track_peak,
+                    t.rg_album_gain_db,
+                    t.rg_album_peak,
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(tracks.len())
+    }
+
+    pub fn delete_paths(&mut self, paths: &[String]) -> Result<usize> {
+        let tx = self.conn.transaction()?;
+        let mut deleted = 0usize;
+        {
+            let mut stmt = tx.prepare_cached("DELETE FROM tracks WHERE path = ?1")?;
+            for p in paths {
+                deleted += stmt.execute(params![p])?;
+            }
+        }
+        tx.commit()?;
+        Ok(deleted)
+    }
+
+    pub fn get_track_by_path(&self, path: &str) -> Result<Option<Track>> {
+        let sql = format!("SELECT {TRACK_COLUMNS} FROM tracks WHERE path = ?1");
+        let mut stmt = self.conn.prepare(&sql)?;
+        stmt.query_row(params![path], row_to_track)
+            .optional()
+            .map_err(Into::into)
+    }
+
+    /// Búsqueda FTS5 segura con prefijo e insensibilidad a tildes (`unicode61 remove_diacritics 2`).
+    pub fn search(&self, query: &str, limit: usize) -> Result<Vec<Track>> {
+        let Some(fts_query) = sanitize_fts_query(query) else {
+            return Ok(Vec::new());
+        };
+        let sql = format!(
+            "SELECT {} FROM tracks t \
+             JOIN tracks_fts f ON f.rowid = t.id \
+             WHERE tracks_fts MATCH ?1 \
+             ORDER BY bm25(tracks_fts, 4.0, 3.0, 2.0, 1.0, 0.5) \
+             LIMIT ?2",
+            TRACK_COLUMNS
+                .split(", ")
+                .map(|c| format!("t.{c}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(params![fts_query, limit as i64], row_to_track)?;
+        let mut tracks = Vec::new();
+        for row in rows {
+            tracks.push(row?);
+        }
+        Ok(tracks)
+    }
+
+    pub fn list_artists(&self, limit: usize) -> Result<Vec<(String, u64)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT artist, COUNT(*) as cnt FROM tracks \
+             GROUP BY artist ORDER BY cnt DESC, artist COLLATE NOCASE ASC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as u64))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn stats(&self) -> Result<LibraryStats> {
+        let (
+            total_tracks,
+            total_artists,
+            total_albums,
+            total_duration_ms,
+            total_size_bytes,
+            with_embedded_cover,
+            with_external_cover,
+            with_moodbar,
+            with_replaygain,
+        ) = self.conn.query_row(
+            "SELECT
+                COUNT(*),
+                COUNT(DISTINCT artist),
+                COUNT(DISTINCT album),
+                COALESCE(SUM(duration_ms), 0),
+                COALESCE(SUM(file_size), 0),
+                COALESCE(SUM(CASE WHEN has_embedded_cover = 1 THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN cover_path IS NOT NULL THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN mood_path IS NOT NULL THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN rg_track_gain_db IS NOT NULL THEN 1 ELSE 0 END), 0)
+             FROM tracks",
+            [],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)? as u64,
+                    r.get::<_, i64>(1)? as u64,
+                    r.get::<_, i64>(2)? as u64,
+                    r.get::<_, i64>(3)? as u64,
+                    r.get::<_, i64>(4)? as u64,
+                    r.get::<_, i64>(5)? as u64,
+                    r.get::<_, i64>(6)? as u64,
+                    r.get::<_, i64>(7)? as u64,
+                    r.get::<_, i64>(8)? as u64,
+                ))
+            },
+        )?;
+
+        let mut stmt = self.conn.prepare(
+            "SELECT format, COUNT(*) as cnt FROM tracks GROUP BY format ORDER BY cnt DESC",
+        )?;
+        let formats = stmt
+            .query_map([], |r| {
+                Ok(FormatCount {
+                    format: r.get(0)?,
+                    count: r.get::<_, i64>(1)? as u64,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+
+        Ok(LibraryStats {
+            total_tracks,
+            total_artists,
+            total_albums,
+            total_duration_ms,
+            total_size_bytes,
+            with_embedded_cover,
+            with_external_cover,
+            with_moodbar,
+            with_replaygain,
+            formats,
+        })
+    }
+
+    pub fn create_playlist(&self, name: &str, description: Option<&str>) -> Result<i64> {
+        self.conn.execute(
+            "INSERT INTO playlists (name, description) VALUES (?1, ?2)",
+            params![name, description],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    pub fn add_track_to_playlist(&self, playlist_id: i64, track_id: i64) -> Result<()> {
+        let next_pos: i64 = self.conn.query_row(
+            "SELECT COALESCE(MAX(position) + 1, 0) FROM playlist_tracks WHERE playlist_id = ?1",
+            params![playlist_id],
+            |r| r.get(0),
+        )?;
+        self.conn.execute(
+            "INSERT INTO playlist_tracks (playlist_id, position, track_id) VALUES (?1, ?2, ?3)",
+            params![playlist_id, next_pos, track_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_playlists(&self) -> Result<Vec<Playlist>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT p.id, p.name, p.description, COUNT(pt.track_id) \
+             FROM playlists p LEFT JOIN playlist_tracks pt ON pt.playlist_id = p.id \
+             GROUP BY p.id ORDER BY p.name COLLATE NOCASE ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(Playlist {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                description: r.get(2)?,
+                track_count: r.get::<_, i64>(3)? as u64,
+            })
+        })?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into)
+    }
+}
+
+fn row_to_track(row: &Row<'_>) -> rusqlite::Result<Track> {
+    Ok(Track {
+        id: row.get(0)?,
+        path: row.get(1)?,
+        title: row.get(2)?,
+        artist: row.get(3)?,
+        album: row.get(4)?,
+        album_artist: row.get(5)?,
+        genre: row.get(6)?,
+        year: row.get(7)?,
+        track_number: row.get(8)?,
+        disc_number: row.get(9)?,
+        duration_ms: row.get::<_, i64>(10)? as u64,
+        bitrate_kbps: row.get(11)?,
+        sample_rate_hz: row.get(12)?,
+        channels: row.get(13)?,
+        format: row.get(14)?,
+        file_size: row.get::<_, i64>(15)? as u64,
+        mtime_secs: row.get(16)?,
+        cover_path: row.get(17)?,
+        has_embedded_cover: row.get::<_, i64>(18)? != 0,
+        mood_path: row.get(19)?,
+        rg_track_gain_db: row.get(20)?,
+        rg_track_peak: row.get(21)?,
+        rg_album_gain_db: row.get(22)?,
+        rg_album_peak: row.get(23)?,
+        play_count: row.get::<_, i64>(24)? as u64,
+        rating: row.get(25)?,
+    })
+}
+
+fn sanitize_fts_query(raw: &str) -> Option<String> {
+    let tokens: Vec<String> = raw
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .map(|t| format!("\"{t}\"*"))
+        .collect();
+    if tokens.is_empty() {
+        None
+    } else {
+        Some(tokens.join(" "))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_track(path: &str, title: &str, artist: &str, album: &str) -> TrackInput {
+        TrackInput {
+            path: path.to_string(),
+            title: title.to_string(),
+            artist: artist.to_string(),
+            album: album.to_string(),
+            album_artist: None,
+            genre: Some("Rock".to_string()),
+            year: Some(1992),
+            track_number: Some(1),
+            disc_number: Some(1),
+            duration_ms: 215_000,
+            bitrate_kbps: Some(900),
+            sample_rate_hz: Some(44_100),
+            channels: Some(2),
+            format: "flac".to_string(),
+            file_size: 25_000_000,
+            mtime_secs: 1_700_000_000,
+            cover_path: None,
+            has_embedded_cover: true,
+            mood_path: Some("/Music/.test.mood".to_string()),
+            rg_track_gain_db: Some(-4.5),
+            rg_track_peak: Some(0.95),
+            rg_album_gain_db: None,
+            rg_album_peak: None,
+        }
+    }
+
+    #[test]
+    fn fts5_search_handles_diacritics_and_punctuation() {
+        let mut db = LibraryDb::open_in_memory().unwrap();
+        let tracks = vec![
+            sample_track("/a.flac", "Canción de Amor", "Charly García", "Yendo de la cama"),
+            sample_track("/b.mp3", "Voices Carry", "'Til Tuesday", "Voices Carry"),
+        ];
+        db.upsert_tracks(&tracks).unwrap();
+
+        let r1 = db.search("garcia cancion", 10).unwrap();
+        assert_eq!(r1.len(), 1);
+        assert_eq!(r1[0].artist, "Charly García");
+
+        let r2 = db.search("'til (voices) - carry", 10).unwrap();
+        assert_eq!(r2.len(), 1);
+        assert_eq!(r2[0].title, "Voices Carry");
+
+        let stats = db.stats().unwrap();
+        assert_eq!(stats.total_tracks, 2);
+        assert_eq!(stats.with_moodbar, 2);
+        assert_eq!(stats.with_replaygain, 2);
+    }
+
+    #[test]
+    fn playlist_and_upsert_update_cleanly() {
+        let mut db = LibraryDb::open_in_memory().unwrap();
+        let mut t = sample_track("/c.flac", "Original", "Artista", "Álbum");
+        db.upsert_tracks(&[t.clone()]).unwrap();
+        t.title = "Actualizado".to_string();
+        db.upsert_tracks(&[t]).unwrap();
+
+        let found = db.search("Actualizado", 5).unwrap();
+        assert_eq!(found.len(), 1);
+        assert!(db.search("Original", 5).unwrap().is_empty());
+
+        let pid = db.create_playlist("Favoritas", Some("Prueba")).unwrap();
+        db.add_track_to_playlist(pid, found[0].id).unwrap();
+        let pls = db.list_playlists().unwrap();
+        assert_eq!(pls[0].track_count, 1);
+    }
+}

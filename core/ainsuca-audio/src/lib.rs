@@ -1,0 +1,14 @@
+pub mod decoder;
+pub mod dsp;
+pub mod engine;
+pub mod error;
+pub mod sink;
+
+pub use decoder::{DecodedChunk, StreamInfo, TrackDecoder};
+pub use dsp::{
+    EQ_BAND_COUNT, EQ_FREQS_HZ, GraphicEq, LoudnessReport, REPLAYGAIN_REFERENCE_LUFS,
+    compute_replaygain_multiplier, measure_file_loudness,
+};
+pub use engine::{EngineCommand, EngineHandle, PlaybackSnapshot, PlaybackState};
+pub use error::{AudioError, Result};
+pub use sink::{AudioSink, NullSink, PipeWireCatSink};

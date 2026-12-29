@@ -1,0 +1,18 @@
+[package]
+name = "ainsuca-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "ainsuca"
+path = "src/main.rs"
+
+[dependencies]
+ainsuca-audio.workspace = true
+ainsuca-library.workspace = true
+ainsuca-queue.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+serde_json.workspace = true
