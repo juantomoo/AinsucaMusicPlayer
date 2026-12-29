@@ -1,6 +1,8 @@
 mod covers;
 mod icons;
+mod ipc;
 mod lyrics_layout;
+mod mpris;
 mod panels;
 mod settings;
 mod theme;
@@ -44,6 +46,8 @@ use iced::{
 
 use covers::CoverCache;
 use icons::{Icon, icon};
+use ipc::{ExternalCmd, IpcServer, spawn_ipc_server};
+use mpris::{MprisHandle, MprisSnapshot};
 use settings::{AccentPreset, CardStyle, CornerRadius, ThemePreset, UiSettings};
 use ui_types::{
     AlbumFilter, AlbumSort, ArtistSort, QueueTab, RadioSort, StreamFilter, StreamSort,
@@ -139,6 +143,7 @@ struct NowPlayingMeta {
     badge: String,
     cover_key: Option<String>,
     cover_fallback: String,
+    art_url: Option<String>,
     is_live: bool,
     is_remote: bool,
 }
@@ -512,6 +517,10 @@ struct AinsucaApp {
     rg_cancel: Option<Arc<AtomicBool>>,
     bg_rx: Option<mpsc::Receiver<BgEvent>>,
     bg_tx: mpsc::Sender<BgEvent>,
+    ext_rx: mpsc::Receiver<ExternalCmd>,
+    mpris: Option<MprisHandle>,
+    _ipc: Option<IpcServer>,
+    mpris_track_seq: u64,
 
     toast: String,
 }
@@ -685,6 +694,9 @@ impl AinsucaApp {
         let _ = engine.send(EngineCommand::SetPreampDb(preamp_db));
         let _ = engine.send(EngineCommand::SetEqGains(eq_gains));
         let (bg_tx, bg_rx) = mpsc::channel::<BgEvent>();
+        let (ext_tx, ext_rx) = mpsc::channel::<ExternalCmd>();
+        let mpris = MprisHandle::spawn(ext_tx.clone());
+        let ipc_server = spawn_ipc_server(ext_tx);
 
         let stats = db.stats().unwrap_or(LibraryStats {
             total_tracks: 0,
@@ -843,6 +855,10 @@ impl AinsucaApp {
             rg_cancel: None,
             bg_rx: Some(bg_rx),
             bg_tx,
+            ext_rx,
+            mpris,
+            _ipc: ipc_server,
+            mpris_track_seq: 0,
             toast: "Listo para reproducir".into(),
         };
 
@@ -1658,6 +1674,8 @@ impl AinsucaApp {
             self.rich_info_sig.clear();
         }
         self.now_playing = Some(meta);
+        self.mpris_track_seq = self.mpris_track_seq.wrapping_add(1);
+        self.sync_mpris();
         self.ensure_rich_info_loaded(false);
         if self.page == Page::NowPlaying && self.stage_mode == StageMode::Lyrics {
             self.ensure_lyrics_loaded(false);
@@ -1686,6 +1704,7 @@ impl AinsucaApp {
                 badge: rg_label,
                 cover_key: Some(format!("alb:{}::{}", track.artist, track.album)),
                 cover_fallback: track.album.clone(),
+                art_url: None,
                 is_live: false,
                 is_remote: false,
             });
@@ -1821,6 +1840,7 @@ impl AinsucaApp {
             badge: format!("EN VIVO · {codec_info}"),
             cover_key: st.artwork_url.as_ref().map(|_| cover_key),
             cover_fallback: st.name.clone(),
+            art_url: st.artwork_url.clone(),
             is_live: true,
             is_remote: true,
         });
@@ -1873,6 +1893,7 @@ impl AinsucaApp {
             badge: item.source.to_uppercase(),
             cover_key: item.artwork_url.as_ref().map(|_| cover_key),
             cover_fallback: item.title.clone(),
+            art_url: item.artwork_url.clone(),
             is_live: false,
             is_remote: true,
         });
@@ -2334,6 +2355,7 @@ impl AinsucaApp {
                                     badge: rg_label,
                                     cover_key: Some(format!("alb:{}::{}", t.artist, t.album)),
                                     cover_fallback: t.album.clone(),
+                                    art_url: None,
                                     is_live: false,
                                     is_remote: false,
                                 });
@@ -2350,7 +2372,10 @@ impl AinsucaApp {
                 if self.drain_bg_events() {
                     self.last_active_lyric_idx = None;
                 }
-                return self.maybe_autoscroll_lyrics();
+                let ext_task = self.drain_external_cmds();
+                self.sync_mpris();
+                let lyric_task = self.maybe_autoscroll_lyrics();
+                return Task::batch([ext_task, lyric_task]);
             }
             Message::Navigate(page) => {
                 if page != Page::NowPlaying {
@@ -3003,6 +3028,9 @@ impl AinsucaApp {
                 if !self.snap.is_live {
                     let _ = self.engine.send(EngineCommand::SeekMs(ms));
                     self.snap.position_ms = ms;
+                    if let Some(ref m) = self.mpris {
+                        m.emit_seeked(ms);
+                    }
                     self.lyrics_manual_hold_ticks = 0;
                     self.last_active_lyric_idx = None;
                     return self.maybe_autoscroll_lyrics();
@@ -3259,6 +3287,9 @@ impl AinsucaApp {
                     let target = ((dur as f32) * ratio.clamp(0.0, 1.0)) as u64;
                     let _ = self.engine.send(EngineCommand::SeekMs(target));
                     self.snap.position_ms = target;
+                    if let Some(ref m) = self.mpris {
+                        m.emit_seeked(target);
+                    }
                     self.lyrics_manual_hold_ticks = 0;
                     self.last_active_lyric_idx = None;
                     return self.maybe_autoscroll_lyrics();
@@ -3428,7 +3459,7 @@ impl AinsucaApp {
             || self.settings_dirty_ticks > 0
             || self.search_dirty_ticks > 0
             || self.ignore_scroll_ticks > 0;
-        let interval = if active { 66 } else { 250 };
+        let interval = if active { 66 } else { 120 };
         let ticks = time::every(Duration::from_millis(interval)).map(|_| Message::Tick);
         let keys = keyboard::listen().filter_map(|event| match event {
             keyboard::Event::KeyPressed { key, modifiers, .. } => {
@@ -3438,6 +3469,661 @@ impl AinsucaApp {
         });
         let resizes = window::resize_events().map(|(_id, sz)| Message::WindowResized(sz));
         Subscription::batch([ticks, keys, resizes])
+    }
+
+    fn current_art_url(&self) -> Option<String> {
+        let meta = self.now_playing.as_ref()?;
+        if let Some(ref k) = meta.cover_key
+            && let Some(file_url) = self.covers.cached_art_url(k)
+        {
+            return Some(file_url);
+        }
+        if let Some(ref u) = meta.art_url
+            && is_http_url(u)
+        {
+            return Some(u.clone());
+        }
+        if let Some(ref info) = self.rich_info {
+            if let Some(ref u) = info.album_cover_url
+                && is_http_url(u)
+            {
+                return Some(u.clone());
+            }
+            if let Some(ref u) = info.artist_image_url
+                && is_http_url(u)
+            {
+                return Some(u.clone());
+            }
+        }
+        None
+    }
+
+    fn sync_mpris(&mut self) {
+        let art_url = self.current_art_url();
+        let playback_status = match self.snap.state {
+            PlaybackState::Playing => "Playing",
+            PlaybackState::Paused => "Paused",
+            PlaybackState::Stopped => "Stopped",
+        };
+        let loop_status = match self.queue.repeat_mode() {
+            RepeatMode::Off => "None",
+            RepeatMode::All => "Playlist",
+            RepeatMode::One => "Track",
+        };
+        let (track_id, title, artist, album, can_seek, can_go_next, can_go_previous) =
+            if let Some(ref meta) = self.now_playing {
+                (
+                    format!("/org/mpris/MediaPlayer2/Track/{}", self.mpris_track_seq.max(1)),
+                    meta.title.clone(),
+                    meta.artist.clone(),
+                    meta.album.clone(),
+                    !meta.is_live,
+                    !self.playing_remote && !self.queue.is_empty(),
+                    !meta.is_live && (!self.playing_remote || self.snap.position_ms > 0),
+                )
+            } else {
+                (
+                    "/org/mpris/MediaPlayer2/TrackList/NoTrack".into(),
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    false,
+                    !self.queue.is_empty(),
+                    !self.queue.is_empty(),
+                )
+            };
+        let dur_us = if self.now_playing.as_ref().is_some_and(|m| m.is_live) {
+            None
+        } else {
+            self.snap.duration_ms.map(|d| (d as i64).saturating_mul(1000))
+        };
+        let snap = MprisSnapshot {
+            playback_status,
+            loop_status,
+            shuffle: self.queue.is_shuffle(),
+            volume: self.volume as f64,
+            position_us: (self.snap.position_ms as i64).saturating_mul(1000),
+            duration_us: dur_us,
+            track_id,
+            title,
+            artist,
+            album,
+            art_url,
+            can_go_next,
+            can_go_previous,
+            can_play: true,
+            can_pause: true,
+            can_seek,
+        };
+        if let Some(ref mut mpris) = self.mpris {
+            mpris.update(snap);
+        }
+    }
+
+    fn status_json(&self) -> serde_json::Value {
+        let state = match self.snap.state {
+            PlaybackState::Playing => "playing",
+            PlaybackState::Paused => "paused",
+            PlaybackState::Stopped => "stopped",
+        };
+        let repeat = match self.queue.repeat_mode() {
+            RepeatMode::Off => "off",
+            RepeatMode::All => "all",
+            RepeatMode::One => "one",
+        };
+        let page = format!("{:?}", self.page);
+        let stage_mode = format!("{:?}", self.stage_mode);
+        let art_url = self.current_art_url();
+        let np = self.now_playing.as_ref().map(|m| {
+            serde_json::json!({
+                "title": m.title,
+                "artist": m.artist,
+                "album": m.album,
+                "subtitle": m.subtitle,
+                "badge": m.badge,
+                "art_url": art_url,
+                "is_live": m.is_live,
+                "is_remote": m.is_remote,
+            })
+        });
+        serde_json::json!({
+            "state": state,
+            "now_playing": np,
+            "position_ms": self.snap.position_ms,
+            "duration_ms": self.snap.duration_ms,
+            "is_live": self.snap.is_live,
+            "playing_remote": self.playing_remote,
+            "volume": self.volume,
+            "muted": self.muted,
+            "shuffle": self.queue.is_shuffle(),
+            "repeat": repeat,
+            "replaygain": self.rg_enabled,
+            "preamp_db": self.preamp_db,
+            "eq_preset": self.eq_preset_name,
+            "eq_gains": self.eq_gains,
+            "queue_len": self.queue.len(),
+            "page": page,
+            "stage_mode": stage_mode,
+            "active_downloads": self.active_downloads,
+            "scanning": self.scanning,
+            "rg_running": self.rg_running,
+            "last_error": self.snap.last_error,
+            "toast": self.toast,
+        })
+    }
+
+    fn drain_external_cmds(&mut self) -> Task<Message> {
+        let mut cmds = Vec::new();
+        while let Ok(c) = self.ext_rx.try_recv() {
+            cmds.push(c);
+        }
+        let mut tasks = Vec::new();
+        for c in cmds {
+            match c {
+                ExternalCmd::Play => {
+                    if self.snap.state != PlaybackState::Playing {
+                        tasks.push(self.update(Message::TogglePlayPause));
+                    }
+                }
+                ExternalCmd::Pause => {
+                    if self.snap.state == PlaybackState::Playing {
+                        let _ = self.engine.send(EngineCommand::Pause);
+                    }
+                }
+                ExternalCmd::PlayPause => {
+                    tasks.push(self.update(Message::TogglePlayPause));
+                }
+                ExternalCmd::Stop => {
+                    let _ = self.engine.send(EngineCommand::Stop);
+                }
+                ExternalCmd::Next => {
+                    tasks.push(self.update(Message::NextTrack));
+                }
+                ExternalCmd::Prev => {
+                    tasks.push(self.update(Message::PrevTrack));
+                }
+                ExternalCmd::SeekRelativeUs(offset_us) => {
+                    if !self.snap.is_live {
+                        let cur = self.snap.position_ms as i64;
+                        let target = (cur + offset_us / 1000).max(0) as u64;
+                        let clamped = match self.snap.duration_ms {
+                            Some(d) => target.min(d),
+                            None => target,
+                        };
+                        tasks.push(self.update(Message::SeekMs(clamped)));
+                    }
+                }
+                ExternalCmd::SetPositionMs(ms) => {
+                    tasks.push(self.update(Message::SeekMs(ms)));
+                }
+                ExternalCmd::SetVolume(v) => {
+                    tasks.push(self.update(Message::VolumeChanged(v)));
+                }
+                ExternalCmd::SetShuffle(enable) => {
+                    if self.queue.is_shuffle() != enable {
+                        tasks.push(self.update(Message::ToggleShuffle));
+                    }
+                }
+                ExternalCmd::SetLoopStatus(status) => {
+                    let mode = match status.as_str() {
+                        "Track" | "one" => RepeatMode::One,
+                        "Playlist" | "all" => RepeatMode::All,
+                        _ => RepeatMode::Off,
+                    };
+                    self.queue.set_repeat_mode(mode);
+                    self.sync_upcoming();
+                    self.schedule_settings_save();
+                }
+                ExternalCmd::Raise => {
+                    tasks.push(window::oldest().and_then(window::gain_focus));
+                }
+                ExternalCmd::Quit => {
+                    self.flush_settings_and_session();
+                    tasks.push(iced::exit());
+                }
+                ExternalCmd::OpenUri(uri) => {
+                    if is_http_url(&uri) {
+                        let item = StreamingItem {
+                            id: uri.clone(),
+                            title: uri.clone(),
+                            artist: "Stream".into(),
+                            meta: String::new(),
+                            kind: StreamingKind::Track,
+                            source: "URI".into(),
+                            artwork_url: None,
+                            stream_url: Some(uri),
+                            duration_ms: None,
+                            referer: None,
+                            user_agent: None,
+                        };
+                        self.play_streaming_track(item);
+                    } else if let Some(path_str) = uri.strip_prefix("file://") {
+                        let p = path_str.replace("%20", " ");
+                        if let Ok(all) = self.db.list_tracks(None)
+                            && let Some(t) = all.into_iter().find(|x| x.path == p)
+                        {
+                            self.play_collection(vec![t], 0);
+                        }
+                    }
+                }
+                ExternalCmd::IpcRequest { cmd, args, reply } => {
+                    let (res, t) = self.handle_ipc_request(&cmd, &args);
+                    let _ = reply.send(res);
+                    tasks.push(t);
+                }
+            }
+        }
+        Task::batch(tasks)
+    }
+
+    fn resolve_track_arg(&self, args: &serde_json::Value) -> Result<Track, String> {
+        if let Some(id) = args.get("track_id").and_then(serde_json::Value::as_i64) {
+            return self
+                .db
+                .list_tracks(None)
+                .map_err(|e| e.to_string())?
+                .into_iter()
+                .find(|t| t.id == id)
+                .ok_or_else(|| format!("track_id {id} no encontrado"));
+        }
+        if let Some(path) = args.get("path").and_then(serde_json::Value::as_str) {
+            return self
+                .db
+                .list_tracks(None)
+                .map_err(|e| e.to_string())?
+                .into_iter()
+                .find(|t| t.path == path)
+                .ok_or_else(|| format!("ruta no encontrada en biblioteca: {path}"));
+        }
+        if let Some(q) = args.get("query").and_then(serde_json::Value::as_str) {
+            return self
+                .db
+                .search(q, 1)
+                .map_err(|e| e.to_string())?
+                .into_iter()
+                .next()
+                .ok_or_else(|| format!("sin coincidencias para '{q}'"));
+        }
+        Err("especifica 'track_id', 'path' o 'query'".into())
+    }
+
+    fn handle_ipc_request(
+        &mut self,
+        cmd: &str,
+        args: &serde_json::Value,
+    ) -> (Result<serde_json::Value, String>, Task<Message>) {
+        match cmd {
+            "status" => (Ok(self.status_json()), Task::none()),
+            "play" => {
+                let t = if self.snap.state != PlaybackState::Playing {
+                    self.update(Message::TogglePlayPause)
+                } else {
+                    Task::none()
+                };
+                (Ok(self.status_json()), t)
+            }
+            "pause" => {
+                let _ = self.engine.send(EngineCommand::Pause);
+                (Ok(serde_json::json!({"paused": true})), Task::none())
+            }
+            "toggle" => {
+                let t = self.update(Message::TogglePlayPause);
+                (Ok(self.status_json()), t)
+            }
+            "stop" => {
+                let _ = self.engine.send(EngineCommand::Stop);
+                (Ok(serde_json::json!({"stopped": true})), Task::none())
+            }
+            "next" => {
+                let t = self.update(Message::NextTrack);
+                (Ok(self.status_json()), t)
+            }
+            "prev" => {
+                let t = self.update(Message::PrevTrack);
+                (Ok(self.status_json()), t)
+            }
+            "seek" => {
+                if self.snap.is_live {
+                    return (Err("no se puede buscar en emisión en vivo".into()), Task::none());
+                }
+                let target_ms = if let Some(pos) = args.get("pos_ms").and_then(serde_json::Value::as_u64) {
+                    pos
+                } else if let Some(delta) = args.get("delta_ms").and_then(serde_json::Value::as_i64) {
+                    (self.snap.position_ms as i64 + delta).max(0) as u64
+                } else {
+                    return (Err("falta 'pos_ms' o 'delta_ms'".into()), Task::none());
+                };
+                let t = self.update(Message::SeekMs(target_ms));
+                (Ok(serde_json::json!({"position_ms": target_ms})), t)
+            }
+            "volume" => {
+                let Some(val) = args.get("value").and_then(serde_json::Value::as_f64) else {
+                    return (Err("falta 'value'".into()), Task::none());
+                };
+                let t = self.update(Message::VolumeChanged(val as f32));
+                (Ok(serde_json::json!({"volume": self.volume})), t)
+            }
+            "mute" => {
+                let target = args.get("state").and_then(serde_json::Value::as_bool);
+                let t = match target {
+                    Some(m) if m != self.muted => self.update(Message::ToggleMute),
+                    None => self.update(Message::ToggleMute),
+                    _ => Task::none(),
+                };
+                (Ok(serde_json::json!({"muted": self.muted, "volume": self.volume})), t)
+            }
+            "shuffle" => {
+                let target = args.get("state").and_then(serde_json::Value::as_bool);
+                let t = match target {
+                    Some(s) if s != self.queue.is_shuffle() => self.update(Message::ToggleShuffle),
+                    None => self.update(Message::ToggleShuffle),
+                    _ => Task::none(),
+                };
+                (Ok(serde_json::json!({"shuffle": self.queue.is_shuffle()})), t)
+            }
+            "repeat" => {
+                let mode = match args.get("mode").and_then(serde_json::Value::as_str).unwrap_or("") {
+                    "off" | "None" => RepeatMode::Off,
+                    "all" | "Playlist" => RepeatMode::All,
+                    "one" | "Track" => RepeatMode::One,
+                    other => return (Err(format!("modo repeat inválido: '{other}' (usa off|all|one)")), Task::none()),
+                };
+                self.queue.set_repeat_mode(mode);
+                self.sync_upcoming();
+                self.schedule_settings_save();
+                (Ok(serde_json::json!({"repeat": format!("{mode:?}").to_lowercase()})), Task::none())
+            }
+            "preamp" => {
+                let Some(db) = args.get("db").and_then(serde_json::Value::as_f64) else {
+                    return (Err("falta 'db'".into()), Task::none());
+                };
+                if !db.is_finite() {
+                    return (Err("valor dB no finito".into()), Task::none());
+                }
+                let t = self.update(Message::PreampChanged(db as f32));
+                (Ok(serde_json::json!({"preamp_db": self.preamp_db})), t)
+            }
+            "replaygain" => {
+                let target = args.get("enabled").and_then(serde_json::Value::as_bool);
+                let t = match target {
+                    Some(e) if e != self.rg_enabled => self.update(Message::ToggleReplayGain),
+                    None => self.update(Message::ToggleReplayGain),
+                    _ => Task::none(),
+                };
+                (Ok(serde_json::json!({"replaygain": self.rg_enabled})), t)
+            }
+            "eq" => {
+                if let Some(preset) = args.get("preset").and_then(serde_json::Value::as_str) {
+                    if let Some((idx, _)) = EQ_PRESETS
+                        .iter()
+                        .enumerate()
+                        .find(|(_, p)| p.name.eq_ignore_ascii_case(preset))
+                    {
+                        let t = self.update(Message::ApplyEqPreset(idx));
+                        return (Ok(serde_json::json!({"preset": self.eq_preset_name, "gains": self.eq_gains})), t);
+                    }
+                    return (Err(format!("preset EQ desconocido: '{preset}'")), Task::none());
+                }
+                if let Some(arr) = args.get("gains").and_then(serde_json::Value::as_array) {
+                    if arr.len() != EQ_BAND_COUNT {
+                        return (Err(format!("eq requiere {EQ_BAND_COUNT} bandas")), Task::none());
+                    }
+                    let mut gains = [0.0_f32; EQ_BAND_COUNT];
+                    for (dst, v) in gains.iter_mut().zip(arr.iter()) {
+                        let Some(f) = v.as_f64() else {
+                            return (Err("banda EQ no numérica".into()), Task::none());
+                        };
+                        if !f.is_finite() || !(-12.0..=12.0).contains(&f) {
+                            return (Err("banda EQ debe estar entre -12 y +12 dB".into()), Task::none());
+                        }
+                        *dst = f as f32;
+                    }
+                    self.eq_gains = gains;
+                    self.eq_preset_name = "Personalizado";
+                    let _ = self.engine.send(EngineCommand::SetEqGains(self.eq_gains));
+                    self.schedule_settings_save();
+                    return (Ok(serde_json::json!({"preset": self.eq_preset_name, "gains": self.eq_gains})), Task::none());
+                }
+                (Ok(serde_json::json!({"preset": self.eq_preset_name, "gains": self.eq_gains})), Task::none())
+            }
+            "navigate" => {
+                let page_str = args.get("page").and_then(serde_json::Value::as_str).unwrap_or("");
+                let page = match page_str.to_ascii_lowercase().as_str() {
+                    "home" | "inicio" => Page::Home,
+                    "now" | "nowplaying" | "reproduccion" => Page::NowPlaying,
+                    "lyrics" | "letras" => {
+                        return (Ok(serde_json::json!({"page": "NowPlaying", "stage": "Lyrics"})), self.update(Message::OpenLyrics));
+                    }
+                    "albums" | "albumes" => Page::Albums,
+                    "tracks" | "canciones" => Page::Tracks,
+                    "artists" | "artistas" => Page::Artists,
+                    "radio" => Page::Radio,
+                    "stream" | "streaming" => Page::Streaming,
+                    "queue" | "cola" | "playlists" => Page::Queue,
+                    "eq" | "ecualizador" => Page::Eq,
+                    "duplicates" | "duplicados" => Page::Duplicates,
+                    "settings" | "ajustes" => Page::Settings,
+                    other => return (Err(format!("página inválida: '{other}'")), Task::none()),
+                };
+                let t = self.update(Message::Navigate(page));
+                (Ok(serde_json::json!({"page": format!("{page:?}")})), t)
+            }
+            "raise" => (
+                Ok(serde_json::json!({"raised": true})),
+                window::oldest().and_then(window::gain_focus),
+            ),
+            "quit" => {
+                self.flush_settings_and_session();
+                (Ok(serde_json::json!({"quitting": true})), iced::exit())
+            }
+            "queue_list" => {
+                let cur_path = self.queue.current().map(|t| t.path.as_str());
+                let ordered = self.queue.ordered_items();
+                let current_index = cur_path
+                    .and_then(|cp| ordered.iter().position(|t| t.path == cp));
+                let items: Vec<_> = ordered
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, t)| {
+                        serde_json::json!({
+                            "index": i,
+                            "id": t.id,
+                            "title": t.title,
+                            "artist": t.artist,
+                            "album": t.album,
+                            "duration_ms": t.duration_ms,
+                            "path": t.path,
+                        })
+                    })
+                    .collect();
+                (Ok(serde_json::json!({"current_index": current_index, "items": items})), Task::none())
+            }
+            "queue_clear" => {
+                let t = self.update(Message::ClearQueue);
+                (Ok(serde_json::json!({"cleared": true})), t)
+            }
+            "queue_jump" => {
+                let Some(idx) = args.get("index").and_then(serde_json::Value::as_u64) else {
+                    return (Err("falta 'index'".into()), Task::none());
+                };
+                let t = self.update(Message::JumpQueue(idx as usize));
+                (Ok(self.status_json()), t)
+            }
+            "queue_remove" => {
+                let Some(idx) = args.get("index").and_then(serde_json::Value::as_u64) else {
+                    return (Err("falta 'index'".into()), Task::none());
+                };
+                let t = self.update(Message::RemoveQueue(idx as usize));
+                (Ok(serde_json::json!({"queue_len": self.queue.len()})), t)
+            }
+            "queue_move" => {
+                let Some(from) = args.get("from").and_then(serde_json::Value::as_u64) else {
+                    return (Err("falta 'from'".into()), Task::none());
+                };
+                let Some(to) = args.get("to").and_then(serde_json::Value::as_u64) else {
+                    return (Err("falta 'to'".into()), Task::none());
+                };
+                match self.queue.move_order(from as usize, to as usize) {
+                    Ok(()) => {
+                        self.sync_upcoming();
+                        (Ok(serde_json::json!({"moved": true})), Task::none())
+                    }
+                    Err(e) => (Err(e.to_string()), Task::none()),
+                }
+            }
+            "queue_add" => match self.resolve_track_arg(args) {
+                Ok(track) => {
+                    let info = serde_json::json!({"id": track.id, "title": track.title, "artist": track.artist});
+                    let t = self.update(Message::EnqueueTrack(track));
+                    (Ok(info), t)
+                }
+                Err(e) => (Err(e), Task::none()),
+            },
+            "queue_play_next" => match self.resolve_track_arg(args) {
+                Ok(track) => {
+                    let info = serde_json::json!({"id": track.id, "title": track.title, "artist": track.artist});
+                    let t = self.update(Message::PlayNextTrack(track));
+                    (Ok(info), t)
+                }
+                Err(e) => (Err(e), Task::none()),
+            },
+            "play_track" => match self.resolve_track_arg(args) {
+                Ok(track) => {
+                    self.play_collection(vec![track], 0);
+                    (Ok(self.status_json()), Task::none())
+                }
+                Err(e) => (Err(e), Task::none()),
+            },
+            "play_album" => {
+                let album = args.get("album").and_then(serde_json::Value::as_str).unwrap_or("");
+                let artist = args.get("artist").and_then(serde_json::Value::as_str).unwrap_or("");
+                if album.is_empty() {
+                    return (Err("falta 'album'".into()), Task::none());
+                }
+                let tracks = self
+                    .db
+                    .list_tracks_by_album(album, artist)
+                    .unwrap_or_default();
+                if tracks.is_empty() {
+                    return (Err("álbum no encontrado".into()), Task::none());
+                }
+                self.play_collection(tracks, 0);
+                (Ok(self.status_json()), Task::none())
+            }
+            "play_artist" => {
+                let artist = args.get("artist").and_then(serde_json::Value::as_str).unwrap_or("");
+                if artist.is_empty() {
+                    return (Err("falta 'artist'".into()), Task::none());
+                }
+                let tracks = self.db.list_tracks_by_artist(artist).unwrap_or_default();
+                if tracks.is_empty() {
+                    return (Err("artista no encontrado".into()), Task::none());
+                }
+                self.play_collection(tracks, 0);
+                (Ok(self.status_json()), Task::none())
+            }
+            "play_playlist" => {
+                let playlists = self.db.list_playlists().unwrap_or_default();
+                let found = if let Some(id) = args.get("id").and_then(serde_json::Value::as_i64) {
+                    playlists.into_iter().find(|p| p.id == id)
+                } else if let Some(name) = args.get("name").and_then(serde_json::Value::as_str) {
+                    playlists.into_iter().find(|p| p.name.eq_ignore_ascii_case(name))
+                } else {
+                    None
+                };
+                let Some(pl) = found else {
+                    return (Err("playlist no encontrada".into()), Task::none());
+                };
+                let tracks = self.db.get_playlist_tracks(pl.id).unwrap_or_default();
+                if tracks.is_empty() {
+                    return (Err("la playlist está vacía".into()), Task::none());
+                }
+                self.play_collection(tracks, 0);
+                (Ok(self.status_json()), Task::none())
+            }
+            "radio_play" => {
+                let Some(url) = args.get("url").and_then(serde_json::Value::as_str) else {
+                    return (Err("falta 'url'".into()), Task::none());
+                };
+                if !is_http_url(url) {
+                    return (Err("URL inválida".into()), Task::none());
+                }
+                let name = args
+                    .get("name")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("Radio")
+                    .to_string();
+                let art = args
+                    .get("artwork_url")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|u| is_http_url(u))
+                    .map(ToString::to_string);
+                self.play_radio_station(RadioStation {
+                    id: url.to_string(),
+                    name,
+                    stream_url: url.to_string(),
+                    country: String::new(),
+                    tags: String::new(),
+                    codec: String::new(),
+                    bitrate_kbps: 0,
+                    artwork_url: art,
+                    source: "Radio".into(),
+                    votes: 0,
+                });
+                (Ok(self.status_json()), Task::none())
+            }
+            "stream_play" => {
+                let Some(url) = args.get("url").and_then(serde_json::Value::as_str) else {
+                    return (Err("falta 'url'".into()), Task::none());
+                };
+                if !is_http_url(url) {
+                    return (Err("URL inválida".into()), Task::none());
+                }
+                let item = StreamingItem {
+                    id: url.to_string(),
+                    title: args.get("title").and_then(serde_json::Value::as_str).unwrap_or("Stream").to_string(),
+                    artist: args.get("artist").and_then(serde_json::Value::as_str).unwrap_or("").to_string(),
+                    meta: args.get("album").and_then(serde_json::Value::as_str).unwrap_or("").to_string(),
+                    kind: StreamingKind::Track,
+                    source: args.get("source").and_then(serde_json::Value::as_str).unwrap_or("Streaming").to_string(),
+                    artwork_url: args.get("artwork_url").and_then(serde_json::Value::as_str).filter(|u| is_http_url(u)).map(ToString::to_string),
+                    stream_url: Some(url.to_string()),
+                    duration_ms: args.get("duration_ms").and_then(serde_json::Value::as_u64),
+                    referer: args.get("referer").and_then(serde_json::Value::as_str).map(ToString::to_string),
+                    user_agent: args.get("user_agent").and_then(serde_json::Value::as_str).map(ToString::to_string),
+                };
+                self.play_streaming_track(item);
+                (Ok(self.status_json()), Task::none())
+            }
+            "lyrics_get" => {
+                let data = self.lyrics_data.as_ref().map(|d| {
+                    serde_json::json!({
+                        "found": d.found,
+                        "synced": d.synced,
+                        "matched_artist": d.matched_artist,
+                        "matched_title": d.matched_title,
+                        "offset_ms": self.lyrics_offset_ms,
+                        "source": self.lyrics_source_label,
+                        "raw_lrc": d.raw_lrc,
+                        "plain_lines": d.plain_lines,
+                    })
+                });
+                (Ok(serde_json::json!({"lyrics": data, "loading": self.lyrics_loading})), Task::none())
+            }
+            "toast" => {
+                let msg = args.get("msg").and_then(serde_json::Value::as_str).unwrap_or("");
+                self.set_toast(msg);
+                (Ok(serde_json::json!({"ok": true})), Task::none())
+            }
+            "scan" => {
+                if let Some(dir) = args.get("dir").and_then(serde_json::Value::as_str) {
+                    self.scan_path_input = dir.to_string();
+                }
+                self.start_scan();
+                (Ok(serde_json::json!({"scanning": self.scanning})), Task::none())
+            }
+            other => (Err(format!("comando IPC desconocido: '{other}'")), Task::none()),
+        }
     }
 
     fn cover_element(

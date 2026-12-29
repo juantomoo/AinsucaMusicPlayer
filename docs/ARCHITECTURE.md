@@ -65,11 +65,21 @@ core/ainsuca-online    ──┘
 - **Portadas y fondos (`covers.rs`):** pools separados (2 hilos locales + 2 hilos remotos) con caché LRU acotada (`360` entradas), reintento tras `30s` en fallos transitorios y validación de tamaño mínimo en caché (`~/.cache/ainsuca/covers/` y `~/.cache/ainsuca/backdrops/`).
 - **Widgets `Canvas` (`widgets.rs`):** `AinsucaLogo`, `ObsidianBackdrop`, `AudioVisualizer`, `PlaceholderCover` y **`MoodbarSeekBar`** (24-bit clicable/arrastrable en local; onda animada `EN VIVO` en radio).
 - **Scroll continuo:** sin botones de página ni tope de 400 pistas; carga progresiva automática al acercarse al 80% del scroll.
+- **Integración de escritorio y automatización (`mpris.rs`, `ipc.rs`):**
+  - **MPRIS2 D-Bus (`zbus 5`):** registra `org.mpris.MediaPlayer2.ainsuca` (`/org/mpris/MediaPlayer2`) con `Identity = "Ainsuca"`, `DesktopEntry = "ainsuca"`, `PlaybackStatus`, `LoopStatus`, `Shuffle`, `Volume`, `Position`, `Metadata` (`mpris:trackid`, `mpris:length`, `xesam:title`, `xesam:artist`, `xesam:album`, `mpris:artUrl` con `file://` de miniatura en caché o URL remota `https://`), señal `Seeked` y métodos `Play`/`Pause`/`PlayPause`/`Stop`/`Next`/`Previous`/`Seek`/`SetPosition`/`OpenUri`/`Raise`/`Quit`.
+  - **Socket IPC local (`$XDG_RUNTIME_DIR/ainsuca.sock`, modo `0600`):** protocolo JSON-lines (`{"cmd":"...","args":{...}}` → `{"ok":true,"data":{...}}`) consumido por `ainsuca` CLI, scripts externos y agentes de IA.
 - **Vistas:** `Inicio` (Bento), `NowPlaying`, `Álbumes`, `Canciones`, `Artistas`, `Radio`, `Streaming`, `Cola`, `EQ`, `Duplicados` y `Ajustes`.
 
-### 6. `apps/ainsuca-cli` (CLI + TUI `ratatui`)
-- Comandos: `scan`, `stats`, `search`, `artists`, `duplicates`, `replaygain` (lote paralelo con `std::thread::scope` y guardado en SQLite cada 25 pistas), `mood`, `loudness`, `play` (`--replaygain`, `--eq`, `--shuffle`) y `tui`.
+### 6. `apps/ainsuca-cli` (CLI para agentes IA + TUI `ratatui`)
+- **Flags globales:** `--db <RUTA>`, `--socket <RUTA>` y `--json` (salida JSON estructurada en todos los subcomandos).
+- **Subcomandos locales/biblioteca:** `scan`, `stats`, `search`, `albums`, `tracks`, `artists`, `duplicates`, `replaygain` (lote paralelo), `mood`, `loudness`, `play` (`--replaygain`, `--eq`, `--shuffle`) y `tui`.
+- **Subcomandos IPC (control en vivo de `ainsuca-desktop`):** `status`, `toggle`, `resume`, `pause`, `stop`, `next`, `prev`, `seek`, `volume`, `mute`, `shuffle`, `repeat`, `eq`, `preamp`, `rg`, `open`, `raise`, `quit`, `notify`, `play-track`, `play-album`, `play-artist`, `ipc` (raw JSON).
+- **Subcomandos de ecosistema (`agent_cli.rs`):** `queue` (`list`, `add`, `next`, `jump`, `remove`, `move`, `clear`), `playlist` (`list`, `show`, `create`, `rename`, `delete`, `add`, `remove`, `move`, `play`, `import`, `export`, `suggest`), `radio` (`list`, `play`), `stream` (`search`, `album`, `play`, `download`), `lyrics` (`get`, `search`, `saved`, `set`, `delete`, `live`), `info` y `discover`.
 - **`tui.rs` (`ratatui 0.30` + `crossterm 0.29`):** vistas `Biblioteca`, `Cola` y `EQ` (5 presets), búsqueda FTS5 en vivo, *guard* `Drop` de restauración de terminal y barra de progreso cromática real de **24 bits** construida desde los `.mood` (color pleno reproducido, cursor blanco, futuro atenuado al 38%).
+
+### 7. `apps/ainsuca-web` (PWA) y `packaging/android` (APK sin Gradle)
+- **PWA (`apps/ainsuca-web/`):** cliente web instalable (`manifest.json`, `sw.js`, iconos SVG/PNG 192 y 512) con Radio Browser, SomaFM, Audius, HearThis.at, Archive.org, archivos locales del dispositivo, letras sincronizadas LRCLIB, ecualizador Web Audio de 10 bandas, visualizador y **Media Session API**. Desplegable en GitHub Pages vía `.github/workflows/pages.yml`.
+- **Android APK (`packaging/android/` + `scripts/build-android-apk.py`):** wrapper Android WebView (`org.ainsuca.player`, `minSdk 26`, `targetSdk 34`, selector de archivos `audio/*`, cleartext para radios HTTP) compilado con `aapt2 + javac + d8 + apksigner`.
 
 ## Seguridad e higiene de licencias
 

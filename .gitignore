@@ -1,5 +1,7 @@
-# Rust
+# Rust y artefactos de distribución
 /target
+/dist
+/packaging/android/build
 
 # Base de datos local y cachés de prueba
 *.db

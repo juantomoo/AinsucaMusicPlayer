@@ -2,10 +2,10 @@
 Type=Application
 Name=Ainsuca
 GenericName=Reproductor de Música
-Comment=Reproductor de música local en Rust puro con Moodbar, EQ 10 bandas y ReplayGain 2.0
-Exec="/home/juan/Datos/Datos Juan/ProyectosSoftware/ainsuca/target/release/ainsuca-desktop"
+Comment=Reproductor de música local, radio y streaming en Rust puro con Moodbar, EQ 10 bandas, ReplayGain 2.0 y MPRIS2
+Exec=ainsuca-desktop
 Icon=ainsuca
 Terminal=false
 Categories=AudioVideo;Audio;Music;Player;
-Keywords=musica;audio;mp3;flac;moodbar;ainsuca;reproductor;
+Keywords=musica;audio;mp3;flac;moodbar;ainsuca;reproductor;mpris;
 StartupWMClass=ainsuca-desktop

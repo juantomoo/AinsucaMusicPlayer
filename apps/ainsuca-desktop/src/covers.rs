@@ -39,6 +39,7 @@ pub struct CoverResult {
 /// Caché LRU acotada de portadas y fondos difuminados ambientales en `~/.cache/ainsuca/`.
 /// Separa pools local (2 hilos) y remoto (2 hilos) para que URLs lentas nunca bloqueen el disco local.
 pub struct CoverCache {
+    cache_dir: PathBuf,
     handles: HashMap<String, Handle>,
     order: VecDeque<String>,
     failed_at: HashMap<String, Instant>,
@@ -101,6 +102,7 @@ impl CoverCache {
         let remote_tx = spawn_pool("cov-net", 2, cache_dir, backdrop_dir, res_tx);
 
         Self {
+            cache_dir: default_cache_dir("covers"),
             handles: HashMap::new(),
             order: VecDeque::new(),
             failed_at: HashMap::new(),
@@ -113,6 +115,16 @@ impl CoverCache {
 
     pub fn get(&self, key: &str) -> Option<&Handle> {
         self.handles.get(key)
+    }
+
+    /// Devuelve la URL `file://` de la miniatura en caché si ya existe en disco (para MPRIS2 / KDE Plasma / FlexHub).
+    pub fn cached_art_url(&self, key: &str) -> Option<String> {
+        let thumb_path = self.cache_dir.join(format!("{}.png", fnv1a_hex(key)));
+        if thumb_path.is_file() && fs::metadata(&thumb_path).is_ok_and(|m| m.len() > 64) {
+            Some(crate::ipc::file_url_from_path(&thumb_path))
+        } else {
+            None
+        }
     }
 
     fn should_skip(&self, key: &str) -> bool {

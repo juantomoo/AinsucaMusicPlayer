@@ -1,3 +1,4 @@
+mod agent_cli;
 mod tui;
 
 use std::path::{Path, PathBuf};
@@ -6,6 +7,11 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use agent_cli::{
+    LyricsCmd, PlaylistCmd, QueueCmd, RadioCmd, StreamCmd, default_socket_path, handle_discover,
+    handle_info, handle_lyrics, handle_playlist, handle_queue, handle_radio, handle_stream,
+    ipc_call, parse_seek_arg, parse_toggle_arg, print_val,
+};
 use ainsuca_audio::{
     EQ_BAND_COUNT, EngineCommand, EngineHandle, PlayItem, PlaybackState, measure_file_loudness,
 };
@@ -13,17 +19,26 @@ use ainsuca_library::{LibraryDb, Moodbar, find_duplicates, scan_directory};
 use ainsuca_queue::PlayQueue;
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
+use serde_json::{Value, json};
 
 #[derive(Parser)]
 #[command(
     name = "ainsuca",
     version,
-    about = "Ainsuca — Reproductor de música local en Rust puro"
+    about = "Ainsuca — Reproductor local/online en Rust puro + control IPC completo para agentes IA y scripts"
 )]
 struct Cli {
     /// Ruta a la base de datos SQLite de la biblioteca.
     #[arg(long, global = true)]
     db: Option<PathBuf>,
+
+    /// Ruta al socket Unix IPC de `ainsuca-desktop`.
+    #[arg(long, global = true)]
+    socket: Option<PathBuf>,
+
+    /// Salida estructurada en JSON (ideal para agentes IA y automatización).
+    #[arg(long, global = true)]
+    json: bool,
 
     #[command(subcommand)]
     command: Commands,
@@ -46,6 +61,22 @@ enum Commands {
         #[arg(long, default_value_t = 20)]
         limit: usize,
     },
+    /// Lista álbumes de la biblioteca local.
+    Albums {
+        #[arg(long)]
+        query: Option<String>,
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+    },
+    /// Lista pistas de la biblioteca local (por álbum, artista o todas).
+    Tracks {
+        #[arg(long)]
+        album: Option<String>,
+        #[arg(long)]
+        artist: Option<String>,
+        #[arg(long, default_value_t = 100)]
+        limit: usize,
+    },
     /// Lista los artistas con más pistas.
     Artists {
         #[arg(long, default_value_t = 25)]
@@ -53,8 +84,6 @@ enum Commands {
     },
     /// Detecta pistas duplicadas (solo lectura; nunca borra archivos).
     Duplicates {
-        #[arg(long)]
-        json: bool,
         #[arg(long, default_value_t = 30)]
         limit: usize,
     },
@@ -75,8 +104,6 @@ enum Commands {
         target: String,
         #[arg(long, default_value_t = 72)]
         width: usize,
-        #[arg(long)]
-        json: bool,
     },
     /// Mide sonoridad EBU R128 (LUFS, LRA, True Peak y ReplayGain 2.0).
     Loudness { file: PathBuf },
@@ -102,6 +129,94 @@ enum Commands {
     },
     /// Abre el reproductor interactivo de terminal (TUI) con Moodbar en color real y EQ.
     Tui,
+    // --- Control en vivo de `ainsuca-desktop` vía IPC ---
+    /// Estado actual del reproductor de escritorio (pista, progreso, volumen, EQ, cola).
+    Status,
+    /// Alterna reproducción / pausa en `ainsuca-desktop`.
+    Toggle,
+    /// Reanuda reproducción en `ainsuca-desktop`.
+    Resume,
+    /// Pausa reproducción en `ainsuca-desktop`.
+    Pause,
+    /// Detiene reproducción en `ainsuca-desktop`.
+    Stop,
+    /// Siguiente canción en `ainsuca-desktop`.
+    Next,
+    /// Canción anterior (o inicio) en `ainsuca-desktop`.
+    Prev,
+    /// Salta a `SEG`, `+SEG` o `-SEG` en `ainsuca-desktop`.
+    Seek { target: String },
+    /// Ajusta volumen (`0.0` a `1.5`) en `ainsuca-desktop`.
+    Volume { value: f32 },
+    /// Silencia/activa audio (`on`, `off`, `toggle`).
+    Mute { state: Option<String> },
+    /// Activa/desactiva aleatorio (`on`, `off`, `toggle`).
+    Shuffle { state: Option<String> },
+    /// Cambia repetición (`off`, `all`, `one`).
+    Repeat { mode: String },
+    /// Ajusta EQ (`Plano`, `Rock`, `Graves`, `Vocal`, `Electrónica` o 10 bandas CSV).
+    Eq { value: String },
+    /// Ajusta preamp en dB (`-12` a `+12`).
+    Preamp { db: f32 },
+    /// Activa/desactiva ReplayGain (`on`, `off`, `toggle`).
+    Rg { state: Option<String> },
+    /// Cambia vista en `ainsuca-desktop` (`home`, `now`, `lyrics`, `albums`, `tracks`, `artists`, `radio`, `stream`, `queue`, `eq`, `duplicates`, `settings`).
+    Open { page: String },
+    /// Trae la ventana de `ainsuca-desktop` al frente.
+    Raise,
+    /// Cierra limpiamente `ainsuca-desktop`.
+    Quit,
+    /// Muestra una notificación breve dentro de `ainsuca-desktop`.
+    Notify { msg: String },
+    /// Reproduce una canción local en `ainsuca-desktop` por ID, ruta o búsqueda FTS5.
+    PlayTrack { target: String },
+    /// Reproduce un álbum completo en `ainsuca-desktop`.
+    PlayAlbum {
+        album: String,
+        #[arg(long, default_value = "")]
+        artist: String,
+    },
+    /// Reproduce todas las canciones de un artista en `ainsuca-desktop`.
+    PlayArtist { artist: String },
+    /// Envía un comando JSON crudo al socket IPC (acceso universal para agentes IA).
+    Ipc {
+        cmd: String,
+        #[arg(default_value = "{}")]
+        args: String,
+    },
+    /// Gestión remota de la cola en `ainsuca-desktop`.
+    Queue {
+        #[command(subcommand)]
+        sub: QueueCmd,
+    },
+    /// Gestión completa de playlists (CRUD, importar/exportar, sugeridas, reproducir).
+    Playlist {
+        #[command(subcommand)]
+        sub: PlaylistCmd,
+    },
+    /// Radio en vivo (Radio Browser API y SomaFM).
+    Radio {
+        #[command(subcommand)]
+        sub: RadioCmd,
+    },
+    /// Streaming abierto y descargas (MusicMP3, Audius, HearThis, Archive.org).
+    Stream {
+        #[command(subcommand)]
+        sub: StreamCmd,
+    },
+    /// Letras sincronizadas (LRCLIB + SQLite offline + en vivo).
+    Lyrics {
+        #[command(subcommand)]
+        sub: LyricsCmd,
+    },
+    /// Fotos y biografía/reseña de artista y álbum (Deezer + Wikipedia).
+    Info {
+        artist: String,
+        #[arg(default_value = "")]
+        album: String,
+    },
+    /// Descubrimiento de artistas, álbumes y canciones similares.
+    Discover { seeds: Vec<String> },
 }
 
 fn default_db_path() -> PathBuf {
@@ -275,12 +390,29 @@ fn run_batch_replaygain(db: &mut LibraryDb, all: bool, limit: Option<usize>, job
 fn main() -> Result<()> {
     let cli = Cli::parse();
     let db_path = cli.db.unwrap_or_else(default_db_path);
+    let socket = cli.socket.unwrap_or_else(default_socket_path);
+    let as_json = cli.json;
 
     match cli.command {
         Commands::Scan { dir, prune } => {
             let mut db = LibraryDb::open(&db_path)?;
             let report = scan_directory(&mut db, &dir, prune)?;
             let stats = db.stats()?;
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "elapsed_ms": report.elapsed_ms,
+                        "scanned_files": report.scanned_files,
+                        "added_or_updated": report.added_or_updated,
+                        "skipped_unchanged": report.skipped_unchanged,
+                        "pruned_missing": report.pruned_missing,
+                        "errors": report.errors,
+                        "stats": stats,
+                    }))?
+                );
+                return Ok(());
+            }
             println!("Ainsuca — Escaneo completado en {} ms", report.elapsed_ms);
             println!("  Base de datos:       {}", db_path.display());
             println!("  Archivos hallados:   {}", report.scanned_files);
@@ -302,6 +434,10 @@ fn main() -> Result<()> {
         Commands::Stats => {
             let db = LibraryDb::open(&db_path)?;
             let s = db.stats()?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&s)?);
+                return Ok(());
+            }
             let gb = s.total_size_bytes as f64 / 1_073_741_824.0;
             println!("Ainsuca — Estadísticas ({})", db_path.display());
             println!("  Pistas:              {}", s.total_tracks);
@@ -321,6 +457,10 @@ fn main() -> Result<()> {
         Commands::Search { query, limit } => {
             let db = LibraryDb::open(&db_path)?;
             let results = db.search(&query, limit)?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&results)?);
+                return Ok(());
+            }
             if results.is_empty() {
                 println!("Sin resultados para \"{query}\".");
                 return Ok(());
@@ -328,8 +468,9 @@ fn main() -> Result<()> {
             for t in results {
                 let mood_flag = if t.mood_path.is_some() { "[mood]" } else { "      " };
                 println!(
-                    "{mood_flag} {:>5} | {} — {} ({}) [{}]",
+                    "{mood_flag} {:>5} | [id={}] {} — {} ({}) [{}]",
                     format_ms(t.duration_ms),
+                    t.id,
                     t.artist,
                     t.title,
                     t.album,
@@ -337,16 +478,59 @@ fn main() -> Result<()> {
                 );
             }
         }
+        Commands::Albums { query, limit } => {
+            let db = LibraryDb::open(&db_path)?;
+            let mut list = db.list_albums(query.as_deref())?;
+            list.truncate(limit);
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&list)?);
+            } else {
+                for a in list {
+                    println!("• {} — {} ({} pistas, {})", a.artist, a.album, a.track_count, a.format);
+                }
+            }
+        }
+        Commands::Tracks {
+            album,
+            artist,
+            limit,
+        } => {
+            let db = LibraryDb::open(&db_path)?;
+            let mut list = if let Some(alb) = album {
+                db.list_tracks_by_album(&alb, artist.as_deref().unwrap_or(""))?
+            } else if let Some(art) = artist {
+                db.list_tracks_by_artist(&art)?
+            } else {
+                db.list_tracks(None)?
+            };
+            list.truncate(limit);
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&list)?);
+            } else {
+                for t in list {
+                    println!("[id={}] {:>5} | {} — {} ({})", t.id, format_ms(t.duration_ms), t.artist, t.title, t.album);
+                }
+            }
+        }
         Commands::Artists { limit } => {
             let db = LibraryDb::open(&db_path)?;
-            for (artist, count) in db.list_artists(limit)? {
+            let rows = db.list_artists(limit)?;
+            if as_json {
+                let out: Vec<Value> = rows
+                    .into_iter()
+                    .map(|(artist, count)| json!({ "artist": artist, "track_count": count }))
+                    .collect();
+                println!("{}", serde_json::to_string_pretty(&out)?);
+                return Ok(());
+            }
+            for (artist, count) in rows {
                 println!("{count:>4}  {artist}");
             }
         }
-        Commands::Duplicates { json, limit } => {
+        Commands::Duplicates { limit } => {
             let db = LibraryDb::open(&db_path)?;
             let report = find_duplicates(db.list_tracks(None)?);
-            if json {
+            if as_json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
                 return Ok(());
             }
@@ -395,11 +579,7 @@ fn main() -> Result<()> {
             let mut db = LibraryDb::open(&db_path)?;
             run_batch_replaygain(&mut db, all, limit, jobs)?;
         }
-        Commands::Mood {
-            target,
-            width,
-            json,
-        } => {
+        Commands::Mood { target, width } => {
             let target_path = Path::new(&target);
                 let (label, mood_path) = if target_path.is_file() {
                 (target.clone(), target_path.to_path_buf())
@@ -415,7 +595,7 @@ fn main() -> Result<()> {
 
             let width = width.max(1);
             let mood = Moodbar::from_path(&mood_path)?;
-            if json {
+            if as_json {
                 let compact = mood.downsample(width);
                 println!("{}", serde_json::to_string(&compact)?);
             } else {
@@ -428,6 +608,21 @@ fn main() -> Result<()> {
         Commands::Loudness { file } => {
             let start = Instant::now();
             let report = measure_file_loudness(&file)?;
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "file": file.to_string_lossy(),
+                        "duration_ms": report.duration_ms,
+                        "integrated_lufs": report.integrated_lufs,
+                        "loudness_range_lu": report.loudness_range_lu,
+                        "true_peak_dbtp": report.true_peak_dbtp,
+                        "replaygain_gain_db": report.replaygain_gain_db,
+                        "elapsed_ms": start.elapsed().as_millis(),
+                    }))?
+                );
+                return Ok(());
+            }
             println!("Ainsuca — EBU R128 ({} ms)", start.elapsed().as_millis());
             println!("  Archivo:             {}", file.display());
             println!("  Duración medida:     {}", format_ms(report.duration_ms));
@@ -579,6 +774,111 @@ fn main() -> Result<()> {
             let db = LibraryDb::open(&db_path)?;
             tui::run_tui(db)?;
         }
+        Commands::Status => {
+            print_val(&ipc_call(&socket, "status", json!({}))?, as_json)?;
+        }
+        Commands::Toggle => {
+            print_val(&ipc_call(&socket, "toggle", json!({}))?, as_json)?;
+        }
+        Commands::Resume => {
+            print_val(&ipc_call(&socket, "play", json!({}))?, as_json)?;
+        }
+        Commands::Pause => {
+            print_val(&ipc_call(&socket, "pause", json!({}))?, as_json)?;
+        }
+        Commands::Stop => {
+            print_val(&ipc_call(&socket, "stop", json!({}))?, as_json)?;
+        }
+        Commands::Next => {
+            print_val(&ipc_call(&socket, "next", json!({}))?, as_json)?;
+        }
+        Commands::Prev => {
+            print_val(&ipc_call(&socket, "prev", json!({}))?, as_json)?;
+        }
+        Commands::Seek { target } => {
+            print_val(&ipc_call(&socket, "seek", parse_seek_arg(&target)?)?, as_json)?;
+        }
+        Commands::Volume { value } => {
+            print_val(&ipc_call(&socket, "volume", json!({ "value": value }))?, as_json)?;
+        }
+        Commands::Mute { state } => {
+            let args = match parse_toggle_arg(state.as_deref()) {
+                Some(b) => json!({ "state": b }),
+                None => json!({}),
+            };
+            print_val(&ipc_call(&socket, "mute", args)?, as_json)?;
+        }
+        Commands::Shuffle { state } => {
+            let args = match parse_toggle_arg(state.as_deref()) {
+                Some(b) => json!({ "state": b }),
+                None => json!({}),
+            };
+            print_val(&ipc_call(&socket, "shuffle", args)?, as_json)?;
+        }
+        Commands::Repeat { mode } => {
+            print_val(&ipc_call(&socket, "repeat", json!({ "mode": mode }))?, as_json)?;
+        }
+        Commands::Eq { value } => {
+            let args = if value.contains(',') {
+                let gains = parse_eq(&value)?;
+                json!({ "gains": gains })
+            } else {
+                json!({ "preset": value })
+            };
+            print_val(&ipc_call(&socket, "eq", args)?, as_json)?;
+        }
+        Commands::Preamp { db } => {
+            print_val(&ipc_call(&socket, "preamp", json!({ "db": db }))?, as_json)?;
+        }
+        Commands::Rg { state } => {
+            let args = match parse_toggle_arg(state.as_deref()) {
+                Some(b) => json!({ "enabled": b }),
+                None => json!({}),
+            };
+            print_val(&ipc_call(&socket, "replaygain", args)?, as_json)?;
+        }
+        Commands::Open { page } => {
+            print_val(&ipc_call(&socket, "navigate", json!({ "page": page }))?, as_json)?;
+        }
+        Commands::Raise => {
+            print_val(&ipc_call(&socket, "raise", json!({}))?, as_json)?;
+        }
+        Commands::Quit => {
+            print_val(&ipc_call(&socket, "quit", json!({}))?, as_json)?;
+        }
+        Commands::Notify { msg } => {
+            print_val(&ipc_call(&socket, "toast", json!({ "msg": msg }))?, as_json)?;
+        }
+        Commands::PlayTrack { target } => {
+            let args = if let Ok(id) = target.parse::<i64>() {
+                json!({ "track_id": id })
+            } else if Path::new(&target).exists() {
+                json!({ "path": target })
+            } else {
+                json!({ "query": target })
+            };
+            print_val(&ipc_call(&socket, "play_track", args)?, as_json)?;
+        }
+        Commands::PlayAlbum { album, artist } => {
+            print_val(
+                &ipc_call(&socket, "play_album", json!({ "album": album, "artist": artist }))?,
+                as_json,
+            )?;
+        }
+        Commands::PlayArtist { artist } => {
+            print_val(&ipc_call(&socket, "play_artist", json!({ "artist": artist }))?, as_json)?;
+        }
+        Commands::Ipc { cmd, args } => {
+            let parsed: Value = serde_json::from_str(&args).context("args JSON inválido")?;
+            print_val(&ipc_call(&socket, &cmd, parsed)?, as_json)?;
+        }
+        Commands::Queue { sub } => handle_queue(&socket, sub, as_json)?,
+        Commands::Playlist { sub } => handle_playlist(&db_path, &socket, sub, as_json)?,
+        Commands::Radio { sub } => handle_radio(&socket, sub, as_json)?,
+        Commands::Stream { sub } => handle_stream(&socket, sub, as_json)?,
+        Commands::Lyrics { sub } => handle_lyrics(&db_path, &socket, sub, as_json)?,
+        Commands::Info { artist, album } => handle_info(&artist, &album, as_json)?,
+        Commands::Discover { seeds } => handle_discover(&seeds, as_json)?,
     }
 
     Ok(())

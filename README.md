@@ -4,7 +4,7 @@
 
 Reproductor de música local, radio y streaming abierto **100% Rust puro**, con aplicación de escritorio nativa (**`ainsuca-desktop`**, construida con **Iced 0.14** + `wgpu`/`tiny-skia` en Wayland/X11) y utilidades CLI/TUI (**`ainsuca`**).
 
-- **Estado actual:** `v0.1.0-alpha.0` — Interfaz editorial **Ainsuca Obsidian** totalmente personalizable desde Ajustes (6 temas, 6 acentos, estilo de superficies, esquinas, escala tipográfica, oscuridad del fondo ambiental y halos), layout vertical móvil con **navegación fija arriba y controles con Moodbar fijos abajo en todas las vistas**, **auto-scroll tipográfico preciso de letras** (`LRCLIB` + edición + SQLite), **filtros y ordenamiento** en toda la app, **gestión completa de playlists (`M3U/M3U8/PLS`, sugeridas algorítmicas y Moodbar)**, **descubrimiento modesto desde streaming (`Deezer` → `MusicMP3`)** y **descarga desde Streaming** (Descargas o Biblioteca organizada).  
+- **Estado actual:** `v0.1.0-alpha.0` — Interfaz editorial **Ainsuca Obsidian** totalmente personalizable desde Ajustes, **integración MPRIS2 (D-Bus) para KDE Plasma / controles globales / Plasma Flex Hub con `coverart` (`mpris:artUrl`)**, **socket IPC JSON-lines + CLI completo con `--json` para agentes IA y scripts**, **PWA instalable (`apps/ainsuca-web/`)**, **APK Android (`scripts/build-android-apk.py`)**, layout vertical móvil con navegación fija arriba y controles + Moodbar fijos abajo en todas las vistas, auto-scroll tipográfico preciso de letras (`LRCLIB` + edición + SQLite), filtros y ordenamiento, playlists (`M3U/M3U8/PLS`, sugeridas algorítmicas y Moodbar), descubrimiento desde streaming y descargas organizadas.  
 **Licencia:** MIT ([LICENSE](LICENSE)) — dependencias principales bajo MIT/Apache-2.0 y `Symphonia` bajo MPL-2.0 (sin dependencias GPL obligatorias). `Cargo.lock` se versiona para compilaciones reproducibles.
 
 ## Aplicación de escritorio (`ainsuca-desktop`)
@@ -28,19 +28,29 @@ Diseño **Ainsuca Obsidian** (negro cálido `#0A0907`, elevación tonal sin bord
 - **Radio en vivo:** **Radio Browser API** (mirrors `de1`/`at1`/`fi1`/`all`: `Colombia`, `Top Mundial`, `Rock`, `Electrónica`, `Jazz`, `Salsa`, `Ambient`, `Clásica` y búsqueda) + **SomaFM** (sin anuncios), con onda animada `EN VIVO` y EQ de 10 bandas.
 - **Streaming:** **MusicMP3 ★** (fuente principal por categorías/géneros, álbumes y búsqueda directa de canciones) + **Audius**, **HearThis.at** e **Internet Archive / Archive.org**.
 
+- **Integración de escritorio Linux (MPRIS2 D-Bus):** expone `org.mpris.MediaPlayer2.ainsuca` con `PlaybackStatus`, `Metadata` (`xesam:title`, `xesam:artist`, `xesam:album`, `mpris:length`, `mpris:artUrl` vía `file://` en caché o `https://`), `Seeked`, `Shuffle`, `LoopStatus`, `Volume`, `Raise` y `Quit`. Compatible con teclas multimedia globales, el widget de **KDE Plasma Media Player**, **Plasma Flex Hub** y `mpris-scrobbler`.
+- **CLI completo para agentes IA y scripts (`ainsuca`):** `--json` global y `--socket` para controlar `ainsuca-desktop` en vivo (`status`, `toggle`, `pause`, `resume`, `stop`, `next`, `prev`, `seek +10|-5|30`, `volume`, `mute`, `shuffle`, `repeat`, `eq`, `preamp`, `rg`, `open`, `raise`, `quit`, `notify`, `play-track`, `play-album`, `play-artist`, `ipc`), más `queue`, `playlist`, `radio`, `stream` (incluye descarga), `lyrics`, `info`, `discover`, `albums`, `tracks`, `search`, `scan`, `duplicates`, `replaygain`, `mood`, `loudness` y `tui`.
+- **PWA y Android APK:** `apps/ainsuca-web/` es una PWA instalable lista para GitHub Pages (Radio Browser, SomaFM, Audius, HearThis, Archive.org, letras sincronizadas LRCLIB, archivos locales, EQ Web Audio de 10 bandas y Media Session API). `scripts/build-android-apk.py` genera el APK firmado sin Gradle embebiendo la PWA offline.
+
 ### Lanzamiento en Fedora KDE Plasma
 
-El repositorio incluye ícono SVG y lanzador `.desktop` en [packaging/linux/](packaging/linux/):
+El repositorio incluye ícono SVG, lanzador `.desktop` y script de instalación local en [packaging/linux/](packaging/linux/):
 
 ```bash
-# Ejecutar directamente
-./target/release/ainsuca-desktop
-
-# Instalar lanzador e ícono en el menú de aplicaciones
-mkdir -p ~/.local/share/icons/hicolor/scalable/apps ~/.local/share/applications
-cp packaging/linux/ainsuca.svg ~/.local/share/icons/hicolor/scalable/apps/ainsuca.svg
-cp packaging/linux/ainsuca.desktop ~/.local/share/applications/ainsuca.desktop
+# Instalar binarios release, ícono y lanzador KDE
+./packaging/linux/install-local.sh
 ```
+
+### Android APK (sin Gradle)
+
+```bash
+python3 scripts/build-android-apk.py
+adb install -r dist/Ainsuca-android-v0.1.0-alpha.0.apk
+```
+
+### PWA (GitHub Pages)
+
+El flujo `.github/workflows/pages.yml` publica automáticamente `apps/ainsuca-web/` en GitHub Pages cuando se habilita *Settings → Pages → Source: GitHub Actions*.
 
 ## Estructura del Workspace
 

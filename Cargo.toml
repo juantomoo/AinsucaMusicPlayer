@@ -65,6 +65,7 @@ symphonia = { version = "0.6", default-features = false, features = [
 thiserror = "2.0"
 ureq = { version = "3.6", default-features = false, features = ["native-tls", "json", "gzip"] }
 walkdir = "3.1"
+zbus = "5"
 
 [profile.release]
 lto = "thin"
