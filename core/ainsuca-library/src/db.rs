@@ -173,10 +173,10 @@ impl LibraryDb {
                     cover_path = excluded.cover_path,
                     has_embedded_cover = excluded.has_embedded_cover,
                     mood_path = excluded.mood_path,
-                    rg_track_gain_db = excluded.rg_track_gain_db,
-                    rg_track_peak = excluded.rg_track_peak,
-                    rg_album_gain_db = excluded.rg_album_gain_db,
-                    rg_album_peak = excluded.rg_album_peak",
+                    rg_track_gain_db = COALESCE(excluded.rg_track_gain_db, tracks.rg_track_gain_db),
+                    rg_track_peak = COALESCE(excluded.rg_track_peak, tracks.rg_track_peak),
+                    rg_album_gain_db = COALESCE(excluded.rg_album_gain_db, tracks.rg_album_gain_db),
+                    rg_album_peak = COALESCE(excluded.rg_album_peak, tracks.rg_album_peak)",
             )?;
             for t in tracks {
                 stmt.execute(params![
@@ -255,6 +255,71 @@ impl LibraryDb {
             tracks.push(row?);
         }
         Ok(tracks)
+    }
+
+    pub fn list_tracks(&self, limit: Option<usize>) -> Result<Vec<Track>> {
+        let sql = match limit {
+            Some(lim) => format!(
+                "SELECT {TRACK_COLUMNS} FROM tracks \
+                 ORDER BY artist COLLATE NOCASE ASC, album COLLATE NOCASE ASC, \
+                 COALESCE(disc_number, 1) ASC, COALESCE(track_number, 0) ASC, \
+                 title COLLATE NOCASE ASC LIMIT {lim}"
+            ),
+            None => format!(
+                "SELECT {TRACK_COLUMNS} FROM tracks \
+                 ORDER BY artist COLLATE NOCASE ASC, album COLLATE NOCASE ASC, \
+                 COALESCE(disc_number, 1) ASC, COALESCE(track_number, 0) ASC, \
+                 title COLLATE NOCASE ASC"
+            ),
+        };
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map([], row_to_track)?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into)
+    }
+
+    pub fn tracks_for_replaygain(
+        &self,
+        only_missing: bool,
+        limit: Option<usize>,
+    ) -> Result<Vec<(i64, String)>> {
+        let where_clause = if only_missing {
+            "WHERE rg_track_gain_db IS NULL OR rg_track_peak IS NULL"
+        } else {
+            ""
+        };
+        let limit_clause = match limit {
+            Some(lim) => format!("LIMIT {lim}"),
+            None => String::new(),
+        };
+        let sql = format!("SELECT id, path FROM tracks {where_clause} ORDER BY id ASC {limit_clause}");
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into)
+    }
+
+    pub fn update_replaygain_batch(&mut self, entries: &[(i64, f64, f64)]) -> Result<usize> {
+        let tx = self.conn.transaction()?;
+        let mut updated = 0usize;
+        {
+            let mut stmt = tx.prepare_cached(
+                "UPDATE tracks SET rg_track_gain_db = ?1, rg_track_peak = ?2 WHERE id = ?3",
+            )?;
+            for &(id, gain_db, peak) in entries {
+                updated += stmt.execute(params![gain_db, peak, id])?;
+            }
+        }
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    pub fn increment_play_count(&self, track_id: i64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE tracks SET play_count = play_count + 1 WHERE id = ?1",
+            params![track_id],
+        )?;
+        Ok(())
     }
 
     pub fn list_artists(&self, limit: usize) -> Result<Vec<(String, u64)>> {

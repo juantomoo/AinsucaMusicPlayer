@@ -20,7 +20,8 @@ core/ainsuca-queue     ──┘
 - **Metadatos (`lofty 0.26`):** Lee título, artista, álbum, álbum artista, género, año, número de pista/disco, duración, bitrate, sample rate, canales, detección de carátula embebida y etiquetas ReplayGain (`REPLAYGAIN_TRACK_GAIN`, `REPLAYGAIN_TRACK_PEAK`, `REPLAYGAIN_ALBUM_GAIN`, `REPLAYGAIN_ALBUM_PEAK`). Si faltan tags, infiere `Artista - Título` desde el nombre de archivo.
 - **Portadas externas:** Prioriza `cover.*`, `folder.*`, `front.*`, `album.*` en la carpeta de la pista o una única imagen `.jpg`/`.png`/`.webp` presente en ese directorio.
 - **Moodbar (`moodbar.rs`):** Soporta el formato estándar de 3.000 bytes (1.000 muestras `RGB` de 8 bits). Busca `.{stem}.mood` (convención Amarok/Strawberry/Clementine) o `{stem}.mood` junto al audio, con *fallback* insensible a mayúsculas. Permite renderizar barras truecolor ANSI en terminal o exportar los 1.000 puntos RGB como JSON/downsampling para UI.
-- **Persistencia (`db.rs`):** SQLite (`rusqlite` `bundled`, modo WAL) con tabla `tracks`, tabla virtual `tracks_fts` (FTS5 sincronizado por triggers sobre título, artista, álbum, género y ruta), y tablas `playlists` / `playlist_tracks`.
+- **Detector de duplicados (`duplicates.rs`):** Solo lectura. Agrupa por `(artista normalizado, título normalizado)` (sin tildes ni puntuación) y proximidad de duración (`±2,5 s`). Puntúa cada copia (lossless > bitrate > `.mood` > portada > tamaño) para recomendar cuál conservar y calcular el espacio recuperable.
+- **Persistencia (`db.rs`):** SQLite (`rusqlite` `bundled`, modo WAL) con tabla `tracks`, tabla virtual `tracks_fts` (FTS5 sincronizado por triggers sobre título, artista, álbum, género y ruta), tablas `playlists` / `playlist_tracks`, `play_count`, actualización masiva transaccional de ReplayGain (`COALESCE` en upsert para no perder mediciones al re-escanear) y exportación ordenada para UI.
 
 ### 2. `ainsuca-audio`
 - **Decodificador (`decoder.rs`):** `Symphonia 0.6.1` con entrega de PCM `f32` entrelazado, información exacta de flujo (`StreamInfo`), búsqueda temporal (`seek_to_ms`) y manejo de EOF `Ok(None)` de 0.6.
@@ -32,14 +33,18 @@ core/ainsuca-queue     ──┘
   - Trait `AudioSink` agnóstico del SO.
   - `NullSink` para tests automatizados, CI y benchmarks sin hardware.
   - `PipeWireCatSink` (`pw-cat --playback --raw --format f32`) para reproducción inmediata en Fedora Linux sin dependencias `-devel`.
-  - *Seams preparados para Fase 1:* `CpalSink` (PipeWire/ALSA/WASAPI/CoreAudio) y `OboeSink` (Android AAudio/OpenSL ES).
-- **Motor (`engine.rs`):** Hilo dedicado de audio con cola de comandos (`Play`, `Pause`, `Resume`, `Stop`, `Seek`, `SetVolume`, `SetEq`, `SetReplayGain`) y estado atómico/compartido. Incluye **pre-apertura del siguiente track (Dual-Deck ligero)** para transiciones *gapless* cuando coinciden frecuencia de muestreo y canales (en Fase 1 se añadirá `rubato` para remuestreo sin cortes entre pistas heterogéneas).
+  - *Seams preparados para siguiente etapa:* `CpalSink` (PipeWire/ALSA/WASAPI/CoreAudio) y `OboeSink` (Android AAudio/OpenSL ES).
+- **Motor (`engine.rs`):** Hilo dedicado de audio con `PlayItem` (ruta + ReplayGain por pista), comandos `Play`, `PlayNow`, `SetUpcoming`, `Pause`, `Resume`, `Stop`, `SeekMs`, `SetVolume`, `SetReplayGainEnabled`, `SetPreampDb`, `SetEqGains`, `Next` y `Shutdown`. Pre-abre la siguiente pista (Dual-Deck ligero) en los últimos 3 s y expone contadores `auto_transitions` / `eos_events` para mantener sincronizada `ainsuca-queue`.
 
 ### 3. `ainsuca-queue`
 - Cola ordenada con `PlayNext`, `Push`, `Remove`, `Move`, `JumpTo`, `Clear`.
 - Modos de repetición: `Off`, `All`, `One`.
 - **Shuffle** Fisher-Yates determinista (inyectable por semilla para tests reproducibles), preservando la pista actual en primera posición del orden mezclado.
 - Historial acotado y pila **Undo / Redo** de mutaciones de cola.
+
+### 4. `apps/ainsuca-cli` (CLI + TUI `ratatui`)
+- Comandos: `scan`, `stats`, `search`, `artists`, `duplicates`, `replaygain` (lote paralelo con `std::thread::scope`), `mood`, `loudness`, `play` (`--replaygain`, `--eq`, `--shuffle`) y `tui`.
+- **`tui.rs` (`ratatui 0.30` + `crossterm 0.29`):** vistas `Biblioteca`, `Cola` y `EQ` (5 presets), búsqueda FTS5 en vivo, *guard* `Drop` de restauración de terminal y barra de progreso cromática real de **24 bits** construida desde los `.mood` (color pleno reproducido, cursor blanco, futuro atenuado al 38%).
 
 ## Seguridad e higiene de licencias
 

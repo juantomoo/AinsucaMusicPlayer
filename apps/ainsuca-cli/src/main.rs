@@ -1,11 +1,15 @@
+mod tui;
+
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use ainsuca_audio::{
-    EQ_BAND_COUNT, EngineCommand, EngineHandle, PlaybackState, measure_file_loudness,
+    EQ_BAND_COUNT, EngineCommand, EngineHandle, PlayItem, PlaybackState, measure_file_loudness,
 };
-use ainsuca_library::{LibraryDb, Moodbar, scan_directory};
+use ainsuca_library::{LibraryDb, Moodbar, find_duplicates, scan_directory};
 use ainsuca_queue::PlayQueue;
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
@@ -14,7 +18,7 @@ use clap::{Parser, Subcommand};
 #[command(
     name = "ainsuca",
     version,
-    about = "Ainsuca — Reproductor de música local en Rust (CLI Fase 0)"
+    about = "Ainsuca — Reproductor de música local en Rust puro"
 )]
 struct Cli {
     /// Ruta a la base de datos SQLite de la biblioteca.
@@ -47,6 +51,25 @@ enum Commands {
         #[arg(long, default_value_t = 25)]
         limit: usize,
     },
+    /// Detecta pistas duplicadas (solo lectura; nunca borra archivos).
+    Duplicates {
+        #[arg(long)]
+        json: bool,
+        #[arg(long, default_value_t = 30)]
+        limit: usize,
+    },
+    /// Analiza sonoridad EBU R128 en lote y guarda ReplayGain 2.0 en SQLite.
+    Replaygain {
+        /// Analiza también pistas que ya tengan ReplayGain guardado.
+        #[arg(long)]
+        all: bool,
+        /// Número máximo de pistas a procesar en esta ejecución.
+        #[arg(long)]
+        limit: Option<usize>,
+        /// Hilos paralelos (por defecto núcleos disponibles, máx. 8).
+        #[arg(long)]
+        jobs: Option<usize>,
+    },
     /// Inspecciona y renderiza un Moodbar (.mood) buscando por ruta directa o por consulta FTS5.
     Mood {
         target: String,
@@ -73,7 +96,12 @@ enum Commands {
         /// Mezcla la lista de reproducción usando Fisher-Yates (ainsuca-queue).
         #[arg(long)]
         shuffle: bool,
+        /// Aplica ReplayGain 2.0 desde la base de datos SQLite si la pista fue analizada.
+        #[arg(long)]
+        replaygain: bool,
     },
+    /// Abre el reproductor interactivo de terminal (TUI) con Moodbar en color real y EQ.
+    Tui,
 }
 
 fn default_db_path() -> PathBuf {
@@ -83,8 +111,7 @@ fn default_db_path() -> PathBuf {
         return PathBuf::from(xdg).join("ainsuca").join("library.db");
     }
     if let Ok(home) = std::env::var("HOME") {
-        return PathBuf::from(home)
-            .join(".local/share/ainsuca/library.db");
+        return PathBuf::from(home).join(".local/share/ainsuca/library.db");
     }
     PathBuf::from("ainsuca-library.db")
 }
@@ -113,6 +140,96 @@ fn parse_eq(raw: &str) -> Result<[f32; EQ_BAND_COUNT]> {
     let mut arr = [0.0_f32; EQ_BAND_COUNT];
     arr.copy_from_slice(&parts);
     Ok(arr)
+}
+
+fn run_batch_replaygain(db: &mut LibraryDb, all: bool, limit: Option<usize>, jobs: Option<usize>) -> Result<()> {
+    let targets = db.tracks_for_replaygain(!all, limit)?;
+    let total = targets.len();
+    if total == 0 {
+        println!("Todas las pistas ya tienen ReplayGain 2.0 calculado.");
+        return Ok(());
+    }
+
+    let workers = jobs
+        .unwrap_or_else(|| {
+            thread::available_parallelism()
+                .map(|n| n.get().min(8))
+                .unwrap_or(2)
+        })
+        .max(1)
+        .min(total);
+
+    println!("Ainsuca — Análisis EBU R128 en lote ({total} pistas, {workers} hilos)");
+    let started = Instant::now();
+    let cursor = AtomicUsize::new(0);
+    let done = AtomicUsize::new(0);
+    let results: Mutex<Vec<(i64, f64, f64)>> = Mutex::new(Vec::with_capacity(total));
+    let errors: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    let targets_arc = Arc::new(targets);
+
+    thread::scope(|s| {
+        for _ in 0..workers {
+            let targets_ref = Arc::clone(&targets_arc);
+            let cursor_ref = &cursor;
+            let done_ref = &done;
+            let results_ref = &results;
+            let errors_ref = &errors;
+            s.spawn(move || {
+                loop {
+                    let idx = cursor_ref.fetch_add(1, Ordering::Relaxed);
+                    if idx >= total {
+                        break;
+                    }
+                    let (id, path_str) = &targets_ref[idx];
+                    match measure_file_loudness(Path::new(path_str)) {
+                        Ok(r) if r.replaygain_gain_db.is_finite() => {
+                            let peak = if r.true_peak_linear.is_finite() && r.true_peak_linear > 0.0 {
+                                r.true_peak_linear
+                            } else {
+                                1.0
+                            };
+                            results_ref
+                                .lock()
+                                .unwrap()
+                                .push((*id, r.replaygain_gain_db, peak));
+                        }
+                        Ok(_) => {
+                            errors_ref
+                                .lock()
+                                .unwrap()
+                                .push(format!("{path_str}: LUFS no finito (silencio)"));
+                        }
+                        Err(e) => {
+                            errors_ref
+                                .lock()
+                                .unwrap()
+                                .push(format!("{path_str}: {e}"));
+                        }
+                    }
+                    let n = done_ref.fetch_add(1, Ordering::Relaxed) + 1;
+                    if n.is_multiple_of(50) || n == total {
+                        eprintln!("  Progreso: {n}/{total}");
+                    }
+                }
+            });
+        }
+    });
+
+    let entries = results.into_inner().unwrap();
+    let updated = db.update_replaygain_batch(&entries)?;
+    let errs = errors.into_inner().unwrap();
+
+    println!(
+        "Completado en {:.2} s — guardadas: {updated}/{total}",
+        started.elapsed().as_secs_f64()
+    );
+    if !errs.is_empty() {
+        println!("Omitidas por error ({}):", errs.len());
+        for err in errs.iter().take(5) {
+            println!("  - {err}");
+        }
+    }
+    Ok(())
 }
 
 fn main() -> Result<()> {
@@ -155,7 +272,7 @@ fn main() -> Result<()> {
             println!("  Con Moodbar (.mood): {}", s.with_moodbar);
             println!("  Portada embebida:    {}", s.with_embedded_cover);
             println!("  Portada en carpeta:  {}", s.with_external_cover);
-            println!("  Con ReplayGain tag:  {}", s.with_replaygain);
+            println!("  Con ReplayGain:      {}", s.with_replaygain);
             println!("  Formatos:");
             for f in &s.formats {
                 println!("    - {:6} {}", f.format, f.count);
@@ -185,6 +302,58 @@ fn main() -> Result<()> {
             for (artist, count) in db.list_artists(limit)? {
                 println!("{count:>4}  {artist}");
             }
+        }
+        Commands::Duplicates { json, limit } => {
+            let db = LibraryDb::open(&db_path)?;
+            let report = find_duplicates(db.list_tracks(None)?);
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+                return Ok(());
+            }
+            let mb = report.total_reclaimable_bytes as f64 / 1_048_576.0;
+            println!(
+                "Ainsuca — Duplicados detectados (solo lectura): {} grupos, {} archivos redundantes, {:.1} MiB recuperables",
+                report.duplicate_group_count, report.redundant_file_count, mb
+            );
+            for (i, g) in report.groups.iter().take(limit).enumerate() {
+                println!(
+                    "\n{}. {} — {} ({:.1} MiB recuperables)",
+                    i + 1,
+                    g.artist,
+                    g.title,
+                    g.reclaimable_bytes as f64 / 1_048_576.0
+                );
+                for t in &g.tracks {
+                    let tag = if t.path == g.recommended_keep_path {
+                        "[CONSERVAR]"
+                    } else {
+                        "[REDUND.  ]"
+                    };
+                    let br = t
+                        .bitrate_kbps
+                        .map(|b| format!("{b}kbps"))
+                        .unwrap_or_else(|| "?kbps".into());
+                    let mood = if t.mood_path.is_some() { " +mood" } else { "" };
+                    println!(
+                        "   {tag} {} | {} {} | {:.1} MiB{mood} | {}",
+                        t.format,
+                        br,
+                        format_ms(t.duration_ms),
+                        t.file_size as f64 / 1_048_576.0,
+                        t.path
+                    );
+                }
+            }
+            if report.groups.len() > limit {
+                println!(
+                    "\n… y {} grupos más (usa --limit N o --json).",
+                    report.groups.len() - limit
+                );
+            }
+        }
+        Commands::Replaygain { all, limit, jobs } => {
+            let mut db = LibraryDb::open(&db_path)?;
+            run_batch_replaygain(&mut db, all, limit, jobs)?;
         }
         Commands::Mood {
             target,
@@ -237,6 +406,7 @@ fn main() -> Result<()> {
             duration_secs,
             eq,
             shuffle,
+            replaygain,
         } => {
             if files.is_empty() {
                 anyhow::bail!("indica al menos un archivo de audio");
@@ -253,12 +423,37 @@ fn main() -> Result<()> {
             }
             let ordered: Vec<PathBuf> = queue.ordered_items().into_iter().cloned().collect();
 
+            let db_opt = if replaygain {
+                LibraryDb::open(&db_path).ok()
+            } else {
+                None
+            };
+
             let engine = EngineHandle::spawn_pipewire();
             engine.send(EngineCommand::SetVolume(volume))?;
+            engine.send(EngineCommand::SetReplayGainEnabled(replaygain))?;
             if let Some(eq_raw) = eq {
                 engine.send(EngineCommand::SetEqGains(parse_eq(&eq_raw)?))?;
             }
-            engine.send(EngineCommand::Play(ordered))?;
+
+            if replaygain && ordered.len() == 1 {
+                let path = ordered[0].clone();
+                let item = if let Some(db) = db_opt.as_ref()
+                    && let Ok(Some(t)) = db.get_track_by_path(&path.to_string_lossy())
+                {
+                    PlayItem {
+                        path,
+                        rg_gain_db: t.rg_track_gain_db,
+                        rg_peak: t.rg_track_peak,
+                    }
+                } else {
+                    PlayItem::from_path(path)
+                };
+                engine.send(EngineCommand::PlayNow(item))?;
+            } else {
+                engine.send(EngineCommand::Play(ordered))?;
+            }
+
             if let Some(s) = seek_secs {
                 thread::sleep(Duration::from_millis(80));
                 engine.send(EngineCommand::SeekMs(s * 1000))?;
@@ -271,8 +466,12 @@ fn main() -> Result<()> {
                 let snap = engine.snapshot();
                 if snap.current_path != last_path {
                     if let Some(p) = &snap.current_path {
+                        let rg_info = snap
+                            .applied_rg_db
+                            .map(|g| format!(", RG {g:+.2} dB"))
+                            .unwrap_or_default();
                         println!(
-                            "▶ Reproduciendo: {} ({} Hz, {} ch, dur {})",
+                            "▶ Reproduciendo: {} ({} Hz, {} ch, dur {}{rg_info})",
                             p.display(),
                             snap.sample_rate,
                             snap.channels,
@@ -283,7 +482,9 @@ fn main() -> Result<()> {
                     }
                     last_path = snap.current_path.clone();
                 }
-                if snap.state == PlaybackState::Stopped && started.elapsed() > Duration::from_millis(500) {
+                if snap.state == PlaybackState::Stopped
+                    && started.elapsed() > Duration::from_millis(500)
+                {
                     break;
                 }
                 if let Some(limit) = duration_secs
@@ -294,6 +495,10 @@ fn main() -> Result<()> {
                 }
             }
             engine.join();
+        }
+        Commands::Tui => {
+            let db = LibraryDb::open(&db_path)?;
+            tui::run_tui(db)?;
         }
     }
 
