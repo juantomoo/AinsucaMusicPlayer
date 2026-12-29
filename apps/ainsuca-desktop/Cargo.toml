@@ -12,6 +12,7 @@ path = "src/main.rs"
 [dependencies]
 ainsuca-audio.workspace = true
 ainsuca-library.workspace = true
+ainsuca-online.workspace = true
 ainsuca-queue.workspace = true
 anyhow.workspace = true
 iced.workspace = true

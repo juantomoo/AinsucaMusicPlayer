@@ -5,15 +5,24 @@ use std::sync::mpsc;
 use std::thread;
 
 use ainsuca_library::extract_cover_bytes;
+use ainsuca_online::download_bytes;
 use iced::widget::image::Handle;
 use image::imageops::FilterType;
 
-const THUMB_SIZE: u32 = 220;
+const THUMB_SIZE: u32 = 280;
+const MAX_REMOTE_IMAGE_BYTES: usize = 4 * 1024 * 1024;
 
 pub struct CoverRequest {
     pub key: String,
-    pub audio_path: PathBuf,
-    pub external_cover: Option<String>,
+    pub source: CoverSource,
+}
+
+pub enum CoverSource {
+    Local {
+        audio_path: PathBuf,
+        external_cover: Option<String>,
+    },
+    RemoteUrl(String),
 }
 
 pub struct CoverResult {
@@ -21,8 +30,7 @@ pub struct CoverResult {
     pub handle: Option<Handle>,
 }
 
-/// Caché de portadas en memoria + miniaturas PNG en `~/.cache/ainsuca/covers/`
-/// con carga asíncrona en hilo dedicado para mantener 60 fps en la grilla de álbumes.
+/// Caché de portadas local y remota en memoria + miniaturas PNG en `~/.cache/ainsuca/covers/`.
 pub struct CoverCache {
     handles: HashMap<String, Option<Handle>>,
     in_flight: HashSet<String>,
@@ -37,23 +45,35 @@ impl CoverCache {
         let (req_tx, req_rx) = mpsc::channel::<CoverRequest>();
         let (res_tx, res_rx) = mpsc::channel::<CoverResult>();
 
-        thread::Builder::new()
-            .name("ainsuca-covers".into())
-            .spawn(move || {
-                while let Ok(req) = req_rx.recv() {
-                    let handle = load_or_build_thumbnail(&cache_dir, &req);
-                    if res_tx
-                        .send(CoverResult {
-                            key: req.key,
-                            handle,
-                        })
-                        .is_err()
-                    {
-                        break;
+        // Pool pequeño de 3 hilos para que portadas locales y remotas (Radio/Streaming) nunca se bloqueen entre sí.
+        let rx_arc = std::sync::Arc::new(std::sync::Mutex::new(req_rx));
+        for i in 0..3 {
+            let dir = cache_dir.clone();
+            let rx = std::sync::Arc::clone(&rx_arc);
+            let tx = res_tx.clone();
+            thread::Builder::new()
+                .name(format!("ainsuca-cover-{i}"))
+                .spawn(move || {
+                    loop {
+                        let req = {
+                            let guard = rx.lock().unwrap();
+                            guard.recv()
+                        };
+                        let Ok(req) = req else { break };
+                        let handle = load_or_build_thumbnail(&dir, &req);
+                        if tx
+                            .send(CoverResult {
+                                key: req.key,
+                                handle,
+                            })
+                            .is_err()
+                        {
+                            break;
+                        }
                     }
-                }
-            })
-            .expect("no se pudo iniciar el hilo de portadas");
+                })
+                .expect("no se pudo iniciar el pool de portadas");
+        }
 
         Self {
             handles: HashMap::new(),
@@ -67,19 +87,39 @@ impl CoverCache {
         self.handles.get(key).and_then(|opt| opt.as_ref())
     }
 
-    pub fn request(&mut self, key: String, audio_path: PathBuf, external_cover: Option<String>) {
+    pub fn request_local(
+        &mut self,
+        key: String,
+        audio_path: PathBuf,
+        external_cover: Option<String>,
+    ) {
         if self.handles.contains_key(&key) || self.in_flight.contains(&key) {
             return;
         }
         self.in_flight.insert(key.clone());
         let _ = self.req_tx.send(CoverRequest {
             key,
-            audio_path,
-            external_cover,
+            source: CoverSource::Local {
+                audio_path,
+                external_cover,
+            },
         });
     }
 
-    /// Drena resultados listos en cada tick de UI. Devuelve `true` si llegaron portadas nuevas.
+    pub fn request_url(&mut self, key: String, url: String) {
+        if !url.starts_with("http://") && !url.starts_with("https://") {
+            return;
+        }
+        if self.handles.contains_key(&key) || self.in_flight.contains(&key) {
+            return;
+        }
+        self.in_flight.insert(key.clone());
+        let _ = self.req_tx.send(CoverRequest {
+            key,
+            source: CoverSource::RemoteUrl(url),
+        });
+    }
+
     pub fn poll(&mut self) -> bool {
         let mut changed = false;
         while let Ok(res) = self.res_rx.try_recv() {
@@ -118,7 +158,14 @@ fn load_or_build_thumbnail(cache_dir: &Path, req: &CoverRequest) -> Option<Handl
         return Some(Handle::from_path(thumb_path));
     }
 
-    let raw = extract_cover_bytes(&req.audio_path, req.external_cover.as_deref())?;
+    let raw = match &req.source {
+        CoverSource::Local {
+            audio_path,
+            external_cover,
+        } => extract_cover_bytes(audio_path, external_cover.as_deref())?,
+        CoverSource::RemoteUrl(url) => download_bytes(url, MAX_REMOTE_IMAGE_BYTES).ok()?,
+    };
+
     let img = image::load_from_memory(&raw).ok()?;
     let thumb = img.resize_to_fill(THUMB_SIZE, THUMB_SIZE, FilterType::Triangle);
     if thumb.save(&thumb_path).is_ok() {

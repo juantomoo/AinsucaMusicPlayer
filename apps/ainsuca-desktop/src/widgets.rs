@@ -24,67 +24,62 @@ impl<Message> Program<Message> for AinsucaLogo {
         let w = bounds.width;
         let h = bounds.height;
 
-        // Fondo redondeado sutil
-        let bg = Path::rounded_rectangle(
-            Point::ORIGIN,
-            Size::new(w, h),
-            (w * 0.24).into(),
-        );
-        frame.fill(&bg, theme::BG_CARD);
+        // Aro exterior eclipse-ámbar inspirado en la familia Obsidian
+        let center = Point::new(w * 0.5, h * 0.5);
+        frame.fill(&Path::circle(center, w * 0.48), Color::from_rgb(0.08, 0.067, 0.05));
         frame.stroke(
-            &bg,
+            &Path::circle(center, w * 0.46),
             Stroke::default()
-                .with_color(theme::BORDER_SUBTLE)
-                .with_width(1.2),
+                .with_color(Color::from_rgba(0.961, 0.620, 0.043, 0.72))
+                .with_width(1.6),
         );
 
-        // Ala / trazo melódico superior en ámbar
+        // Ala / trazo melódico superior en ámbar solar
         let wing = Path::new(|b| {
-            b.move_to(Point::new(w * 0.19, h * 0.59));
+            b.move_to(Point::new(w * 0.21, h * 0.58));
             b.bezier_curve_to(
-                Point::new(w * 0.28, h * 0.30),
-                Point::new(w * 0.50, h * 0.19),
-                Point::new(w * 0.78, h * 0.24),
+                Point::new(w * 0.30, h * 0.32),
+                Point::new(w * 0.52, h * 0.22),
+                Point::new(w * 0.77, h * 0.27),
             );
             b.bezier_curve_to(
-                Point::new(w * 0.60, h * 0.34),
-                Point::new(w * 0.50, h * 0.45),
-                Point::new(w * 0.44, h * 0.62),
+                Point::new(w * 0.60, h * 0.36),
+                Point::new(w * 0.50, h * 0.47),
+                Point::new(w * 0.44, h * 0.61),
             );
             b.bezier_curve_to(
                 Point::new(w * 0.37, h * 0.51),
-                Point::new(w * 0.29, h * 0.49),
-                Point::new(w * 0.19, h * 0.59),
+                Point::new(w * 0.30, h * 0.50),
+                Point::new(w * 0.21, h * 0.58),
             );
             b.close();
         });
-        frame.fill(&wing, theme::ACCENT_GOLD);
+        frame.fill(&wing, theme::ACCENT_AMBER);
 
-        // Onda acústica inferior en turquesa
+        // Onda acústica inferior en esmeralda
         let wave = Path::new(|b| {
-            b.move_to(Point::new(w * 0.28, h * 0.69));
+            b.move_to(Point::new(w * 0.29, h * 0.68));
             b.bezier_curve_to(
-                Point::new(w * 0.42, h * 0.56),
+                Point::new(w * 0.43, h * 0.56),
                 Point::new(w * 0.59, h * 0.53),
-                Point::new(w * 0.82, h * 0.58),
+                Point::new(w * 0.80, h * 0.59),
             );
             b.bezier_curve_to(
-                Point::new(w * 0.67, h * 0.67),
-                Point::new(w * 0.52, h * 0.76),
-                Point::new(w * 0.36, h * 0.80),
+                Point::new(w * 0.65, h * 0.67),
+                Point::new(w * 0.51, h * 0.75),
+                Point::new(w * 0.36, h * 0.78),
             );
             b.bezier_curve_to(
-                Point::new(w * 0.40, h * 0.74),
-                Point::new(w * 0.36, h * 0.69),
-                Point::new(w * 0.28, h * 0.69),
+                Point::new(w * 0.40, h * 0.72),
+                Point::new(w * 0.36, h * 0.68),
+                Point::new(w * 0.29, h * 0.68),
             );
             b.close();
         });
-        frame.fill(&wave, theme::ACCENT_TEAL);
+        frame.fill(&wave, theme::ACCENT_EMERALD);
 
-        // Ojo / nota focal
         frame.fill(
-            &Path::circle(Point::new(w * 0.69, h * 0.37), w * 0.036),
+            &Path::circle(Point::new(w * 0.69, h * 0.39), w * 0.036),
             theme::TEXT_PRIMARY,
         );
 
@@ -92,11 +87,65 @@ impl<Message> Program<Message> for AinsucaLogo {
     }
 }
 
-/// Barra de progreso cromática interactiva basada en archivos `.mood` (Moodbar 24-bit).
-/// Soporta clic y arrastre para buscar posición exacta en la pista.
+/// Fondo Obsidian Glass con halos radiales cálidos (ámbar arriba-izq, violeta tenue abajo-der).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ObsidianBackdrop;
+
+impl<Message> Program<Message> for ObsidianBackdrop {
+    type State = ();
+
+    fn draw(
+        &self,
+        _state: &(),
+        renderer: &Renderer,
+        _theme: &Theme,
+        bounds: Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> Vec<Geometry> {
+        let mut frame = Frame::new(renderer, bounds.size());
+        let w = bounds.width;
+        let h = bounds.height;
+
+        frame.fill_rectangle(Point::ORIGIN, bounds.size(), theme::BG_OBSIDIAN);
+
+        // Halo ámbar suave (arriba-izquierda / centro)
+        let amber_c = Point::new(w * 0.22, h * 0.14);
+        let max_r = w.max(h) * 0.48;
+        for step in (1..=8).rev() {
+            let t = step as f32 / 8.0;
+            let alpha = 0.022 * (1.0 - t * 0.85);
+            frame.fill(
+                &Path::circle(amber_c, max_r * t),
+                Color::from_rgba(0.961, 0.620, 0.043, alpha),
+            );
+        }
+
+        // Halo violeta/ciruela muy sutil (abajo-derecha)
+        let violet_c = Point::new(w * 0.84, h * 0.82);
+        let v_r = w.max(h) * 0.42;
+        for step in (1..=6).rev() {
+            let t = step as f32 / 6.0;
+            let alpha = 0.014 * (1.0 - t * 0.85);
+            frame.fill(
+                &Path::circle(violet_c, v_r * t),
+                Color {
+                    a: alpha,
+                    ..theme::ACCENT_VIOLET
+                },
+            );
+        }
+
+        vec![frame.into_geometry()]
+    }
+}
+
+/// Barra de progreso cromática interactiva basada en `.mood` (24-bit) o señal animada `EN VIVO`.
 pub struct MoodbarSeekBar<'a, Message> {
     pub mood: Option<&'a Moodbar>,
     pub progress: f32,
+    pub is_live: bool,
+    pub pulse_phase: f32,
+    pub playing: bool,
     pub on_seek: Box<dyn Fn(f32) -> Message + 'a>,
 }
 
@@ -115,6 +164,9 @@ impl<'a, Message> Program<Message> for MoodbarSeekBar<'a, Message> {
         bounds: Rectangle,
         cursor: mouse::Cursor,
     ) -> Option<canvas::Action<Message>> {
+        if self.is_live {
+            return None;
+        }
         match event {
             canvas::Event::Mouse(mouse_event) => match mouse_event {
                 mouse::Event::ButtonPressed(mouse::Button::Left) => {
@@ -152,19 +204,44 @@ impl<'a, Message> Program<Message> for MoodbarSeekBar<'a, Message> {
         let mut frame = Frame::new(renderer, bounds.size());
         let w = bounds.width;
         let h = bounds.height;
-        let bar_count = ((w / 4.0).floor() as usize).clamp(16, 220);
+
+        if self.is_live {
+            let bars = ((w / 6.0).floor() as usize).clamp(16, 120);
+            let step = w / bars as f32;
+            let bar_w = (step * 0.55).max(2.0);
+            for i in 0..bars {
+                let norm = i as f32 / bars as f32;
+                let wave = if self.playing {
+                    ((norm * 14.0 + self.pulse_phase).sin() * 0.5 + 0.5)
+                        * ((norm * 5.0 - self.pulse_phase * 0.6).cos() * 0.4 + 0.6)
+                } else {
+                    0.18
+                };
+                let bar_h = (h * (0.20 + wave * 0.72)).clamp(3.0, h - 2.0);
+                let x = i as f32 * step + (step - bar_w) * 0.5;
+                let y = (h - bar_h) * 0.5;
+                let color = if i % 2 == 0 {
+                    Color::from_rgba(0.961, 0.620, 0.043, 0.35 + wave * 0.60)
+                } else {
+                    Color::from_rgba(0.204, 0.827, 0.600, 0.30 + wave * 0.55)
+                };
+                frame.fill(
+                    &Path::rounded_rectangle(
+                        Point::new(x, y),
+                        Size::new(bar_w, bar_h),
+                        (bar_w * 0.5).into(),
+                    ),
+                    color,
+                );
+            }
+            return vec![frame.into_geometry()];
+        }
+
+        let bar_count = ((w / 4.2).floor() as usize).clamp(18, 200);
         let step = w / bar_count as f32;
-        let bar_w = (step * 0.68).max(1.5);
+        let bar_w = (step * 0.66).max(1.5);
         let progress = self.progress.clamp(0.0, 1.0);
         let cursor_x = w * progress;
-
-        // Pista de fondo sutil
-        let bg = Path::rounded_rectangle(
-            Point::new(0.0, h * 0.36),
-            Size::new(w, h * 0.28),
-            (h * 0.14).into(),
-        );
-        frame.fill(&bg, Color::from_rgba(1.0, 1.0, 1.0, 0.04));
 
         if let Some(mood) = self.mood {
             let cols = mood.downsample(bar_count);
@@ -176,9 +253,9 @@ impl<'a, Message> Program<Message> for MoodbarSeekBar<'a, Message> {
 
                 let played = x + bar_w * 0.5 <= cursor_x;
                 let color = if played {
-                    Color::from_rgb8(r.max(30), g.max(25), b.max(25))
+                    Color::from_rgb8(r.max(36), g.max(28), b.max(26))
                 } else {
-                    Color::from_rgba(r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, 0.32)
+                    Color::from_rgba(r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, 0.28)
                 };
                 frame.fill(
                     &Path::rounded_rectangle(
@@ -190,46 +267,43 @@ impl<'a, Message> Program<Message> for MoodbarSeekBar<'a, Message> {
                 );
             }
         } else {
-            let track_h = 5.0;
+            let track_h = 4.5;
             let y = (h - track_h) * 0.5;
             frame.fill(
-                &Path::rounded_rectangle(Point::new(0.0, y), Size::new(w, track_h), 2.5.into()),
-                theme::BORDER_SUBTLE,
+                &Path::rounded_rectangle(Point::new(0.0, y), Size::new(w, track_h), 2.25.into()),
+                Color::from_rgba(1.0, 1.0, 1.0, 0.12),
             );
             if cursor_x > 1.0 {
                 frame.fill(
                     &Path::rounded_rectangle(
                         Point::new(0.0, y),
                         Size::new(cursor_x, track_h),
-                        2.5.into(),
+                        2.25.into(),
                     ),
-                    theme::ACCENT_GOLD,
+                    theme::ACCENT_AMBER,
                 );
             }
         }
 
-        // Guía de hover sutil
         if let Some(pos) = cursor.position_in(bounds) {
             frame.fill_rectangle(
-                Point::new(pos.x, h * 0.08),
-                Size::new(1.5, h * 0.84),
+                Point::new(pos.x, h * 0.10),
+                Size::new(1.5, h * 0.80),
                 Color::from_rgba(1.0, 1.0, 1.0, 0.35),
             );
         }
 
-        // Playhead principal brillante
         frame.fill(
             &Path::rounded_rectangle(
-                Point::new((cursor_x - 1.5).clamp(0.0, (w - 3.0).max(0.0)), 1.0),
-                Size::new(3.0, (h - 2.0).max(4.0)),
+                Point::new((cursor_x - 1.5).clamp(0.0, (w - 3.0).max(0.0)), 1.5),
+                Size::new(3.0, (h - 3.0).max(4.0)),
                 1.5.into(),
             ),
             theme::TEXT_PRIMARY,
         );
-        // Pequeño halo ámbar en el centro del playhead
         frame.fill(
-            &Path::circle(Point::new(cursor_x.clamp(2.0, (w - 2.0).max(2.0)), h * 0.5), 4.0),
-            theme::ACCENT_GOLD_LIGHT,
+            &Path::circle(Point::new(cursor_x.clamp(3.0, (w - 3.0).max(3.0)), h * 0.5), 4.0),
+            theme::ACCENT_AMBER_LIGHT,
         );
 
         vec![frame.into_geometry()]
@@ -241,7 +315,9 @@ impl<'a, Message> Program<Message> for MoodbarSeekBar<'a, Message> {
         bounds: Rectangle,
         cursor: mouse::Cursor,
     ) -> mouse::Interaction {
-        if state.dragging {
+        if self.is_live {
+            mouse::Interaction::default()
+        } else if state.dragging {
             mouse::Interaction::Grabbing
         } else if cursor.is_over(bounds) {
             mouse::Interaction::Pointer
@@ -251,18 +327,19 @@ impl<'a, Message> Program<Message> for MoodbarSeekBar<'a, Message> {
     }
 }
 
-/// Portada placeholder minimalista cuando una pista o álbum no tiene imagen.
+/// Portada artística generativa cuando una pista/emisora no tiene carátula.
 #[derive(Debug, Clone)]
 pub struct PlaceholderCover {
     pub initials: String,
     pub seed: u64,
+    pub radius: f32,
 }
 
 impl PlaceholderCover {
-    pub fn from_label(label: &str) -> Self {
+    pub fn from_label(label: &str, radius: f32) -> Self {
         let initials: String = label
             .split_whitespace()
-            .filter_map(|w| w.chars().next())
+            .filter_map(|w| w.chars().find(|c| c.is_alphanumeric()))
             .take(2)
             .collect::<String>()
             .to_uppercase();
@@ -272,8 +349,9 @@ impl PlaceholderCover {
             seed = seed.wrapping_mul(0x0100_0000_01b3);
         }
         Self {
-            initials: if initials.is_empty() { "♪".into() } else { initials },
+            initials: if initials.is_empty() { "A".into() } else { initials },
             seed,
+            radius,
         }
     }
 }
@@ -293,30 +371,40 @@ impl<Message> Program<Message> for PlaceholderCover {
         let w = bounds.width;
         let h = bounds.height;
         let r = ((self.seed & 0xFF) as f32 / 255.0) * 0.14 + 0.08;
-        let g = (((self.seed >> 8) & 0xFF) as f32 / 255.0) * 0.14 + 0.10;
-        let b = (((self.seed >> 16) & 0xFF) as f32 / 255.0) * 0.18 + 0.14;
+        let g = (((self.seed >> 8) & 0xFF) as f32 / 255.0) * 0.11 + 0.06;
+        let b = (((self.seed >> 16) & 0xFF) as f32 / 255.0) * 0.14 + 0.06;
 
-        let rect = Path::rounded_rectangle(Point::ORIGIN, Size::new(w, h), 10.0.into());
+        let rect = Path::rounded_rectangle(Point::ORIGIN, Size::new(w, h), self.radius.into());
         frame.fill(&rect, Color::from_rgb(r, g, b));
+
+        // Orbe luminoso estilo Obsidian Glass
+        let orb_x = w * (0.28 + ((self.seed >> 24) & 0x3F) as f32 / 140.0);
+        let orb_y = h * (0.28 + ((self.seed >> 32) & 0x3F) as f32 / 140.0);
+        let orb_color = match self.seed % 3 {
+            0 => (0.961, 0.620, 0.043),
+            1 => (0.204, 0.827, 0.600),
+            _ => (0.659, 0.333, 0.969),
+        };
+        for step in (1..=4).rev() {
+            let t = step as f32 / 4.0;
+            frame.fill(
+                &Path::circle(Point::new(orb_x, orb_y), w.min(h) * 0.42 * t),
+                Color::from_rgba(orb_color.0, orb_color.1, orb_color.2, 0.10 * (1.1 - t * 0.8)),
+            );
+        }
 
         let center = Point::new(w * 0.5, h * 0.5);
         frame.stroke(
-            &Path::circle(center, w.min(h) * 0.34),
+            &Path::circle(center, w.min(h) * 0.30),
             Stroke::default()
-                .with_color(Color::from_rgba(1.0, 1.0, 1.0, 0.08))
+                .with_color(Color::from_rgba(1.0, 1.0, 1.0, 0.12))
                 .with_width(1.2),
-        );
-        frame.stroke(
-            &Path::circle(center, w.min(h) * 0.18),
-            Stroke::default()
-                .with_color(Color::from_rgba(0.91, 0.66, 0.29, 0.22))
-                .with_width(1.4),
         );
 
         let text = canvas::Text {
             content: self.initials.clone(),
             position: center - Vector::new(0.0, 1.0),
-            color: Color::from_rgba(0.95, 0.96, 0.97, 0.72),
+            color: Color::from_rgba(0.969, 0.957, 0.937, 0.84),
             size: (w.min(h) * 0.24).into(),
             align_x: iced::alignment::Horizontal::Center.into(),
             align_y: iced::alignment::Vertical::Center,

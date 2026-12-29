@@ -4,6 +4,7 @@ members = [
     "core/ainsuca-library",
     "core/ainsuca-audio",
     "core/ainsuca-queue",
+    "core/ainsuca-online",
     "apps/ainsuca-cli",
     "apps/ainsuca-desktop",
 ]
@@ -19,6 +20,7 @@ authors = ["Juan Manuel Gómez García"]
 ainsuca-library = { path = "core/ainsuca-library" }
 ainsuca-audio = { path = "core/ainsuca-audio" }
 ainsuca-queue = { path = "core/ainsuca-queue" }
+ainsuca-online = { path = "core/ainsuca-online" }
 
 anyhow = "1.0"
 clap = { version = "4.6", features = ["derive"] }
@@ -61,6 +63,7 @@ symphonia = { version = "0.6", default-features = false, features = [
     "wav",
 ] }
 thiserror = "2.0"
+ureq = { version = "3.6", default-features = false, features = ["native-tls", "json", "gzip"] }
 walkdir = "3.1"
 
 [profile.release]

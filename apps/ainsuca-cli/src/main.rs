@@ -460,6 +460,9 @@ fn main() -> Result<()> {
                         path,
                         rg_gain_db: t.rg_track_gain_db,
                         rg_peak: t.rg_track_peak,
+                        is_live: false,
+                        referer: None,
+                        duration_hint_ms: Some(t.duration_ms),
                     }
                 } else {
                     PlayItem::from_path(path)

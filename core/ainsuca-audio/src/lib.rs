@@ -3,6 +3,7 @@ pub mod dsp;
 pub mod engine;
 pub mod error;
 pub mod sink;
+pub mod stream;
 
 pub use decoder::{DecodedChunk, StreamInfo, TrackDecoder};
 pub use dsp::{
@@ -12,3 +13,4 @@ pub use dsp::{
 pub use engine::{EngineCommand, EngineHandle, PlayItem, PlaybackSnapshot, PlaybackState};
 pub use error::{AudioError, Result};
 pub use sink::{AudioSink, NullSink, PipeWireCatSink};
+pub use stream::FfmpegStreamReader;

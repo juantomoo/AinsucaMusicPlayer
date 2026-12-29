@@ -4,10 +4,11 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use crate::decoder::TrackDecoder;
+use crate::decoder::{DecodedChunk, TrackDecoder};
 use crate::dsp::{EQ_BAND_COUNT, GraphicEq, compute_replaygain_multiplier};
 use crate::error::{AudioError, Result};
 use crate::sink::{AudioSink, PipeWireCatSink};
+use crate::stream::FfmpegStreamReader;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlaybackState {
@@ -21,6 +22,9 @@ pub struct PlayItem {
     pub path: PathBuf,
     pub rg_gain_db: Option<f64>,
     pub rg_peak: Option<f64>,
+    pub is_live: bool,
+    pub referer: Option<String>,
+    pub duration_hint_ms: Option<u64>,
 }
 
 impl PlayItem {
@@ -29,7 +33,31 @@ impl PlayItem {
             path,
             rg_gain_db: None,
             rg_peak: None,
+            is_live: false,
+            referer: None,
+            duration_hint_ms: None,
         }
+    }
+
+    pub fn from_stream(
+        url: String,
+        referer: Option<String>,
+        is_live: bool,
+        duration_hint_ms: Option<u64>,
+    ) -> Self {
+        Self {
+            path: PathBuf::from(url),
+            rg_gain_db: None,
+            rg_peak: None,
+            is_live,
+            referer,
+            duration_hint_ms,
+        }
+    }
+
+    pub fn is_remote(&self) -> bool {
+        let s = self.path.to_string_lossy();
+        s.starts_with("http://") || s.starts_with("https://")
     }
 }
 
@@ -48,10 +76,12 @@ pub struct PlaybackSnapshot {
     pub sample_rate: u32,
     pub channels: u16,
     pub volume: f32,
+    pub is_live: bool,
+    pub is_remote: bool,
     pub replaygain_enabled: bool,
     pub preamp_db: f32,
     pub applied_rg_db: Option<f64>,
-    /// Se incrementa en cada transición automática hacia `upcoming` (útil para sincronizar la cola TUI/UI).
+    /// Se incrementa en cada transición automática hacia `upcoming` (útil para sincronizar la cola).
     pub auto_transitions: u64,
     /// Se incrementa cuando la reproducción termina al final de la pista sin pista siguiente.
     pub eos_events: u64,
@@ -68,6 +98,8 @@ impl Default for PlaybackSnapshot {
             sample_rate: 0,
             channels: 0,
             volume: 1.0,
+            is_live: false,
+            is_remote: false,
             replaygain_enabled: true,
             preamp_db: 0.0,
             applied_rg_db: None,
@@ -81,7 +113,7 @@ impl Default for PlaybackSnapshot {
 pub enum EngineCommand {
     /// Inicia reproducción de una secuencia simple de rutas (CLI).
     Play(Vec<PathBuf>),
-    /// Inicia inmediatamente `item` con metadatos de ReplayGain opcionales.
+    /// Inicia inmediatamente `item` (archivo local o stream HTTP/HTTPS) con ReplayGain opcional.
     PlayNow(PlayItem),
     /// Define la pista siguiente para pre-apertura gapless (controlada por `ainsuca-queue`).
     SetUpcoming(Option<PlayItem>),
@@ -155,9 +187,71 @@ impl Drop for EngineHandle {
     }
 }
 
+enum MediaReader {
+    Local(TrackDecoder),
+    Stream(FfmpegStreamReader),
+}
+
+impl MediaReader {
+    fn open(item: &PlayItem, start_ms: u64) -> Result<Self> {
+        if item.is_remote() {
+            let url = item.path.to_string_lossy();
+            let reader = FfmpegStreamReader::open(
+                &url,
+                item.referer.as_deref(),
+                item.is_live,
+                item.duration_hint_ms,
+                start_ms,
+            )?;
+            Ok(MediaReader::Stream(reader))
+        } else {
+            let mut d = TrackDecoder::open(&item.path)?;
+            if start_ms > 0 {
+                let _ = d.seek_to_ms(start_ms);
+            }
+            Ok(MediaReader::Local(d))
+        }
+    }
+
+    fn sample_rate(&self) -> u32 {
+        match self {
+            MediaReader::Local(d) => d.info().sample_rate,
+            MediaReader::Stream(s) => s.sample_rate(),
+        }
+    }
+
+    fn channels(&self) -> u16 {
+        match self {
+            MediaReader::Local(d) => d.info().channels,
+            MediaReader::Stream(s) => s.channels(),
+        }
+    }
+
+    fn position_ms(&self) -> u64 {
+        match self {
+            MediaReader::Local(d) => d.position_ms(),
+            MediaReader::Stream(s) => s.position_ms(),
+        }
+    }
+
+    fn duration_ms(&self) -> Option<u64> {
+        match self {
+            MediaReader::Local(d) => d.info().duration_ms,
+            MediaReader::Stream(s) => s.duration_ms(),
+        }
+    }
+
+    fn next_chunk(&mut self) -> Result<Option<DecodedChunk>> {
+        match self {
+            MediaReader::Local(d) => d.next_chunk(),
+            MediaReader::Stream(s) => s.next_chunk(),
+        }
+    }
+}
+
 struct ActiveDeck {
     item: PlayItem,
-    decoder: TrackDecoder,
+    reader: MediaReader,
 }
 
 fn effective_gain(
@@ -167,6 +261,7 @@ fn effective_gain(
     preamp_db: f32,
 ) -> f32 {
     if replaygain_enabled
+        && !item.is_remote()
         && let Some(rg_db) = item.rg_gain_db
     {
         let rg_mult = compute_replaygain_multiplier(rg_db, item.rg_peak, preamp_db as f64, true);
@@ -215,16 +310,24 @@ fn run_engine<F>(
         guard.eos_events = eos;
         guard.last_error = err.clone();
         if let Some(d) = deck {
-            guard.current_path = Some(d.decoder.info().path.clone());
-            guard.position_ms = d.decoder.position_ms();
-            guard.duration_ms = d.decoder.info().duration_ms;
-            guard.sample_rate = d.decoder.info().sample_rate;
-            guard.channels = d.decoder.info().channels;
-            guard.applied_rg_db = if rg_on { d.item.rg_gain_db } else { None };
+            guard.current_path = Some(d.item.path.clone());
+            guard.position_ms = d.reader.position_ms();
+            guard.duration_ms = d.reader.duration_ms().or(d.item.duration_hint_ms);
+            guard.sample_rate = d.reader.sample_rate();
+            guard.channels = d.reader.channels();
+            guard.is_live = d.item.is_live;
+            guard.is_remote = d.item.is_remote();
+            guard.applied_rg_db = if rg_on && !d.item.is_remote() {
+                d.item.rg_gain_db
+            } else {
+                None
+            };
         } else {
             guard.current_path = None;
             guard.position_ms = 0;
             guard.duration_ms = None;
+            guard.is_live = false;
+            guard.is_remote = false;
             guard.applied_rg_db = None;
         }
     };
@@ -248,9 +351,9 @@ fn run_engine<F>(
         Ok(())
     };
 
-    let open_deck = |item: PlayItem| -> Result<ActiveDeck> {
-        let decoder = TrackDecoder::open(&item.path)?;
-        Ok(ActiveDeck { item, decoder })
+    let open_deck = |item: PlayItem, start_ms: u64| -> Result<ActiveDeck> {
+        let reader = MediaReader::open(&item, start_ms)?;
+        Ok(ActiveDeck { item, reader })
     };
 
     loop {
@@ -276,11 +379,15 @@ fn run_engine<F>(
                     active_deck = None;
                     last_error = None;
                     while let Some(next_item) = playlist.pop_front() {
-                        match open_deck(next_item) {
+                        match open_deck(next_item, 0) {
                             Ok(deck) => {
-                                let info = deck.decoder.info().clone();
-                                if ensure_sink(&mut sink, &mut eq, info.sample_rate, info.channels)
-                                    .is_ok()
+                                if ensure_sink(
+                                    &mut sink,
+                                    &mut eq,
+                                    deck.reader.sample_rate(),
+                                    deck.reader.channels(),
+                                )
+                                .is_ok()
                                 {
                                     active_deck = Some(deck);
                                     state = PlaybackState::Playing;
@@ -310,10 +417,14 @@ fn run_engine<F>(
                     standby_deck = None;
                     active_deck = None;
                     last_error = None;
-                    match open_deck(item) {
+                    match open_deck(item, 0) {
                         Ok(deck) => {
-                            let info = deck.decoder.info().clone();
-                            match ensure_sink(&mut sink, &mut eq, info.sample_rate, info.channels) {
+                            match ensure_sink(
+                                &mut sink,
+                                &mut eq,
+                                deck.reader.sample_rate(),
+                                deck.reader.channels(),
+                            ) {
                                 Ok(()) => {
                                     active_deck = Some(deck);
                                     state = PlaybackState::Playing;
@@ -342,7 +453,6 @@ fn run_engine<F>(
                     );
                 }
                 EngineCommand::SetUpcoming(next) => {
-                    // Si cambia la sugerencia externa (ej. usuario activó Shuffle), invalidar standby viejo.
                     let matches_standby = match (&standby_deck, &next) {
                         (Some(s), Some(n)) => s.item.path == n.path,
                         _ => false,
@@ -405,7 +515,18 @@ fn run_engine<F>(
                 }
                 EngineCommand::SeekMs(ms) => {
                     if let Some(deck) = active_deck.as_mut() {
-                        let _ = deck.decoder.seek_to_ms(ms);
+                        match &mut deck.reader {
+                            MediaReader::Local(d) => {
+                                let _ = d.seek_to_ms(ms);
+                            }
+                            MediaReader::Stream(_) if !deck.item.is_live => {
+                                let item = deck.item.clone();
+                                if let Ok(new_deck) = open_deck(item, ms) {
+                                    active_deck = Some(new_deck);
+                                }
+                            }
+                            MediaReader::Stream(_) => {}
+                        }
                         update_snap(
                             &snapshot,
                             state,
@@ -467,11 +588,16 @@ fn run_engine<F>(
                 EngineCommand::Next => {
                     active_deck = standby_deck.take().or_else(|| {
                         let next = upcoming_hint.take().or_else(|| playlist.pop_front())?;
-                        open_deck(next).ok()
+                        open_deck(next, 0).ok()
                     });
                     if let Some(deck) = &active_deck {
-                        let info = deck.decoder.info().clone();
-                        if ensure_sink(&mut sink, &mut eq, info.sample_rate, info.channels).is_err()
+                        if ensure_sink(
+                            &mut sink,
+                            &mut eq,
+                            deck.reader.sample_rate(),
+                            deck.reader.channels(),
+                        )
+                        .is_err()
                         {
                             active_deck = None;
                             state = PlaybackState::Stopped;
@@ -525,16 +651,27 @@ fn run_engine<F>(
             continue;
         };
 
-        // Pre-apertura Dual-Deck en los últimos 3 s usando `upcoming_hint` o `playlist`.
-        if standby_deck.is_none()
-            && let Some(dur) = deck.decoder.info().duration_ms
-            && dur.saturating_sub(deck.decoder.position_ms()) <= 3_000
-            && let Some(next_item) = upcoming_hint.take().or_else(|| playlist.pop_front())
+        // Pre-apertura Dual-Deck en los últimos 3 s solo para pistas locales.
+        if !deck.item.is_remote()
+            && standby_deck.is_none()
+            && let Some(dur) = deck.reader.duration_ms()
+            && dur.saturating_sub(deck.reader.position_ms()) <= 3_000
+            && let Some(next_item) = upcoming_hint.clone()
+            && !next_item.is_remote()
         {
-            standby_deck = open_deck(next_item).ok();
+            upcoming_hint = None;
+            standby_deck = open_deck(next_item, 0).ok();
+        } else if !deck.item.is_remote()
+            && standby_deck.is_none()
+            && let Some(dur) = deck.reader.duration_ms()
+            && dur.saturating_sub(deck.reader.position_ms()) <= 3_000
+            && let Some(next_item) = playlist.pop_front()
+            && !next_item.is_remote()
+        {
+            standby_deck = open_deck(next_item, 0).ok();
         }
 
-        match deck.decoder.next_chunk() {
+        match deck.reader.next_chunk() {
             Ok(Some(mut chunk)) => {
                 let gain = effective_gain(&deck.item, volume, replaygain_enabled, preamp_db);
                 eq.process_interleaved(&mut chunk.samples, gain);
@@ -561,11 +698,17 @@ fn run_engine<F>(
             Ok(None) | Err(_) => {
                 let next_deck = standby_deck.take().or_else(|| {
                     let next = upcoming_hint.take().or_else(|| playlist.pop_front())?;
-                    open_deck(next).ok()
+                    open_deck(next, 0).ok()
                 });
                 if let Some(nd) = next_deck {
-                    let info = nd.decoder.info().clone();
-                    if ensure_sink(&mut sink, &mut eq, info.sample_rate, info.channels).is_ok() {
+                    if ensure_sink(
+                        &mut sink,
+                        &mut eq,
+                        nd.reader.sample_rate(),
+                        nd.reader.channels(),
+                    )
+                    .is_ok()
+                    {
                         active_deck = Some(nd);
                         auto_transitions += 1;
                     } else {

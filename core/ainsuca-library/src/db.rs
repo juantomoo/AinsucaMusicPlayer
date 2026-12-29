@@ -257,6 +257,18 @@ impl LibraryDb {
         Ok(tracks)
     }
 
+    pub fn list_top_tracks(&self, limit: usize) -> Result<Vec<Track>> {
+        let sql = format!(
+            "SELECT {TRACK_COLUMNS} FROM tracks \
+             ORDER BY play_count DESC, (mood_path IS NOT NULL) DESC, \
+             (format = 'flac') DESC, title COLLATE NOCASE ASC LIMIT ?1"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(params![limit as i64], row_to_track)?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into)
+    }
+
     pub fn list_tracks(&self, limit: Option<usize>) -> Result<Vec<Track>> {
         let sql = match limit {
             Some(lim) => format!(

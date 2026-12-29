@@ -6,9 +6,10 @@
 
 ```text
 core/ainsuca-library   ──┐
-core/ainsuca-audio     ──┼──► apps/ainsuca-cli          (Fase 0 — verificación real)
-core/ainsuca-queue     ──┘
-                          ├──► apps/ainsuca-desktop     (App nativa de escritorio — Iced 0.14 + wgpu/tiny-skia)
+core/ainsuca-audio     ──┼──► apps/ainsuca-cli          (CLI + TUI Ratatui)
+core/ainsuca-queue     ──┤
+core/ainsuca-online    ──┘
+                          ├──► apps/ainsuca-desktop     (App nativa Obsidian Glass — Iced 0.14 + wgpu/tiny-skia)
                           ├──► flutter_rust_bridge v2   (Android / expansión multiplataforma)
                           ├──► UniFFI                   (Fase 4 — tvOS / extensiones nativas)
                           └──► WASM / playerd HTTP+WS   (Fase 3–5 — Web/PWA, Tizen, webOS, Roku)
@@ -25,7 +26,8 @@ core/ainsuca-queue     ──┘
 - **Persistencia (`db.rs`):** SQLite (`rusqlite` `bundled`, modo WAL) con tabla `tracks`, tabla virtual `tracks_fts` (FTS5 sincronizado por triggers sobre título, artista, álbum, género y ruta), tablas `playlists` / `playlist_tracks`, `play_count`, actualización masiva transaccional de ReplayGain (`COALESCE` en upsert para no perder mediciones al re-escanear) y exportación ordenada para UI.
 
 ### 2. `ainsuca-audio`
-- **Decodificador (`decoder.rs`):** `Symphonia 0.6.1` con entrega de PCM `f32` entrelazado, información exacta de flujo (`StreamInfo`), búsqueda temporal (`seek_to_ms`) y manejo de EOF `Ok(None)` de 0.6.
+- **Decodificador local (`decoder.rs`):** `Symphonia 0.6.1` con entrega de PCM `f32` entrelazado, información exacta de flujo (`StreamInfo`), búsqueda temporal (`seek_to_ms`) y manejo de EOF `Ok(None)` de 0.6.
+- **Decodificador de red (`stream.rs`):** `FfmpegStreamReader` decodifica HTTP/HTTPS, Icecast/SHOUTcast, AAC+, MP3, OGG, FLAC y HLS hacia PCM `f32le` 48 kHz estéreo, pasando por el mismo `PipeWireCatSink` y `GraphicEq` de 10 bandas. Soporta `Referer` (p. ej. HearThis.at) y reconexión automática en emisoras en vivo.
 - **DSP (`dsp.rs`):**
   - Ecualizador gráfico/paramétrico de **10 bandas Biquad** (RBJ Cookbook: 31, 62, 125, 250, 500, 1k, 2k, 4k, 8k, 16k Hz) con bypass automático cuando está plano y *soft-clip* preventivo (`tanh`).
   - Multiplicador **ReplayGain 2.0** con protección contra *clipping* (`min(gain, 1.0 / peak)`).
@@ -43,13 +45,20 @@ core/ainsuca-queue     ──┘
 - **Shuffle** Fisher-Yates determinista (inyectable por semilla para tests reproducibles), preservando la pista actual en primera posición del orden mezclado.
 - Historial acotado y pila **Undo / Redo** de mutaciones de cola.
 
-### 4. `apps/ainsuca-desktop` (App nativa `iced 0.14`)
-- Interfaz **Obsidian Glass** 100% Rust puro con Wayland/X11 (`wgpu` + `tiny-skia` + `cosmic-text`), sin depender de GTK/WebKit.
-- **Portadas (`covers.rs`):** extrae portadas embebidas o externas vía `ainsuca-library::extract_cover_bytes`, genera miniaturas `220×220` con `image 0.25` en `~/.cache/ainsuca/covers/` desde un hilo dedicado.
-- **Widgets `Canvas` (`widgets.rs`):** emblema vectorial `AinsucaLogo`, `PlaceholderCover` y **`MoodbarSeekBar`** cromática de 24 bits interactiva (clic y arrastre para buscar posición).
-- **Vistas:** `Álbumes` (grilla con paginación y detalle), `Canciones`, `Artistas` (maestro-detalle), `Cola`, `Ecualizador` (10 bandas + 5 presets + ReplayGain 2.0 + preamp), `Duplicados` (solo lectura) y `Biblioteca` (escaneo y lote EBU R128 cancelable con guardado incremental cada 25 pistas).
+### 4. `ainsuca-online`
+- Cliente HTTP ligero (`ureq 3.6` + `native-tls` OpenSSL del sistema).
+- **`radio.rs`:** Radio Browser API (con *fallback* de mirrors `de1`/`at1`/`nl1`: Colombia, Top Mundial, Rock, Electrónica, Jazz, Salsa, Ambient, Clásica y búsqueda) + SomaFM (`channels.json` + streams Icecast 128k MP3).
+- **`streaming.rs`:** Audius (tendencias/géneros/búsqueda), HearThis.at (sets populares/búsqueda) y Archive.org (`netlabels`, conciertos `etree`, `En español` + carga de pistas MP3 por álbum).
 
-### 5. `apps/ainsuca-cli` (CLI + TUI `ratatui`)
+### 5. `apps/ainsuca-desktop` (App nativa Obsidian Glass — `iced 0.14`)
+- Estética **Obsidian Glass** inspirada en EclipseTV: negro cálido `#0A0907`, halos radiales (`ObsidianBackdrop`), dock flotante en cápsula (`82px`), botones crema `#F7F4EF`, vidrio ahumado y acentos ámbar/esmeralda/coral.
+- **Íconos (`icons.rs`):** kit completo de SVG vectoriales embebidos (cero dependencia de glifos de fuente).
+- **Portadas (`covers.rs`):** pool de 3 hilos para extraer carátulas locales (`extract_cover_bytes`) y descargar portadas remotas (Radio/Streaming), cacheadas en `~/.cache/ainsuca/covers/`.
+- **Widgets `Canvas` (`widgets.rs`):** `AinsucaLogo`, `ObsidianBackdrop`, `PlaceholderCover` y **`MoodbarSeekBar`** (24-bit clicable/arrastrable en local; onda animada `EN VIVO` en radio).
+- **Scroll continuo:** sin botones de página ni tope de 400 pistas; carga progresiva automática al acercarse al 80% del scroll.
+- **Vistas:** `Inicio` (Bento), `Álbumes`, `Temas`, `Artistas`, `Radio`, `Streaming`, `Cola`, `EQ`, `Duplicados` y `Ajustes`.
+
+### 6. `apps/ainsuca-cli` (CLI + TUI `ratatui`)
 - Comandos: `scan`, `stats`, `search`, `artists`, `duplicates`, `replaygain` (lote paralelo con `std::thread::scope` y guardado en SQLite cada 25 pistas), `mood`, `loudness`, `play` (`--replaygain`, `--eq`, `--shuffle`) y `tui`.
 - **`tui.rs` (`ratatui 0.30` + `crossterm 0.29`):** vistas `Biblioteca`, `Cola` y `EQ` (5 presets), búsqueda FTS5 en vivo, *guard* `Drop` de restauración de terminal y barra de progreso cromática real de **24 bits** construida desde los `.mood` (color pleno reproducido, cursor blanco, futuro atenuado al 38%).
 
