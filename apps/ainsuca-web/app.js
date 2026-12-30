@@ -905,6 +905,71 @@ function rxToMetaItem(rx) {
   };
 }
 
+const VERSION_WORDS = new Set([
+  "live", "remastered", "remaster", "version", "edit", "radio", "mix", "mono", "stereo",
+  "deluxe", "bonus", "demo", "acoustic", "instrumental", "session", "sessions", "original",
+  "album", "single", "explicit", "clean", "hd", "hq", "official", "audio", "video",
+  "lyric", "lyrics", "feat", "ft",
+]);
+
+function stripParens(s) {
+  return String(s || "").replace(/\([^)]*\)|\[[^\]]*\]|\{[^}]*\}/g, " ");
+}
+
+function coreTitleKey(s) {
+  const n = normKey(stripParens(s));
+  const toks = n.split(/\s+/).filter(Boolean);
+  const kept = toks.filter((w) => !VERSION_WORDS.has(w) && !/^\d{4}$/.test(w));
+  return (kept.length ? kept : toks).join(" ");
+}
+
+function wordBoundedContains(hay, needle) {
+  if (!hay || !needle) return false;
+  return ` ${hay} `.includes(` ${needle} `);
+}
+
+function matchesArtistTitleStrict(meta, candTitle, candArtist, allowArtistInTitle = false) {
+  const qa = normKey(meta.artist || "");
+  const qtRaw = normKey(meta.title || "");
+  const qtCore = coreTitleKey(meta.title || "");
+  const ctRaw = normKey(candTitle || "");
+  const ca = normKey(candArtist || "");
+
+  for (const bad of ["cover", "tribute", "karaoke", "parody", "ringtone", "lullaby"]) {
+    if (wordBoundedContains(ctRaw, bad) && !wordBoundedContains(qtRaw, bad)) return false;
+  }
+
+  let artistInTitle = false;
+  if (qa) {
+    const artistOk = ca === qa || (qa.length >= 3 && wordBoundedContains(ca, qa)) || (ca.length >= 3 && wordBoundedContains(qa, ca));
+    if (!artistOk) {
+      if (allowArtistInTitle && ctRaw.startsWith(`${qa} `)) {
+        artistInTitle = true;
+      } else {
+        return false;
+      }
+    }
+  }
+
+  if (!qtCore) return true;
+  const head = String(candTitle || "").split(/\s+[-—–|]\s+/)[0] || candTitle || "";
+  const tail = String(candTitle || "").split(/\s+[-—–]\s+/).slice(1).join(" ");
+  const cands = [ctRaw, coreTitleKey(candTitle || ""), coreTitleKey(head)];
+  if (artistInTitle && tail) cands.push(coreTitleKey(tail));
+  if (artistInTitle && ctRaw.startsWith(`${qa} `)) cands.push(coreTitleKey(ctRaw.slice(qa.length).trim()));
+
+  return cands.some((c) => {
+    if (!c) return false;
+    if (c === qtRaw || c === qtCore) return true;
+    if (qtCore.length >= 4 && (wordBoundedContains(c, qtCore) || wordBoundedContains(qtCore, c))) {
+      const qLen = qtCore.split(/\s+/).filter(Boolean).length;
+      const cLen = c.split(/\s+/).filter(Boolean).length;
+      return Math.min(qLen, cLen) * 100 >= Math.max(qLen, cLen, 1) * 55;
+    }
+    return false;
+  });
+}
+
 async function resolveStreamCandidate(meta) {
   if (meta.url && !meta.url.startsWith("blob:") && (meta.url.startsWith("http://") || meta.url.startsWith("https://"))) {
     return meta;
@@ -914,7 +979,6 @@ async function resolveStreamCandidate(meta) {
   const shortTitle = cleanTitle.split(/[(\[]/)[0].trim() || cleanTitle;
   const q = `${cleanArtist} ${cleanTitle}`.trim();
   if (!q) return null;
-  const nt = normKey(shortTitle);
   const na = normKey(cleanArtist);
 
   let previewFallback = null;
@@ -929,26 +993,19 @@ async function resolveStreamCandidate(meta) {
           window.AinsucaAndroid.fetchMusicMp3Catalog(id, "", mq, 100)
         );
         const arr = Array.isArray(m3) ? m3 : [];
-        const isCover = (x) => {
-          const t = normKey(x.title);
-          return ["cover", "tribute", "karaoke"].some((w) => t.includes(w) && !nt.includes(w));
-        };
-        const trackHit = arr.find((x) => {
-          if (x.kind !== "track" || !x.url || isCover(x)) return false;
-          const xt = normKey(x.title);
-          const xa = normKey(x.artist);
-          const titleOk = !nt || xt === nt || xt.includes(nt) || nt.includes(xt);
-          const artistOk = !na || xa.includes(na) || na.includes(xa);
-          return titleOk && artistOk;
-        }) || arr.find((x) => x.kind === "track" && x.url && !isCover(x) && normKey(x.title) === nt);
+        const trackHit = arr.find((x) =>
+          x.kind === "track" && x.url && matchesArtistTitleStrict(meta, x.title, x.artist, false)
+        );
         if (trackHit) {
-          logDebug("INFO", `MusicMP3 match directo para '${mq}'`);
-          return { ...trackHit, art: trackHit.art || meta.art || "", album: meta.album || trackHit.album || "Singles" };
+          logDebug("INFO", `MusicMP3 match verificado para '${mq}'`);
+          return { ...trackHit, art: trackHit.art || meta.art || "", album: meta.album || trackHit.album || "Singles", duration: trackHit.duration || meta.duration || 0 };
         }
         for (const a of arr) {
           if (a.kind === "album" && a.id && albumCands.length < 2) {
             const aa = normKey(a.artist);
-            if (!na || aa.includes(na) || na.includes(aa)) albumCands.push(a);
+            if (!na || aa === na || (na.length >= 3 && wordBoundedContains(aa, na)) || (aa.length >= 3 && wordBoundedContains(na, aa))) {
+              albumCands.push(a);
+            }
           }
         }
       } catch (e) {
@@ -961,10 +1018,12 @@ async function resolveStreamCandidate(meta) {
         const tracks = await callNativeCatalog((id) =>
           window.AinsucaAndroid.fetchMusicMp3Album(id, albumHit.id, albumHit.artist || "", albumHit.title || "", albumHit.art || "")
         );
-        const chosen = (Array.isArray(tracks) ? tracks : []).find((x) => normKey(x.title).includes(nt) || nt.includes(normKey(x.title)));
+        const chosen = (Array.isArray(tracks) ? tracks : []).find((x) =>
+          x.url && matchesArtistTitleStrict(meta, x.title, x.artist || albumHit.artist || "", false)
+        );
         if (chosen?.url) {
           logDebug("INFO", `MusicMP3 match en álbum '${albumHit.title}'`);
-          return { ...chosen, art: chosen.art || meta.art || "", album: meta.album || chosen.album || "Singles" };
+          return { ...chosen, art: chosen.art || meta.art || "", album: meta.album || chosen.album || "Singles", duration: chosen.duration || meta.duration || 0 };
         }
       } catch (e) {
         logDebug("WARN", `MusicMP3 álbum '${albumHit.title}': ${e.message}`);
@@ -975,13 +1034,13 @@ async function resolveStreamCandidate(meta) {
         window.AinsucaAndroid.fetchSoundCloudCatalog(id, q, 8)
       );
       for (const scHit of (Array.isArray(sc) ? sc : [])) {
-        if (!scHit.url) continue;
+        if (!scHit.url || !matchesArtistTitleStrict(meta, scHit.title, scHit.artist, true)) continue;
         const isPrev = String(scHit.url).includes("/preview/") || (Number(scHit.duration || 0) > 0 && Number(scHit.duration || 0) <= 35);
         if (isPrev) {
           if (!previewFallback) previewFallback = { ...scHit, isPreview: true, art: scHit.art || meta.art || "", album: meta.album || "Singles" };
         } else {
-          logDebug("INFO", `Audio comunitario completo para '${q}'`);
-          return { ...scHit, art: scHit.art || meta.art || "", album: meta.album || "Singles" };
+          logDebug("INFO", `Audio comunitario completo verificado para '${q}'`);
+          return { ...scHit, art: scHit.art || meta.art || "", album: meta.album || "Singles", duration: scHit.duration || meta.duration || 0 };
         }
       }
     } catch (e) {
@@ -989,22 +1048,30 @@ async function resolveStreamCandidate(meta) {
     }
   }
   const aud = await (await fetch(`https://discoveryprovider.audius.co/v1/tracks/search?query=${encodeURIComponent(q)}&app_name=ainsuca`)).json();
-  const first = (aud.data || [])[0];
-  if (first?.id) {
+  const aHit = (aud.data || []).find((x) =>
+    x?.id &&
+    matchesArtistTitleStrict(meta, x.title, x.user?.name || "", true) &&
+    !(Number(meta.duration || 0) > 60 && Number(x.duration || 0) > 0 && Number(x.duration || 0) <= 35)
+  );
+  if (aHit?.id) {
     return {
-      title: first.title || meta.title,
-      artist: first.user?.name || meta.artist,
-      album: meta.album || first.genre || "Audius",
+      title: aHit.title || meta.title,
+      artist: aHit.user?.name || meta.artist,
+      album: meta.album || aHit.genre || "Audius",
       source: "Audius",
-      art: first.artwork?.["480x480"] || meta.art || "",
-      url: `https://discoveryprovider.audius.co/v1/tracks/${first.id}/stream?app_name=ainsuca`,
-      duration: first.duration || 0,
+      art: aHit.artwork?.["480x480"] || meta.art || "",
+      url: `https://discoveryprovider.audius.co/v1/tracks/${aHit.id}/stream?app_name=ainsuca`,
+      duration: aHit.duration || meta.duration || 0,
       kind: "track",
       isLive: false,
     };
   }
-  const ht = await (await fetch(`https://api-v2.hearthis.at/search/?t=${encodeURIComponent(q)}&count=5`)).json();
-  const hHit = (Array.isArray(ht) ? ht : []).find((x) => x.stream_url);
+  const ht = await (await fetch(`https://api-v2.hearthis.at/search/?t=${encodeURIComponent(q)}&count=6`)).json();
+  const hHit = (Array.isArray(ht) ? ht : []).find((x) =>
+    x.stream_url &&
+    matchesArtistTitleStrict(meta, x.title, x.user?.username || "", true) &&
+    !(Number(meta.duration || 0) > 60 && Number(x.duration || 0) > 0 && Number(x.duration || 0) <= 35)
+  );
   if (hHit) {
     return {
       title: hHit.title || meta.title,
@@ -1013,7 +1080,7 @@ async function resolveStreamCandidate(meta) {
       source: "HearThis",
       art: hHit.artwork_url || meta.art || "",
       url: hHit.stream_url,
-      duration: Number(hHit.duration || 0),
+      duration: Number(hHit.duration || meta.duration || 0),
       kind: "track",
       isLive: false,
     };
@@ -2767,7 +2834,7 @@ function renderSettings() {
     <div class="settings-card">
       <div class="settings-label">${esc(t("settings.updater_title"))}</div>
       <div class="subtitle" style="margin-bottom:8px">
-        ${esc(t("settings.current_version", { ver: (hasAndroidBridge() && typeof window.AinsucaAndroid.getAppVersion === "function") ? window.AinsucaAndroid.getAppVersion() : "0.2.0-beta.4" }))}${state.updateStatus ? " · " + esc(state.updateStatus) : ""}
+        ${esc(t("settings.current_version", { ver: (hasAndroidBridge() && typeof window.AinsucaAndroid.getAppVersion === "function") ? window.AinsucaAndroid.getAppVersion() : "0.2.0-beta.5" }))}${state.updateStatus ? " · " + esc(state.updateStatus) : ""}
       </div>
       <div class="pills">
         <button class="pill-btn tonal" id="btn-check-update" title="${esc(t("tip.check_update"))}">${esc(state.updateChecking ? t("settings.checking_update") : t("settings.check_update"))}</button>
@@ -2790,7 +2857,7 @@ function renderSettings() {
 
     <div class="settings-card">
       <div class="settings-label">${esc(t("settings.about_title"))}</div>
-      <strong>Ainsuca v0.2.0-beta.4</strong>
+      <strong>Ainsuca v0.2.0-beta.5</strong>
       <div class="subtitle">${esc(t("settings.about_desc"))}</div>
     </div>
   `;
@@ -2824,7 +2891,7 @@ function renderSettings() {
     if (state.swWaiting) state.swWaiting.postMessage("SKIP_WAITING");
   });
   document.getElementById("btn-copy-debug")?.addEventListener("click", async () => {
-    const body = `Ainsuca Web/APK v0.2.0-beta.4\nUA: ${navigator.userAgent}\nStream status: ${state.streamStatus}\nLast error: ${state.streamError || "ninguno"}\n\n${state.debugEvents.join("\n")}`;
+    const body = `Ainsuca Web/APK v0.2.0-beta.5\nUA: ${navigator.userAgent}\nStream status: ${state.streamStatus}\nLast error: ${state.streamError || "ninguno"}\n\n${state.debugEvents.join("\n")}`;
     try {
       await navigator.clipboard.writeText(body);
       toast("Informe copiado");
@@ -2833,7 +2900,7 @@ function renderSettings() {
     }
   });
   document.getElementById("btn-report-debug")?.addEventListener("click", () => {
-    const body = `Ainsuca Web/APK v0.2.0-beta.4\nLast error: ${state.streamError || "ninguno"}\n${state.debugEvents.slice(-15).join("\n")}`;
+    const body = `Ainsuca Web/APK v0.2.0-beta.5\nLast error: ${state.streamError || "ninguno"}\n${state.debugEvents.slice(-15).join("\n")}`;
     window.open(`https://github.com/juantomoo/AinsucaMusicPlayer/issues/new?title=${encodeURIComponent("[Debug] " + (state.streamError || "Error"))}&body=${encodeURIComponent(body)}`, "_blank");
   });
   document.getElementById("btn-clear-debug")?.addEventListener("click", () => {

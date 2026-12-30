@@ -290,6 +290,9 @@ enum BgEvent {
     ResolvedAudioReady {
         title: String,
         artist: String,
+        duration_hint_ms: Option<u64>,
+        artwork_hint_url: Option<String>,
+        album_hint: Option<String>,
         trace: Vec<String>,
         result: Result<StreamingItem, String>,
     },
@@ -1519,7 +1522,14 @@ impl AinsucaApp {
         });
     }
 
-    fn request_resolve_and_play(&mut self, artist: String, title: String, dur_ms: Option<u64>) {
+    fn request_resolve_and_play(
+        &mut self,
+        artist: String,
+        title: String,
+        dur_ms: Option<u64>,
+        artwork_url: Option<String>,
+        album_hint: Option<String>,
+    ) {
         // Primero revisa si ya existe en la biblioteca local para priorizar FLAC/local.
         let na = normalize_key_part(&artist);
         let nt = normalize_key_part(&title);
@@ -1545,6 +1555,9 @@ impl AinsucaApp {
             let _ = tx.send(BgEvent::ResolvedAudioReady {
                 title,
                 artist,
+                duration_hint_ms: dur_ms,
+                artwork_hint_url: artwork_url,
+                album_hint,
                 trace,
                 result: res.map_err(|e| e.to_string()),
             });
@@ -1563,6 +1576,8 @@ impl AinsucaApp {
                     ct.artist,
                     ct.title,
                     (ct.duration_ms > 0).then_some(ct.duration_ms),
+                    ct.cover_url,
+                    (!ct.album.trim().is_empty()).then_some(ct.album),
                 );
             }
         }
@@ -2687,6 +2702,9 @@ impl AinsucaApp {
                         let _ = tx.send(BgEvent::ResolvedAudioReady {
                             title,
                             artist,
+                            duration_hint_ms: item_clone.duration_ms,
+                            artwork_hint_url: item_clone.artwork_url.clone(),
+                            album_hint: (!item_clone.meta.trim().is_empty()).then(|| item_clone.meta.clone()),
                             trace: vec!["Resolución directa completada".into()],
                             result: Ok(item_clone),
                         });
@@ -2695,6 +2713,9 @@ impl AinsucaApp {
                         let _ = tx.send(BgEvent::ResolvedAudioReady {
                             title,
                             artist,
+                            duration_hint_ms: None,
+                            artwork_hint_url: None,
+                            album_hint: None,
                             trace: vec![format!("Resolución directa falló: {e}")],
                             result: Err(e.to_string()),
                         });
@@ -3386,6 +3407,9 @@ impl AinsucaApp {
                 BgEvent::ResolvedAudioReady {
                     title,
                     artist,
+                    duration_hint_ms,
+                    artwork_hint_url,
+                    album_hint,
                     trace,
                     result,
                 } => {
@@ -3398,7 +3422,19 @@ impl AinsucaApp {
                         );
                     }
                     match result {
-                        Ok(item) => {
+                        Ok(mut item) => {
+                            if item.duration_ms.is_none() {
+                                item.duration_ms = duration_hint_ms;
+                            }
+                            if item.artwork_url.is_none() {
+                                item.artwork_url = artwork_hint_url;
+                            }
+                            if (item.meta.trim().is_empty() || item.meta.eq_ignore_ascii_case("MP3"))
+                                && let Some(alb) = album_hint
+                                && !alb.trim().is_empty()
+                            {
+                                item.meta = alb;
+                            }
                             if item.meta.contains("Vista previa") {
                                 self.set_toast(format!("{}: {artist} — {title}", t("stream.preview_warn")));
                             }
@@ -4882,7 +4918,13 @@ impl AinsucaApp {
                 self.set_toast("Canción quitada de la lista");
             }
             Message::PlayReactionTrack(r) => {
-                self.request_resolve_and_play(r.artist, r.title, (r.duration_ms > 0).then_some(r.duration_ms));
+                self.request_resolve_and_play(
+                    r.artist,
+                    r.title,
+                    (r.duration_ms > 0).then_some(r.duration_ms),
+                    r.artwork_url,
+                    (!r.album.trim().is_empty()).then_some(r.album),
+                );
             }
             Message::RequestDeleteDisliked(uid) => self.confirm_delete_disliked_uid = Some(uid),
             Message::CancelDeleteDisliked => self.confirm_delete_disliked_uid = None,

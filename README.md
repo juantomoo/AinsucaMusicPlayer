@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/juantomoo/AinsucaMusicPlayer/releases/tag/v0.2.0-beta.4"><img src="https://img.shields.io/badge/version-v0.2.0--beta.4-f59e0b?style=flat-square" alt="Versión v0.2.0-beta.4" /></a>
+  <a href="https://github.com/juantomoo/AinsucaMusicPlayer/releases/tag/v0.2.0-beta.5"><img src="https://img.shields.io/badge/version-v0.2.0--beta.5-f59e0b?style=flat-square" alt="Versión v0.2.0-beta.5" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MITNC--1.1-f7f4ef?style=flat-square&labelColor=1c1a16" alt="Licencia MITNC-1.1" /></a>
   <img src="https://img.shields.io/badge/Rust-1.89%2B-dea584?style=flat-square&logo=rust&logoColor=white" alt="Rust 1.89+" />
   <img src="https://img.shields.io/badge/i18n-ES%20%7C%20EN%20%7C%20PT-25c78b?style=flat-square" alt="Idiomas ES EN PT" />
@@ -146,7 +146,7 @@ ainsuca --json stream search "Depeche Mode" --source musicmp3 --limit 5
   - Compilar e instalar:
     ```bash
     python3 scripts/build-android-apk.py
-    adb install -r dist/Ainsuca-android-v0.2.0-beta.4.apk
+    adb install -r dist/Ainsuca-android-v0.2.0-beta.5.apk
     ```
 
 ---
@@ -192,8 +192,8 @@ python3 -m py_compile scripts/build-android-apk.py
 Publicar una nueva versión en GitHub Releases (Linux x86_64 `.tar.gz` + APK Android firmado + `.sha256`):
 
 ```bash
-git tag v0.2.0-beta.4
-git push origin v0.2.0-beta.4
+git tag v0.2.0-beta.5
+git push origin v0.2.0-beta.5
 ```
 
 ---

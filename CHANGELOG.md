@@ -2,6 +2,20 @@
 
 Todos los cambios relevantes de **Ainsuca** se documentan en este archivo.
 
+## [0.2.0-beta.5] — 2026-12-30
+
+### Corregido
+- **Bloqueo/deadlock del motor de audio al cambiar desde streaming a otra canción o biblioteca local (`core/ainsuca-audio/src/stream.rs`):**
+  - `FfmpegStreamReader::drop()` hacía `join()` del hilo lector mientras `self.rx` seguía vivo. Con buena conexión el canal acotado (`96` bloques ≈ 8.2 s) se llenaba y `tx.send()` bloqueaba permanentemente al hilo lector, congelando todo el motor de audio (`ainsuca-audio`) y dejando sin sonar pistas locales o nuevos streams.
+  - Ahora se libera `self.rx.take()` **antes** de terminar `ffmpeg` y hacer `join()`, desbloqueando el hilo al instante. Se agregó `drop_does_not_deadlock_when_ring_buffer_is_full` como prueba de regresión.
+- **Rechazo estricto de falsos positivos en resolución de streaming (`core/ainsuca-online/src/resolver.rs`, `apps/ainsuca-web/app.js`, `ainsuca-pwa-v16`):**
+  - Eliminado el respaldo débil sin validación de artista (`score >= 30` / `weak_track`) que devolvió *Airbag — Redemption (Live)* para *Gackt — REDEMPTION (Live)* y *𝄞 — GACKT - U+K* para *Gackt — RETURNER (Live)*.
+  - Nueva puerta estricta de **artista + título principal** con normalización de paréntesis/sufijos de versión y límites de palabra en MusicMP3 (solo valida artista contra `cand.artist`), Comunidad, Audius, HearThis y el extractor opcional `yt-dlp`. También replicada en PWA/APK (`matchesArtistTitleStrict`).
+  - Nuevas pruebas unitarias de regresión para los casos reales reportados (*Gackt* y *This Mortal Coil*).
+- **Duración, portada y álbum preservados en pistas resueltas desde Explorar (`apps/ainsuca-desktop/src/main.rs`):**
+  - `BgEvent::ResolvedAudioReady` ahora conserva `duration_ms`, `artwork_url` y el nombre del álbum de `CatalogTrack` cuando el stream resuelto no los devuelve, evitando ver `0:55 / 0:00` en la barra de progreso.
+- Android bumped a `versionCode="7"`.
+
 ## [0.2.0-beta.4] — 2026-12-30
 
 ### Cambiado / Corregido

@@ -34,7 +34,7 @@ pub struct FfmpegStreamReader {
     is_live: bool,
     duration_ms: Option<u64>,
     child: Arc<Mutex<Option<Child>>>,
-    rx: mpsc::Receiver<ReaderMsg>,
+    rx: Option<mpsc::Receiver<ReaderMsg>>,
     reader_thread: Option<JoinHandle<()>>,
     stderr_thread: Option<JoinHandle<()>>,
     stop_flag: Arc<AtomicBool>,
@@ -191,6 +191,9 @@ impl FfmpegStreamReader {
                         rem_buf.clear();
                     }
                     while filled < byte_buf.len() {
+                        if stop_bg.load(Ordering::Relaxed) {
+                            return;
+                        }
                         match stdout.read(&mut byte_buf[filled..]) {
                             Ok(0) => break,
                             Ok(n) => {
@@ -254,7 +257,7 @@ impl FfmpegStreamReader {
             is_live,
             duration_ms,
             child: child_arc,
-            rx,
+            rx: Some(rx),
             reader_thread,
             stderr_thread,
             stop_flag,
@@ -314,13 +317,18 @@ impl FfmpegStreamReader {
         if self.eof_reached {
             return Ok(StreamPoll::Eof);
         }
+        let Some(rx) = self.rx.as_ref() else {
+            self.eof_reached = true;
+            self.buffering = false;
+            return Ok(StreamPoll::Eof);
+        };
         if self.buffering {
             let queued = self.buffered_chunks.load(Ordering::Relaxed);
             if queued >= PREBUFFER_CHUNKS {
                 self.buffering = false;
             } else {
                 // Comprueba si el lector ya envió EOF/Error antes de llenar el pre-buffer.
-                match self.rx.recv_timeout(wait) {
+                match rx.recv_timeout(wait) {
                     Ok(ReaderMsg::Chunk(chunk)) => {
                         self.buffered_chunks.fetch_sub(1, Ordering::Relaxed);
                         let frames = (chunk.samples.len() / STREAM_CHANNELS as usize) as u64;
@@ -353,7 +361,7 @@ impl FfmpegStreamReader {
             }
         }
 
-        match self.rx.recv_timeout(wait) {
+        match rx.recv_timeout(wait) {
             Ok(ReaderMsg::Chunk(chunk)) => {
                 self.buffered_chunks.fetch_sub(1, Ordering::Relaxed);
                 let frames = (chunk.samples.len() / STREAM_CHANNELS as usize) as u64;
@@ -399,6 +407,9 @@ pub enum StreamPoll {
 impl Drop for FfmpegStreamReader {
     fn drop(&mut self) {
         self.stop_flag.store(true, Ordering::Relaxed);
+        // Soltar el Receiver antes de join(): si el canal acotado está lleno (~8.2 s),
+        // cualquier tx.send() bloqueado retorna Err al instante y evita deadlock del motor.
+        drop(self.rx.take());
         if let Ok(mut guard) = self.child.lock()
             && let Some(mut c) = guard.take()
         {
@@ -411,5 +422,72 @@ impl Drop for FfmpegStreamReader {
         if let Some(h) = self.stderr_thread.take() {
             let _ = h.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drop_does_not_deadlock_when_ring_buffer_is_full() {
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop_flag);
+        let buffered_chunks = Arc::new(AtomicUsize::new(0));
+        let buffered_bg = Arc::clone(&buffered_chunks);
+        let (tx, rx) = mpsc::sync_channel::<ReaderMsg>(2);
+        let (full_tx, full_rx) = mpsc::channel::<()>();
+
+        let reader_thread = thread::spawn(move || {
+            for i in 0..10 {
+                if stop_bg.load(Ordering::Relaxed) {
+                    break;
+                }
+                if i == 2 {
+                    let _ = full_tx.send(());
+                }
+                let chunk = DecodedChunk {
+                    samples: vec![0.0; 16],
+                    sample_rate: STREAM_RATE,
+                    channels: STREAM_CHANNELS,
+                    position_ms: i,
+                };
+                buffered_bg.fetch_add(1, Ordering::Relaxed);
+                if tx.send(ReaderMsg::Chunk(chunk)).is_err() {
+                    buffered_bg.fetch_sub(1, Ordering::Relaxed);
+                    break;
+                }
+            }
+        });
+
+        // Esperamos a que el hilo esté a punto de bloquearse en el tercer envío con el canal lleno.
+        full_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        thread::sleep(Duration::from_millis(25));
+
+        let reader = FfmpegStreamReader {
+            url: "https://example.invalid/test.mp3".into(),
+            is_live: false,
+            duration_ms: None,
+            child: Arc::new(Mutex::new(None)),
+            rx: Some(rx),
+            reader_thread: Some(reader_thread),
+            stderr_thread: None,
+            stop_flag,
+            buffered_chunks,
+            buffering: false,
+            eof_reached: false,
+            frames_decoded: 0,
+            stderr_tail: Arc::new(Mutex::new(String::new())),
+        };
+
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+        thread::spawn(move || {
+            drop(reader);
+            let _ = done_tx.send(());
+        });
+
+        done_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("FfmpegStreamReader::drop deadlocked with full channel!");
     }
 }
