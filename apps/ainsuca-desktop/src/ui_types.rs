@@ -168,15 +168,28 @@ impl RadioSort {
 pub enum StreamFilter {
     All,
     Albums,
+    SinglesEp,
+    Compilations,
+    LiveRemix,
     Tracks,
 }
 
 impl StreamFilter {
-    pub const ALL: [StreamFilter; 3] = [StreamFilter::All, StreamFilter::Albums, StreamFilter::Tracks];
+    pub const ALL: [StreamFilter; 6] = [
+        StreamFilter::All,
+        StreamFilter::Albums,
+        StreamFilter::SinglesEp,
+        StreamFilter::Compilations,
+        StreamFilter::LiveRemix,
+        StreamFilter::Tracks,
+    ];
     pub fn label(self) -> &'static str {
         match self {
             StreamFilter::All => "Todo",
             StreamFilter::Albums => "Álbumes",
+            StreamFilter::SinglesEp => "Sencillos / EP",
+            StreamFilter::Compilations => "Compilaciones",
+            StreamFilter::LiveRemix => "Vivo / Remix",
             StreamFilter::Tracks => "Canciones",
         }
     }
@@ -185,15 +198,25 @@ impl StreamFilter {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StreamSort {
     Relevance,
+    YearDesc,
+    YearAsc,
     TitleAsc,
     DurationDesc,
 }
 
 impl StreamSort {
-    pub const ALL: [StreamSort; 3] = [StreamSort::Relevance, StreamSort::TitleAsc, StreamSort::DurationDesc];
+    pub const ALL: [StreamSort; 5] = [
+        StreamSort::Relevance,
+        StreamSort::YearDesc,
+        StreamSort::YearAsc,
+        StreamSort::TitleAsc,
+        StreamSort::DurationDesc,
+    ];
     pub fn label(self) -> &'static str {
         match self {
             StreamSort::Relevance => "Relevancia",
+            StreamSort::YearDesc => "Año ↓",
+            StreamSort::YearAsc => "Año ↑",
             StreamSort::TitleAsc => "A-Z",
             StreamSort::DurationDesc => "Duración",
         }

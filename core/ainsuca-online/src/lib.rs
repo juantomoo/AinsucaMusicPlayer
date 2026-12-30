@@ -32,8 +32,9 @@ pub use musicbrainz::{
     RecordingMatch, fetch_cover_art_archive, fetch_itunes_cover, search_musicbrainz_recording,
 };
 pub use musicmp3::{
-    LISTEN_MP3_REFERER, LISTEN_MP3_UA, MUSICMP3_CATEGORIES, MusicMp3Category,
-    fetch_musicmp3_album_tracks, fetch_musicmp3_catalog,
+    LISTEN_MP3_REFERER, LISTEN_MP3_UA, MUSICMP3_CATEGORIES, MusicMp3Category, ReleaseCategory,
+    classify_streaming_item, extract_item_year, fetch_musicmp3_album_tracks,
+    fetch_musicmp3_catalog, fetch_musicmp3_catalog_full,
 };
 pub use plugins::{
     PluginManifest, PluginStatus, builtin_plugins, default_plugins_dir, find_binary,

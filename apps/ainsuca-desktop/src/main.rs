@@ -11,7 +11,7 @@ mod theme;
 mod ui_types;
 mod widgets;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
@@ -31,16 +31,16 @@ use ainsuca_library::{
 use ainsuca_online::{
     ArchiveCategory, ArtistDetail, AudiusGenre, CatalogAlbum, CatalogTrack, DiscoverySuggestions,
     LyricsResult, MUSICMP3_CATEGORIES, MusicMp3Category, PlaylistDetail, PluginStatus,
-    RADIO_CATEGORIES, RadioCategory, RadioStation, RichMediaInfo, StreamingItem, StreamingKind,
-    StreamingSource, UniversalCatalog, download_file_with_progress, fetch_archive_albums,
-    fetch_archive_tracks, fetch_audius_tracks, fetch_deezer_album_tracks,
-    fetch_deezer_artist_detail, fetch_deezer_charts, fetch_deezer_playlist,
-    fetch_discovery_suggestions, fetch_hearthis_tracks, fetch_lrclib_candidates,
-    fetch_lrclib_lyrics_with_duration, fetch_musicmp3_album_tracks, fetch_musicmp3_catalog,
-    fetch_radio_browser, fetch_rich_media_info, format_lrc, is_http_url, is_plugin_active,
-    list_plugins, lyrics_from_raw_text, resolve_soundcloud_stream, resolve_streaming_audio,
-    resolve_ytdlp_stream, search_deezer_universal, search_soundcloud_tracks, search_ytmusic,
-    set_plugin_enabled,
+    RADIO_CATEGORIES, RadioCategory, RadioStation, ReleaseCategory, RichMediaInfo, StreamingItem,
+    StreamingKind, StreamingSource, UniversalCatalog, classify_streaming_item,
+    download_file_with_progress, extract_item_year, fetch_archive_albums, fetch_archive_tracks,
+    fetch_audius_tracks, fetch_deezer_album_tracks, fetch_deezer_artist_detail,
+    fetch_deezer_charts, fetch_deezer_playlist, fetch_discovery_suggestions, fetch_hearthis_tracks,
+    fetch_lrclib_candidates, fetch_lrclib_lyrics_with_duration, fetch_musicmp3_album_tracks,
+    fetch_musicmp3_catalog_full, fetch_radio_browser, fetch_rich_media_info, format_lrc,
+    is_http_url, is_plugin_active, list_plugins, lyrics_from_raw_text, resolve_soundcloud_stream,
+    resolve_streaming_audio, resolve_ytdlp_stream, search_deezer_universal,
+    search_soundcloud_tracks, search_ytmusic, set_plugin_enabled,
 };
 use ainsuca_queue::{PlayQueue, RepeatMode};
 use iced::widget::{
@@ -228,6 +228,12 @@ enum BgEvent {
         id: u64,
         result: Result<PathBuf, String>,
     },
+    BatchAlbumTracksResolved {
+        tracks: Vec<StreamingItem>,
+        albums_resolved: usize,
+        albums_failed: usize,
+        organize_in_library: bool,
+    },
     CatalogLoaded {
         req_id: u64,
         result: Result<UniversalCatalog, String>,
@@ -287,7 +293,7 @@ enum Message {
     ReloadRadio,
     PlayRadio(RadioStation),
     SelectStreamingSource(StreamingSource),
-    SelectMusicMp3Category(MusicMp3Category),
+    SelectMusicMp3Category(Option<MusicMp3Category>),
     SelectAudiusGenre(AudiusGenre),
     SelectArchiveCategory(ArchiveCategory),
     ReloadStreaming,
@@ -387,10 +393,16 @@ enum Message {
     ToggleDiscovery,
     RefreshDiscovery,
     SearchInStreaming(String),
-    // Descarga de canciones desde streaming (cola con progreso e importación)
+    // Descarga de canciones desde streaming (cola con progreso, álbum completo y lote)
     OpenDownloadModal(StreamingItem),
+    OpenBatchDownloadModal(Vec<StreamingItem>),
     CloseDownloadModal,
     ConfirmDownload { organize_in_library: bool },
+    ToggleStreamSelectMode,
+    ToggleSelectStreamItem(String),
+    SelectAllVisibleStreamItems,
+    ClearStreamSelection,
+    DownloadSelectedStreamItems,
     OpenDownloadsQueue,
     CancelDownload(u64),
     RetryDownload(u64),
@@ -512,7 +524,9 @@ struct AinsucaApp {
 
     // Descarga de streaming (cola visible con progreso e importación)
     current_streaming_item: Option<StreamingItem>,
-    download_modal_item: Option<StreamingItem>,
+    download_modal_items: Vec<StreamingItem>,
+    stream_select_mode: bool,
+    selected_stream_ids: HashSet<String>,
     downloads: Vec<DownloadEntry>,
     download_seq: u64,
     playing_remote: bool,
@@ -553,7 +567,7 @@ struct AinsucaApp {
 
     // Streaming (MusicMP3 principal + Audius + HearThis + Archive.org)
     streaming_source: StreamingSource,
-    musicmp3_cat: MusicMp3Category,
+    musicmp3_cat: Option<MusicMp3Category>,
     audius_genre: AudiusGenre,
     archive_cat: ArchiveCategory,
     streaming_query: String,
@@ -876,7 +890,9 @@ impl AinsucaApp {
             discovery_loading: false,
             discovery_req_id: 0,
             current_streaming_item: None,
-            download_modal_item: None,
+            download_modal_items: Vec::new(),
+            stream_select_mode: false,
+            selected_stream_ids: HashSet::new(),
             downloads: Vec::new(),
             download_seq: 0,
             playing_remote: false,
@@ -908,7 +924,7 @@ impl AinsucaApp {
             radio_req_id: 0,
             radio_loaded_once: false,
             streaming_source: StreamingSource::MusicMp3,
-            musicmp3_cat: MusicMp3Category::Top,
+            musicmp3_cat: None,
             audius_genre: AudiusGenre::All,
             archive_cat: ArchiveCategory::Netlabels,
             streaming_query: String::new(),
@@ -1198,8 +1214,39 @@ impl AinsucaApp {
             StreamSort::DurationDesc => self
                 .streaming_items
                 .sort_by(|a, b| b.duration_ms.unwrap_or(0).cmp(&a.duration_ms.unwrap_or(0))),
+            StreamSort::YearDesc => self
+                .streaming_items
+                .sort_by(|a, b| extract_item_year(b).cmp(&extract_item_year(a))),
+            StreamSort::YearAsc => self.streaming_items.sort_by(|a, b| {
+                extract_item_year(a)
+                    .unwrap_or(u16::MAX)
+                    .cmp(&extract_item_year(b).unwrap_or(u16::MAX))
+            }),
             StreamSort::Relevance => {}
         }
+    }
+
+    fn filtered_streaming_items(&self) -> Vec<&StreamingItem> {
+        self.streaming_items
+            .iter()
+            .filter(|it| match self.stream_filter {
+                StreamFilter::All => true,
+                StreamFilter::Albums => {
+                    classify_streaming_item(it) == ReleaseCategory::StudioAlbum
+                }
+                StreamFilter::SinglesEp => {
+                    classify_streaming_item(it) == ReleaseCategory::SingleEp
+                }
+                StreamFilter::Compilations => {
+                    classify_streaming_item(it) == ReleaseCategory::Compilation
+                }
+                StreamFilter::LiveRemix => matches!(
+                    classify_streaming_item(it),
+                    ReleaseCategory::Live | ReleaseCategory::Remix
+                ),
+                StreamFilter::Tracks => it.kind == StreamingKind::Track,
+            })
+            .collect()
     }
 
     fn reload_playlists(&mut self, sync_rename_input: bool) {
@@ -1522,14 +1569,12 @@ impl AinsucaApp {
         }
     }
 
-    fn start_download(&mut self, item: StreamingItem, organize_in_library: bool) {
+    fn enqueue_download_silent(&mut self, item: StreamingItem, organize_in_library: bool) -> bool {
         let Some(url) = item.stream_url.clone() else {
-            self.set_toast("Esta canción no tiene enlace directo de descarga");
-            return;
+            return false;
         };
         if !is_http_url(&url) {
-            self.set_toast("Enlace de descarga inválido o no permitido");
-            return;
+            return false;
         }
         let dl_key = format!("{}::{}", item.source, item.id);
         if self
@@ -1537,19 +1582,15 @@ impl AinsucaApp {
             .iter()
             .any(|d| d.key == dl_key && d.is_pending_or_active())
         {
-            self.set_toast("Esta canción ya está en la cola de descargas");
-            return;
+            return false;
         }
         let music_dir = self.primary_music_dir();
         if organize_in_library && music_dir.is_none() {
-            self.set_toast("Configura tu carpeta de música en Ajustes");
-            return;
+            return false;
         }
         if !organize_in_library && self.ui_settings.downloads_dir.trim().is_empty() {
-            self.set_toast("Configura tu carpeta de descargas en Ajustes");
-            return;
+            return false;
         }
-
         let artist_s = sanitize_filename(&item.artist, "Artista");
         let title_s = sanitize_filename(&item.title, "Cancion");
         let album_s = sanitize_filename(&album_folder_for_item(&item), "Singles");
@@ -1561,10 +1602,8 @@ impl AinsucaApp {
                 format!("{artist_s} - {title_s}"),
             )
         };
-
         self.download_seq += 1;
         let id = self.download_seq;
-        let title = item.title.clone();
         self.downloads.push(DownloadEntry {
             id,
             key: dl_key,
@@ -1582,8 +1621,73 @@ impl AinsucaApp {
             cancel_flag: Arc::new(AtomicBool::new(false)),
             progress: DownloadProgress::new(),
         });
+        true
+    }
+
+    fn start_download_batch(&mut self, items: Vec<StreamingItem>, organize_in_library: bool) {
+        if organize_in_library && self.primary_music_dir().is_none() {
+            self.set_toast("Configura tu carpeta de música en Ajustes");
+            return;
+        }
+        if !organize_in_library && self.ui_settings.downloads_dir.trim().is_empty() {
+            self.set_toast("Configura tu carpeta de descargas en Ajustes");
+            return;
+        }
+        let mut tracks_added = 0usize;
+        let mut albums_to_expand = Vec::new();
+        for it in items {
+            if it.kind == StreamingKind::Album {
+                albums_to_expand.push(it);
+            } else if self.enqueue_download_silent(it, organize_in_library) {
+                tracks_added += 1;
+            }
+        }
         self.pump_download_queue();
-        self.set_toast(format!("Añadida a cola de descargas: «{title}»"));
+        if albums_to_expand.is_empty() {
+            if tracks_added == 1 {
+                self.set_toast("Añadida a la cola de descargas");
+            } else {
+                self.set_toast(format!("Añadidas {tracks_added} canciones a la cola de descargas"));
+            }
+            return;
+        }
+        let alb_n = albums_to_expand.len();
+        self.set_toast(format!("Resolviendo {alb_n} álbumes para descargar en lote…"));
+        let tx = self.bg_tx.clone();
+        thread::spawn(move || {
+            let mut resolved_tracks = Vec::new();
+            let mut ok_n = 0usize;
+            let mut fail_n = 0usize;
+            for alb in albums_to_expand {
+                let res = if alb.source == "MusicMP3" {
+                    fetch_musicmp3_album_tracks(
+                        &alb.id,
+                        &alb.artist,
+                        &alb.title,
+                        alb.artwork_url.as_deref(),
+                    )
+                } else {
+                    fetch_archive_tracks(&alb.id)
+                };
+                match res {
+                    Ok(mut tlist) => {
+                        ok_n += 1;
+                        resolved_tracks.append(&mut tlist);
+                    }
+                    Err(_) => fail_n += 1,
+                }
+            }
+            let _ = tx.send(BgEvent::BatchAlbumTracksResolved {
+                tracks: resolved_tracks,
+                albums_resolved: ok_n,
+                albums_failed: fail_n,
+                organize_in_library,
+            });
+        });
+    }
+
+    fn start_download(&mut self, item: StreamingItem, organize_in_library: bool) {
+        self.start_download_batch(vec![item], organize_in_library);
     }
 
     fn reload_library_views(&mut self, reset_visible: bool) {
@@ -2184,7 +2288,7 @@ impl AinsucaApp {
         thread::spawn(move || {
             let res = match src {
                 StreamingSource::MusicMp3 => {
-                    fetch_musicmp3_catalog(m3_cat, query.as_deref(), 36)
+                    fetch_musicmp3_catalog_full(m3_cat, query.as_deref(), 120)
                 }
                 StreamingSource::Audius => fetch_audius_tracks(genre, query.as_deref(), 40),
                 StreamingSource::HearThis => fetch_hearthis_tracks(query.as_deref(), 36),
@@ -2806,6 +2910,27 @@ impl AinsucaApp {
                         Err(e) => {
                             self.set_toast(format!("Error importando «{title_out}»: {e}"));
                         }
+                    }
+                }
+                BgEvent::BatchAlbumTracksResolved {
+                    tracks,
+                    albums_resolved,
+                    albums_failed,
+                    organize_in_library,
+                } => {
+                    let count = tracks.len();
+                    for t in tracks {
+                        self.enqueue_download_silent(t, organize_in_library);
+                    }
+                    self.pump_download_queue();
+                    if albums_failed > 0 {
+                        self.set_toast(format!(
+                            "En cola: {count} canciones ({albums_resolved} álbumes; {albums_failed} con error)"
+                        ));
+                    } else {
+                        self.set_toast(format!(
+                            "En cola: {count} canciones de {albums_resolved} álbumes"
+                        ));
                     }
                 }
                 BgEvent::CatalogLoaded { req_id, result } => {
@@ -3627,20 +3752,78 @@ impl AinsucaApp {
                 self.load_streaming();
             }
             Message::OpenDownloadModal(item) => {
-                self.download_modal_item = Some(item);
+                self.download_modal_items = vec![item];
+            }
+            Message::OpenBatchDownloadModal(items) => {
+                if !items.is_empty() {
+                    self.download_modal_items = items;
+                }
             }
             Message::CloseDownloadModal => {
-                self.download_modal_item = None;
+                self.download_modal_items.clear();
             }
             Message::ConfirmDownload {
                 organize_in_library,
             } => {
-                if let Some(item) = self.download_modal_item.take() {
-                    self.start_download(item, organize_in_library);
+                let items = std::mem::take(&mut self.download_modal_items);
+                if !items.is_empty() {
+                    self.start_download_batch(items, organize_in_library);
+                    self.stream_select_mode = false;
+                    self.selected_stream_ids.clear();
+                }
+            }
+            Message::ToggleStreamSelectMode => {
+                self.stream_select_mode = !self.stream_select_mode;
+                if !self.stream_select_mode {
+                    self.selected_stream_ids.clear();
+                }
+            }
+            Message::ToggleSelectStreamItem(id) => {
+                if !self.selected_stream_ids.remove(&id) {
+                    self.selected_stream_ids.insert(id);
+                }
+            }
+            Message::SelectAllVisibleStreamItems => {
+                if let Some((_alb, tracks)) = &self.selected_remote_album {
+                    for t in tracks {
+                        self.selected_stream_ids.insert(t.id.clone());
+                    }
+                } else {
+                    let ids: Vec<String> = self
+                        .filtered_streaming_items()
+                        .into_iter()
+                        .map(|it| it.id.clone())
+                        .collect();
+                    for id in ids {
+                        self.selected_stream_ids.insert(id);
+                    }
+                }
+            }
+            Message::ClearStreamSelection => {
+                self.selected_stream_ids.clear();
+            }
+            Message::DownloadSelectedStreamItems => {
+                let picked: Vec<StreamingItem> = if let Some((_alb, tracks)) = &self.selected_remote_album {
+                    tracks
+                        .iter()
+                        .filter(|t| self.selected_stream_ids.contains(&t.id))
+                        .cloned()
+                        .collect()
+                } else {
+                    self.streaming_items
+                        .iter()
+                        .filter(|it| self.selected_stream_ids.contains(&it.id))
+                        .cloned()
+                        .collect()
+                };
+                if picked.is_empty() {
+                    self.set_toast("Selecciona al menos una canción o álbum");
+                } else {
+                    self.download_modal_items = picked;
                 }
             }
             Message::OpenDownloadsQueue => {
-                self.download_modal_item = None;
+                self.download_modal_items.clear();
                 self.page = Page::Queue;
                 self.queue_tab = QueueTab::Downloads;
             }
@@ -3965,8 +4148,10 @@ impl AinsucaApp {
                 self.load_streaming();
             }
             Message::SelectMusicMp3Category(cat) => {
-                self.musicmp3_cat = cat;
+                self.musicmp3_cat = if self.musicmp3_cat == cat { None } else { cat };
                 self.streaming_query.clear();
+                self.stream_select_mode = false;
+                self.selected_stream_ids.clear();
                 self.load_streaming();
             }
             Message::SelectAudiusGenre(g) => {
@@ -4407,9 +4592,10 @@ impl AinsucaApp {
             }
             Message::KeyPressed(key, mods) => {
                 if matches!(key, keyboard::Key::Named(keyboard::key::Named::Escape)) {
-                    if self.download_modal_item.take().is_some()
+                    if !self.download_modal_items.is_empty()
                         || self.playlist_picker_track.take().is_some()
                     {
+                        self.download_modal_items.clear();
                         return Task::none();
                     }
                     if self.confirm_delete_playlist.take().is_some() {
@@ -7590,19 +7776,159 @@ impl AinsucaApp {
             .into()
     }
 
+    fn view_stream_card_grid(
+        &self,
+        items: &[&StreamingItem],
+        cols: usize,
+        img_sz: f32,
+    ) -> Element<'_, Message> {
+        let mut g = column![].spacing(12);
+        for chunk in items.chunks(cols) {
+            let mut r = row![].spacing(12);
+            for it in chunk {
+                let key = format!("str:{}", it.id);
+                let cat = classify_streaming_item(it);
+                let badge_color = match cat {
+                    ReleaseCategory::StudioAlbum => theme::ACCENT_EMERALD,
+                    ReleaseCategory::SingleEp => theme::accent_light(),
+                    ReleaseCategory::Compilation => theme::TEXT_SECONDARY,
+                    ReleaseCategory::Live | ReleaseCategory::Remix => theme::ACCENT_CORAL,
+                    ReleaseCategory::Track => theme::accent(),
+                };
+                let badge_txt = match cat {
+                    ReleaseCategory::StudioAlbum => "ÁLBUM",
+                    ReleaseCategory::SingleEp => "SENCILLO / EP",
+                    ReleaseCategory::Compilation => "COMPILACIÓN",
+                    ReleaseCategory::Live => "EN VIVO",
+                    ReleaseCategory::Remix => "REMIX",
+                    ReleaseCategory::Track => "CANCIÓN",
+                };
+                let is_sel = self.selected_stream_ids.contains(&it.id);
+                let dl_btn: Element<'_, Message> =
+                    if it.stream_url.is_some() || it.kind == StreamingKind::Album {
+                        button(icon(Icon::Download, 14.0, theme::TEXT_SECONDARY))
+                            .padding(5)
+                            .style(theme::ghost_icon_button_style)
+                            .on_press(Message::OpenDownloadModal((*it).clone()))
+                            .into()
+                    } else {
+                        space::horizontal().width(0).into()
+                    };
+                let press_msg = if self.stream_select_mode {
+                    Message::ToggleSelectStreamItem(it.id.clone())
+                } else {
+                    Message::OpenStreamingItem((*it).clone())
+                };
+                let sel_indicator: Element<'_, Message> = if self.stream_select_mode {
+                    text(if is_sel { "☑" } else { "☐" })
+                        .size(13)
+                        .color(if is_sel {
+                            theme::accent_light()
+                        } else {
+                            theme::TEXT_MUTED
+                        })
+                        .into()
+                } else {
+                    space::horizontal().width(0).into()
+                };
+                let year_meta = extract_item_year(it)
+                    .map(|y| format!("{y}"))
+                    .or_else(|| it.duration_ms.map(format_ms))
+                    .unwrap_or_else(|| truncate(&it.meta, 14));
+                let card = button(
+                    column![
+                        container(self.cover_element(
+                            it.artwork_url.as_ref().map(|_| key.as_str()),
+                            &it.title,
+                            img_sz,
+                            14.0,
+                        ))
+                        .width(Length::Fill)
+                        .center_x(Length::Fill),
+                        row![
+                            sel_indicator,
+                            text(truncate(&it.title, 22))
+                                .size(theme::fs(13.0))
+                                .color(theme::TEXT_PRIMARY)
+                                .width(Length::Fill),
+                        ]
+                        .spacing(4)
+                        .align_y(Alignment::Center),
+                        text(truncate(&it.artist, 22))
+                            .size(theme::fs(11.0))
+                            .color(theme::TEXT_SECONDARY),
+                        row![
+                            container(text(badge_txt).size(9).color(badge_color))
+                                .padding([2, 7])
+                                .style(theme::pill_container_style(badge_color)),
+                            text(year_meta)
+                                .size(10)
+                                .color(theme::TEXT_MUTED)
+                                .width(Length::Fill),
+                            dl_btn,
+                        ]
+                        .spacing(6)
+                        .align_y(Alignment::Center),
+                    ]
+                    .spacing(5),
+                )
+                .padding(10)
+                .width(Length::FillPortion(1))
+                .style(move |t, st| {
+                    if is_sel {
+                        (theme::row_button_style(true))(t, st)
+                    } else {
+                        theme::media_card_button_style(t, st)
+                    }
+                })
+                .on_press(press_msg);
+                r = r.push(card);
+            }
+            for _ in chunk.len()..cols {
+                r = r.push(space::horizontal().width(Length::FillPortion(1)));
+            }
+            g = g.push(r);
+        }
+        g.into()
+    }
+
     fn view_streaming(&self, cols: usize, is_mobile: bool) -> Element<'_, Message> {
         if let Some((album, tracks)) = &self.selected_remote_album {
-            let back = button(
+            let dl_album_btn = button(
                 row![
-                    icon(Icon::ArrowLeft, 15.0, theme::TEXT_PRIMARY),
-                    text(format!("Volver a {}", album.source)).size(13),
+                    icon(Icon::Download, 14.0, theme::INK_ON_LIGHT),
+                    text(format!("Descargar álbum ({})", tracks.len()))
+                        .size(12)
+                        .color(theme::INK_ON_LIGHT),
                 ]
                 .spacing(6)
                 .align_y(Alignment::Center),
             )
             .padding([8, 14])
-            .style(theme::toggle_pill_style(false))
-            .on_press(Message::CloseRemoteAlbum);
+            .style(theme::hero_cta_button_style)
+            .on_press(Message::OpenBatchDownloadModal(tracks.clone()));
+
+            let back = row![
+                button(
+                    row![
+                        icon(Icon::ArrowLeft, 15.0, theme::TEXT_PRIMARY),
+                        text(format!("Volver a {}", album.source)).size(13),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
+                )
+                .padding([8, 14])
+                .style(theme::toggle_pill_style(false))
+                .on_press(Message::CloseRemoteAlbum),
+                space::horizontal().width(Length::Fill),
+                button(text(if self.stream_select_mode { "Salir selección" } else { "Seleccionar" }).size(12))
+                    .padding([7, 12])
+                    .style(theme::toggle_pill_style(self.stream_select_mode))
+                    .on_press(Message::ToggleStreamSelectMode),
+                dl_album_btn,
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center);
 
             let key = format!("str:{}", album.id);
             let hero = container(
@@ -7614,7 +7940,7 @@ impl AinsucaApp {
                         16.0,
                     ),
                     column![
-                        text(format!("{} · ÁLBUM", album.source.to_uppercase()))
+                        text(format!("{} · {}", album.source.to_uppercase(), truncate(&album.meta, 24)))
                             .size(10)
                             .color(theme::ACCENT_EMERALD),
                         text(&album.title)
@@ -7634,16 +7960,54 @@ impl AinsucaApp {
             .width(Length::Fill)
             .style(theme::hero_card_style);
 
+            let sel_bar: Element<'_, Message> = if self.stream_select_mode {
+                let sel_n = tracks
+                    .iter()
+                    .filter(|t| self.selected_stream_ids.contains(&t.id))
+                    .count();
+                row![
+                    button(text("Seleccionar todo").size(11.5))
+                        .padding([6, 10])
+                        .style(theme::toggle_pill_style(false))
+                        .on_press(Message::SelectAllVisibleStreamItems),
+                    button(text("Limpiar").size(11.5))
+                        .padding([6, 10])
+                        .style(theme::toggle_pill_style(false))
+                        .on_press(Message::ClearStreamSelection),
+                    space::horizontal().width(Length::Fill),
+                    button(text(format!("Descargar seleccionadas ({sel_n})")).size(11.5).color(theme::INK_ON_LIGHT))
+                        .padding([6, 12])
+                        .style(theme::hero_cta_button_style)
+                        .on_press(Message::DownloadSelectedStreamItems),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center)
+                .into()
+            } else {
+                space::vertical().height(0).into()
+            };
+
             let mut list = column![].spacing(4);
             for (i, t) in tracks.iter().enumerate() {
+                let is_sel = self.selected_stream_ids.contains(&t.id);
+                let row_msg = if self.stream_select_mode {
+                    Message::ToggleSelectStreamItem(t.id.clone())
+                } else {
+                    Message::PlayRemoteTrack(t.clone())
+                };
+                let prefix = if self.stream_select_mode {
+                    if is_sel { "☑" } else { "☐" }.to_string()
+                } else {
+                    format!("{:>2}", i + 1)
+                };
                 list = list.push(
                     row![
                         button(
                             row![
-                                text(format!("{:>2}", i + 1))
+                                text(prefix)
                                     .size(12)
                                     .width(26)
-                                    .color(theme::TEXT_MUTED),
+                                    .color(if is_sel { theme::accent_light() } else { theme::TEXT_MUTED }),
                                 text(truncate(&t.title, if is_mobile { 22 } else { 48 }))
                                     .size(14)
                                     .width(Length::Fill),
@@ -7656,8 +8020,8 @@ impl AinsucaApp {
                         )
                         .padding([10, 12])
                         .width(Length::Fill)
-                        .style(theme::row_button_style(false))
-                        .on_press(Message::PlayRemoteTrack(t.clone())),
+                        .style(theme::row_button_style(is_sel))
+                        .on_press(row_msg),
                         button(icon(Icon::Download, 15.0, theme::TEXT_SECONDARY))
                             .padding(8)
                             .style(theme::ghost_icon_button_style)
@@ -7667,7 +8031,7 @@ impl AinsucaApp {
                     .align_y(Alignment::Center),
                 );
             }
-            return scrollable(column![back, hero, list].spacing(12))
+            return scrollable(column![back, hero, sel_bar, list].spacing(12))
                 .style(theme::clean_scrollable_style)
                 .height(Length::Fill)
                 .into();
@@ -7743,13 +8107,26 @@ impl AinsucaApp {
         } else {
             match self.streaming_source {
             StreamingSource::MusicMp3 => {
-                let mut r = row![].spacing(6);
+                let mut r = row![
+                    button(text("Sin filtro").size(11))
+                        .padding([6, 11])
+                        .style(theme::toggle_pill_style(self.musicmp3_cat.is_none()))
+                        .on_press(Message::SelectMusicMp3Category(None)),
+                ]
+                .spacing(6);
                 for c in MUSICMP3_CATEGORIES {
                     r = r.push(
                         button(text(c.label()).size(11))
                             .padding([6, 11])
-                            .style(theme::toggle_pill_style(self.musicmp3_cat == c))
-                            .on_press(Message::SelectMusicMp3Category(c)),
+                            .style(theme::toggle_pill_style(self.musicmp3_cat == Some(c)))
+                            .on_press(Message::SelectMusicMp3Category(Some(c))),
+                    );
+                }
+                if !self.streaming_query.trim().is_empty() {
+                    r = r.push(
+                        text("· Búsqueda global sin filtro")
+                            .size(11)
+                            .color(theme::accent_light()),
                     );
                 }
                 scrollable(r)
@@ -7867,81 +8244,48 @@ impl AinsucaApp {
                 _ => 188.0,
             };
             let mut grid = column![].spacing(12);
-            let filtered_items: Vec<&StreamingItem> = self
-                .streaming_items
-                .iter()
-                .filter(|it| match self.stream_filter {
-                    StreamFilter::All => true,
-                    StreamFilter::Albums => it.kind == StreamingKind::Album,
-                    StreamFilter::Tracks => it.kind == StreamingKind::Track,
-                })
-                .collect();
-            for chunk in filtered_items.chunks(cols) {
-                let mut r = row![].spacing(12);
-                for it in chunk {
-                    let key = format!("str:{}", it.id);
-                    let badge_color = match it.kind {
-                        StreamingKind::Album => theme::ACCENT_EMERALD,
-                        StreamingKind::Track => theme::accent(),
-                    };
-                    let badge_txt = match it.kind {
-                        StreamingKind::Album => "ÁLBUM",
-                        StreamingKind::Track => "CANCIÓN",
-                    };
-                    let dl_btn: Element<'_, Message> = if it.stream_url.is_some() {
-                        button(icon(Icon::Download, 14.0, theme::TEXT_SECONDARY))
-                            .padding(5)
-                            .style(theme::ghost_icon_button_style)
-                            .on_press(Message::OpenDownloadModal((*it).clone()))
-                            .into()
-                    } else {
-                        space::horizontal().width(0).into()
-                    };
-                    let card = button(
-                        column![
-                            container(self.cover_element(
-                                it.artwork_url.as_ref().map(|_| key.as_str()),
-                                &it.title,
-                                img_sz,
-                                14.0,
-                            ))
-                            .width(Length::Fill)
-                            .center_x(Length::Fill),
-                            text(truncate(&it.title, 22))
-                                .size(theme::fs(13.0))
+            let filtered_items = self.filtered_streaming_items();
+            let grouped = self.stream_filter == StreamFilter::All
+                && self.streaming_source == StreamingSource::MusicMp3
+                && !self.streaming_query.trim().is_empty();
+
+            if grouped {
+                let sections = [
+                    ReleaseCategory::StudioAlbum,
+                    ReleaseCategory::SingleEp,
+                    ReleaseCategory::Compilation,
+                    ReleaseCategory::Live,
+                    ReleaseCategory::Remix,
+                    ReleaseCategory::Track,
+                ];
+                for sec in sections {
+                    let bucket: Vec<&StreamingItem> = filtered_items
+                        .iter()
+                        .copied()
+                        .filter(|it| classify_streaming_item(it) == sec)
+                        .collect();
+                    if bucket.is_empty() {
+                        continue;
+                    }
+                    grid = grid.push(
+                        row![
+                            text(format!("{} ({})", sec.section_title(), bucket.len()))
+                                .size(theme::fs(15.0))
                                 .color(theme::TEXT_PRIMARY),
-                            text(truncate(&it.artist, 22))
-                                .size(theme::fs(11.0))
-                                .color(theme::TEXT_SECONDARY),
-                            row![
-                                container(text(badge_txt).size(9).color(badge_color))
-                                    .padding([2, 7])
-                                    .style(theme::pill_container_style(badge_color)),
-                                text(
-                                    it.duration_ms
-                                        .map(format_ms)
-                                        .unwrap_or_else(|| truncate(&it.meta, 14))
-                                )
-                                .size(10)
-                                .color(theme::TEXT_MUTED)
-                                .width(Length::Fill),
-                                dl_btn,
-                            ]
-                            .spacing(6)
-                            .align_y(Alignment::Center),
+                            space::horizontal().width(Length::Fill),
+                            button(text("Descargar sección").size(11))
+                                .padding([5, 10])
+                                .style(theme::toggle_pill_style(false))
+                                .on_press(Message::OpenBatchDownloadModal(
+                                    bucket.iter().map(|x| (*x).clone()).collect()
+                                )),
                         ]
-                        .spacing(5),
-                    )
-                    .padding(10)
-                    .width(Length::FillPortion(1))
-                    .style(theme::media_card_button_style)
-                    .on_press(Message::OpenStreamingItem((*it).clone()));
-                    r = r.push(card);
+                        .align_y(Alignment::Center),
+                    );
+                    grid = grid.push(self.view_stream_card_grid(&bucket, cols, img_sz));
                 }
-                for _ in chunk.len()..cols {
-                    r = r.push(space::horizontal().width(Length::FillPortion(1)));
-                }
-                grid = grid.push(r);
+            } else {
+                grid = grid.push(self.view_stream_card_grid(&filtered_items, cols, img_sz));
             }
             let mut s_filters = row![].spacing(6).align_y(Alignment::Center);
             for f in StreamFilter::ALL {
@@ -7959,6 +8303,34 @@ impl AinsucaApp {
                         .padding([4, 9])
                         .style(theme::toggle_pill_style(self.stream_sort == s))
                         .on_press(Message::SetStreamSort(s)),
+                );
+            }
+            s_filters = s_filters.push(space::horizontal().width(6));
+            s_filters = s_filters.push(
+                button(text(if self.stream_select_mode { "Salir selección" } else { "Seleccionar" }).size(11))
+                    .padding([4, 9])
+                    .style(theme::toggle_pill_style(self.stream_select_mode))
+                    .on_press(Message::ToggleStreamSelectMode),
+            );
+            if self.stream_select_mode {
+                let sel_n = self.selected_stream_ids.len();
+                s_filters = s_filters.push(
+                    button(text("Todo").size(11))
+                        .padding([4, 9])
+                        .style(theme::toggle_pill_style(false))
+                        .on_press(Message::SelectAllVisibleStreamItems),
+                );
+                s_filters = s_filters.push(
+                    button(text("Limpiar").size(11))
+                        .padding([4, 9])
+                        .style(theme::toggle_pill_style(false))
+                        .on_press(Message::ClearStreamSelection),
+                );
+                s_filters = s_filters.push(
+                    button(text(format!("Descargar ({sel_n})")).size(11).color(theme::INK_ON_LIGHT))
+                        .padding([4, 10])
+                        .style(theme::hero_cta_button_style)
+                        .on_press(Message::DownloadSelectedStreamItems),
                 );
             }
             if !self.downloads.is_empty() {

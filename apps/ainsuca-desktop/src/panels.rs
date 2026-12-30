@@ -1076,18 +1076,23 @@ impl AinsucaApp {
             .into()
     }
 
-    /// Overlay limpio para elegir destino al descargar una canción desde Streaming.
+    /// Overlay limpio para elegir destino al descargar una canción, un álbum o un lote desde Streaming.
     pub(crate) fn view_download_modal(&self) -> Option<Element<'_, Message>> {
-        let item = self.download_modal_item.as_ref()?;
-        let is_album_source = item.source == "MusicMP3" || item.source == "Archive.org";
-        let album_label = if !is_album_source
-            || item.meta.trim().is_empty()
-            || item.meta.eq_ignore_ascii_case("MP3")
-            || item.meta.to_lowercase().contains("itemprop=")
-        {
-            "Singles".to_string()
+        if self.download_modal_items.is_empty() {
+            return None;
+        }
+        let first = &self.download_modal_items[0];
+        let count = self.download_modal_items.len();
+        let albums_n = self
+            .download_modal_items
+            .iter()
+            .filter(|i| i.kind == ainsuca_online::StreamingKind::Album)
+            .count();
+        let tracks_n = count - albums_n;
+        let album_label = if count == 1 {
+            crate::downloads::album_folder_for_item(first)
         } else {
-            item.meta.clone()
+            "Artista / Álbum".to_string()
         };
         let has_downloads_dir = !self.ui_settings.downloads_dir.trim().is_empty();
         let has_music_dir = self.primary_music_dir().is_some();
@@ -1127,11 +1132,15 @@ impl AinsucaApp {
                     text("Organizar en Biblioteca (Artista / Álbum)")
                         .size(theme::fs(13.0))
                         .color(theme::INK_ON_LIGHT),
-                    text(format!(
-                        "{} / {}",
-                        truncate(&item.artist, 22),
-                        truncate(&album_label, 22)
-                    ))
+                    text(if count == 1 {
+                        format!(
+                            "{} / {}",
+                            truncate(&first.artist, 22),
+                            truncate(&album_label, 22)
+                        )
+                    } else {
+                        "Cada canción organizada por su Artista / Álbum".to_string()
+                    })
                     .size(theme::fs(10.5))
                     .color(theme::INK_ON_LIGHT),
                 ]
@@ -1156,11 +1165,29 @@ impl AinsucaApp {
             .into()
         };
 
+        let (modal_title, modal_sub, modal_prompt) = if count == 1 {
+            let t = if albums_n == 1 {
+                "Descargar álbum completo"
+            } else {
+                "Descargar canción"
+            };
+            (
+                t.to_string(),
+                format!("{} — {}", first.artist, first.title),
+                format!("¿Dónde deseas guardar este contenido de {}?", first.source),
+            )
+        } else {
+            (
+                format!("Descargar lote ({count})"),
+                format!("{albums_n} álbumes · {tracks_n} canciones seleccionados"),
+                "Las pistas se añadirán a la cola de descargas.".to_string(),
+            )
+        };
         let card = container(
             column![
                 row![
                     icon(Icon::Download, 18.0, theme::accent_light()),
-                    text("Descargar canción")
+                    text(modal_title)
                         .size(theme::fs(16.0))
                         .color(theme::TEXT_PRIMARY)
                         .width(Length::Fill),
@@ -1174,10 +1201,10 @@ impl AinsucaApp {
                 ]
                 .spacing(8)
                 .align_y(Alignment::Center),
-                text(format!("{} — {}", item.artist, item.title))
+                text(modal_sub)
                     .size(theme::fs(13.5))
                     .color(theme::TEXT_PRIMARY),
-                text(format!("¿Dónde deseas guardar este archivo {}?", item.source))
+                text(modal_prompt)
                     .size(theme::fs(12.0))
                     .color(theme::TEXT_SECONDARY),
                 dl_btn,

@@ -63,6 +63,8 @@ import java.util.HashMap;
 import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 public class MainActivity extends Activity {
@@ -83,6 +85,7 @@ public class MainActivity extends Activity {
     private static final long MAX_DOWNLOAD_BYTES = 180L * 1024L * 1024L;
     private volatile String cachedScClientId = null;
     private final ConcurrentHashMap<Integer, AtomicBoolean> downloadCancelFlags = new ConcurrentHashMap<>();
+    private final ExecutorService downloadExecutor = Executors.newFixedThreadPool(2);
 
     private WebView webView;
     private ValueCallback<Uri[]> filePathCallback;
@@ -928,9 +931,22 @@ public class MainActivity extends Activity {
         }
     }
 
-    private JSONArray parseMusicMp3Albums(String html, int limit) {
+    private static String classifyMusicMp3Section(String heading, String title) {
+        String h = heading == null ? "" : heading.toLowerCase(Locale.ROOT);
+        String t = title == null ? "" : title.toLowerCase(Locale.ROOT);
+        if (h.contains("single") || h.contains("ep")) return "Sencillo / EP";
+        if (h.contains("compil") || h.contains("best") || h.contains("collection") || h.contains("box")) return "Compilación";
+        if (h.contains("live") || h.contains("concert")) return "En vivo";
+        if (h.contains("remix")) return "Remix";
+        if (t.contains("(single)") || t.endsWith(" single") || t.contains(" - single") || t.endsWith(" ep") || t.contains("(ep)")) return "Sencillo / EP";
+        if (t.contains("greatest hits") || t.contains("best of") || t.contains("compilation") || t.contains("the singles")) return "Compilación";
+        if (t.contains("(live") || t.contains(": live") || t.endsWith(" live")) return "En vivo";
+        if (t.contains("remix")) return "Remix";
+        return "Álbum";
+    }
+
+    private JSONArray parseMusicMp3AlbumsWithSection(String html, String defaultArtist, String heading, int limit, Set<String> seen) {
         JSONArray out = new JSONArray();
-        Set<String> seen = new HashSet<>();
         String[] blocks = html.split("<div class=\"album_report\">");
         for (int i = 1; i < blocks.length && out.length() < limit; i++) {
             String blk = blocks[i];
@@ -941,7 +957,7 @@ public class MainActivity extends Activity {
             if (!seen.add(href)) continue;
             String title = decodeHtml(name).trim();
             String artistRaw = extractBetween(blk, "album_report__artist\"", "<");
-            String artist = "MusicMP3";
+            String artist = (defaultArtist != null && !defaultArtist.isEmpty()) ? defaultArtist : "MusicMP3";
             if (artistRaw != null && artistRaw.indexOf('>') >= 0) {
                 String a = decodeHtml(artistRaw.substring(artistRaw.indexOf('>') + 1)).trim();
                 if (!a.isEmpty()) artist = a;
@@ -952,14 +968,22 @@ public class MainActivity extends Activity {
             if (img == null) img = extractBetween(blk, "<img src=\"", "\"");
             String art = img == null ? "" : upgradeCover(img);
             if (!art.startsWith("http://") && !art.startsWith("https://")) art = "";
+            String kindLabel = classifyMusicMp3Section(heading, title);
+            String releaseType = "album";
+            if ("Sencillo / EP".equals(kindLabel)) releaseType = "single";
+            else if ("Compilación".equals(kindLabel)) releaseType = "compilation";
+            else if ("En vivo".equals(kindLabel)) releaseType = "live";
+            else if ("Remix".equals(kindLabel)) releaseType = "remix";
             try {
                 JSONObject it = new JSONObject();
                 it.put("id", href);
                 it.put("source", "MusicMP3");
                 it.put("kind", "album");
+                it.put("releaseType", releaseType);
+                it.put("year", year);
                 it.put("title", title);
                 it.put("artist", artist);
-                it.put("album", year.isEmpty() ? "Álbum MP3" : (year + " · Álbum MP3"));
+                it.put("album", year.isEmpty() ? kindLabel : (year + " · " + kindLabel));
                 it.put("art", art);
                 it.put("referer", LISTEN_MP3_REFERER);
                 it.put("userAgent", LISTEN_MP3_UA);
@@ -968,6 +992,47 @@ public class MainActivity extends Activity {
             } catch (Exception ignored) { }
         }
         return out;
+    }
+
+    private JSONArray parseMusicMp3Albums(String html, int limit) {
+        return parseMusicMp3AlbumsWithSection(html, "MusicMP3", "", limit, new HashSet<>());
+    }
+
+    private String[] extractArtistPageMatch(String html, String query) {
+        String qLow = query == null ? "" : query.trim().toLowerCase(Locale.ROOT);
+        String[] first = null;
+        String[] parts = html.split("class=\"artist_preview__title\" href=\"");
+        for (int i = 1; i < parts.length; i++) {
+            String blk = parts[i];
+            int hrefEnd = blk.indexOf('"');
+            if (hrefEnd < 0) continue;
+            String href = decodeHtml(blk.substring(0, hrefEnd));
+            if (!href.startsWith("/artist_")) continue;
+            int gt = blk.indexOf('>', hrefEnd);
+            if (gt < 0) continue;
+            int end = blk.indexOf("</a>", gt + 1);
+            String name = stripTags(decodeHtml(end >= 0 ? blk.substring(gt + 1, end) : blk.substring(gt + 1))).trim();
+            if (name.toLowerCase(Locale.ROOT).equals(qLow)) return new String[]{href, name};
+            if (first == null) first = new String[]{href, name};
+        }
+        return first;
+    }
+
+    private void appendArtistSections(String html, String fallbackArtist, JSONArray out, Set<String> seen, int limit) {
+        String artistName = extractBetween(html, "<h1 class=\"page_title__h1\"><div>", "<");
+        if (artistName == null || artistName.trim().isEmpty()) artistName = fallbackArtist;
+        else artistName = decodeHtml(artistName).trim();
+        String[] secs = html.split("<div class=\"page_section\">");
+        for (int i = 1; i < secs.length && out.length() < limit; i++) {
+            String sec = secs[i];
+            String sub = extractBetween(sec, "class=\"page_subtitle", "</h2>");
+            String heading = (sub != null && sub.indexOf('>') >= 0) ? stripTags(decodeHtml(sub.substring(sub.indexOf('>') + 1))).trim() : "";
+            if (heading.toLowerCase(Locale.ROOT).contains("biography")) continue;
+            JSONArray batch = parseMusicMp3AlbumsWithSection(sec, artistName, heading, limit - out.length(), seen);
+            for (int j = 0; j < batch.length() && out.length() < limit; j++) {
+                out.put(batch.optJSONObject(j));
+            }
+        }
     }
 
     private JSONArray parseMusicMp3Songs(String html, String defaultPoster, String defaultAlbum, String defaultArtist, int limit) {
@@ -1269,20 +1334,54 @@ public class MainActivity extends Activity {
             new Thread(() -> {
                 try {
                     String q = query == null ? "" : query.trim();
-                    int lim = Math.max(1, Math.min(60, limit));
-                    JSONArray out;
+                    String cat = category == null ? "" : category.trim().toLowerCase(Locale.ROOT);
+                    int lim = Math.max(1, Math.min(160, limit));
+                    JSONArray out = new JSONArray();
+                    Set<String> seen = new HashSet<>();
                     if (!q.isEmpty()) {
                         String enc = URLEncoder.encode(q, "UTF-8");
-                        String html = httpGetText("https://musicmp3.ru/search.html?text=" + enc + "&all=songs", MUSICMP3_REFERER, LISTEN_MP3_UA);
-                        checkHtmlUsable(html);
-                        out = parseMusicMp3Songs(html, "", "", "", lim);
-                        if (out.length() == 0) {
+                        // 1. Página completa de artista (Studio Albums, Singles/EP, Compilations, Lives, Remixes + año)
+                        try {
+                            String arHtml = httpGetText("https://musicmp3.ru/search.html?text=" + enc + "&all=artists", MUSICMP3_REFERER, LISTEN_MP3_UA);
+                            checkHtmlUsable(arHtml);
+                            String[] match = extractArtistPageMatch(arHtml, q);
+                            if (match != null) {
+                                String pageHtml = httpGetText("https://musicmp3.ru" + match[0], MUSICMP3_REFERER, LISTEN_MP3_UA);
+                                checkHtmlUsable(pageHtml);
+                                appendArtistSections(pageHtml, match[1], out, seen, lim);
+                            }
+                        } catch (Exception ignored) { }
+                        // 2. Álbumes que coincidan
+                        try {
                             String ahtml = httpGetText("https://musicmp3.ru/search.html?text=" + enc + "&all=albums", MUSICMP3_REFERER, LISTEN_MP3_UA);
                             checkHtmlUsable(ahtml);
-                            out = parseMusicMp3Albums(ahtml, lim);
+                            JSONArray albs = parseMusicMp3AlbumsWithSection(ahtml, "", "", 40, seen);
+                            for (int i = 0; i < albs.length() && out.length() < lim; i++) out.put(albs.optJSONObject(i));
+                        } catch (Exception ignored) { }
+                        // 3. Canciones directas
+                        try {
+                            String shtml = httpGetText("https://musicmp3.ru/search.html?text=" + enc + "&all=songs", MUSICMP3_REFERER, LISTEN_MP3_UA);
+                            checkHtmlUsable(shtml);
+                            JSONArray songs = parseMusicMp3Songs(shtml, "", "", "", 60);
+                            for (int i = 0; i < songs.length() && out.length() < lim; i++) {
+                                JSONObject s = songs.optJSONObject(i);
+                                if (s != null && seen.add(s.optString("id"))) {
+                                    s.put("releaseType", "track");
+                                    out.put(s);
+                                }
+                            }
+                        } catch (Exception ignored) { }
+                    } else if (cat.isEmpty() || "all".equals(cat) || "none".equals(cat)) {
+                        for (String p : new String[]{"/new_albums.html", "/genres.html"}) {
+                            try {
+                                String html = httpGetText("https://musicmp3.ru" + p, MUSICMP3_REFERER, LISTEN_MP3_UA);
+                                checkHtmlUsable(html);
+                                JSONArray batch = parseMusicMp3AlbumsWithSection(html, "MusicMP3", "", lim - out.length(), seen);
+                                for (int i = 0; i < batch.length() && out.length() < lim; i++) out.put(batch.optJSONObject(i));
+                            } catch (Exception ignored) { }
                         }
                     } else {
-                        String path = musicMp3PathForCategory(category);
+                        String path = musicMp3PathForCategory(cat);
                         String html = httpGetText("https://musicmp3.ru" + path, MUSICMP3_REFERER, LISTEN_MP3_UA);
                         checkHtmlUsable(html);
                         out = parseMusicMp3Albums(html, lim);
@@ -1463,7 +1562,7 @@ public class MainActivity extends Activity {
         ) {
             AtomicBoolean cancelFlag = new AtomicBoolean(false);
             downloadCancelFlags.put(reqId, cancelFlag);
-            new Thread(() -> {
+            downloadExecutor.submit(() -> {
                 HttpURLConnection conn = null;
                 Uri createdUri = null;
                 boolean isMediaStorePending = false;
@@ -1637,7 +1736,7 @@ public class MainActivity extends Activity {
                     downloadCancelFlags.remove(reqId);
                     if (conn != null) conn.disconnect();
                 }
-            }, "ainsuca-dl-" + reqId).start();
+            });
         }
 
         @JavascriptInterface

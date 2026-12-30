@@ -114,7 +114,103 @@ fn normalize_query(q: &str) -> String {
     cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn parse_albums(html: &str, default_artist: &str, limit: usize) -> Vec<StreamingItem> {
+fn classify_section_label(raw_heading: &str, title: &str) -> &'static str {
+    let h = raw_heading.to_ascii_lowercase();
+    let t = title.to_ascii_lowercase();
+    if h.contains("single") || h.contains("ep") {
+        return "Sencillo / EP";
+    }
+    if h.contains("compil") || h.contains("best") || h.contains("collection") || h.contains("box") {
+        return "Compilación";
+    }
+    if h.contains("live") || h.contains("concert") {
+        return "En vivo";
+    }
+    if h.contains("remix") {
+        return "Remix";
+    }
+    if h.contains("soundtrack") || h.contains("ost") {
+        return "Banda sonora";
+    }
+    if t.contains("(single)") || t.ends_with(" single") || t.contains(" - single") || t.ends_with(" ep") || t.contains("(ep)") {
+        return "Sencillo / EP";
+    }
+    if t.contains("greatest hits") || t.contains("best of") || t.contains("compilation") || t.contains("the singles") {
+        return "Compilación";
+    }
+    if t.contains("(live") || t.contains(": live") || t.ends_with(" live") {
+        return "En vivo";
+    }
+    if t.contains("remix") {
+        return "Remix";
+    }
+    "Álbum"
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReleaseCategory {
+    StudioAlbum,
+    SingleEp,
+    Compilation,
+    Live,
+    Remix,
+    Track,
+}
+
+impl ReleaseCategory {
+    pub fn section_title(self) -> &'static str {
+        match self {
+            ReleaseCategory::StudioAlbum => "Álbumes de estudio",
+            ReleaseCategory::SingleEp => "Sencillos / EP",
+            ReleaseCategory::Compilation => "Compilaciones",
+            ReleaseCategory::Live => "En vivo",
+            ReleaseCategory::Remix => "Remixes",
+            ReleaseCategory::Track => "Canciones",
+        }
+    }
+}
+
+pub fn extract_item_year(item: &StreamingItem) -> Option<u16> {
+    let scan = |s: &str| -> Option<u16> {
+        for tok in s.split(|c: char| !c.is_ascii_digit()) {
+            if tok.len() == 4
+                && let Ok(y) = tok.parse::<u16>()
+                && (1900..=2099).contains(&y)
+            {
+                return Some(y);
+            }
+        }
+        None
+    };
+    scan(&item.meta).or_else(|| scan(&item.title))
+}
+
+pub fn classify_streaming_item(item: &StreamingItem) -> ReleaseCategory {
+    if item.kind == StreamingKind::Track {
+        return ReleaseCategory::Track;
+    }
+    let m = item.meta.to_ascii_lowercase();
+    let t = item.title.to_ascii_lowercase();
+    let id_l = item.id.to_ascii_lowercase();
+    if m.contains("sencillo") || m.contains("single") || m.contains(" ep") || id_l.contains("-single.html") || id_l.contains("-ep.html") || t.ends_with(" ep") || t.contains("(ep)") || t.contains("single") {
+        ReleaseCategory::SingleEp
+    } else if m.contains("compilaci") || m.contains("playlist") || t.contains("greatest hits") || t.contains("best of") || t.contains("the singles") {
+        ReleaseCategory::Compilation
+    } else if m.contains("en vivo") || t.contains(": live") || t.contains("(live") || t.ends_with(" live") {
+        ReleaseCategory::Live
+    } else if m.contains("remix") || t.contains("remix") {
+        ReleaseCategory::Remix
+    } else {
+        ReleaseCategory::StudioAlbum
+    }
+}
+
+fn parse_albums_with_section(
+    html: &str,
+    default_artist: &str,
+    section_heading: &str,
+    limit: usize,
+) -> Vec<StreamingItem> {
     let mut out = Vec::new();
     let mut seen = std::collections::HashSet::new();
 
@@ -149,10 +245,11 @@ fn parse_albums(html: &str, default_artist: &str, limit: usize) -> Vec<Streaming
             .map(upgrade_cover)
             .filter(|u| u.starts_with("http://") || u.starts_with("https://"));
 
+        let kind_label = classify_section_label(section_heading, &title);
         let meta = if year.is_empty() {
-            "Álbum MP3 · MusicMP3".into()
+            format!("{kind_label} · MusicMP3")
         } else {
-            format!("{year} · Álbum MP3")
+            format!("{year} · {kind_label}")
         };
 
         out.push(StreamingItem {
@@ -173,6 +270,71 @@ fn parse_albums(html: &str, default_artist: &str, limit: usize) -> Vec<Streaming
         }
     }
     out
+}
+
+fn parse_albums(html: &str, default_artist: &str, limit: usize) -> Vec<StreamingItem> {
+    parse_albums_with_section(html, default_artist, "", limit)
+}
+
+fn parse_artist_discography_html(html: &str, fallback_artist: &str, limit: usize) -> Vec<StreamingItem> {
+    let artist_name = extract_between(html, "<h1 class=\"page_title__h1\"><div>", "<")
+        .map(|s| decode_html_entities(s).trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| fallback_artist.to_string());
+
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for sec in html.split("<div class=\"page_section\">").skip(1) {
+        let heading = extract_between(sec, "class=\"page_subtitle", "</h2>")
+            .and_then(|s| s.split_once('>').map(|(_, v)| v))
+            .map(|s| strip_html_tags(&decode_html_entities(s)).trim().to_string())
+            .unwrap_or_default();
+        if heading.to_ascii_lowercase().contains("biography") {
+            continue;
+        }
+        let items = parse_albums_with_section(sec, &artist_name, &heading, limit);
+        for it in items {
+            if seen.insert(it.id.clone()) {
+                out.push(it);
+                if out.len() >= limit {
+                    return out;
+                }
+            }
+        }
+    }
+    if out.is_empty() {
+        return parse_albums(html, &artist_name, limit);
+    }
+    out
+}
+
+fn extract_artist_page_match(html: &str, query: &str) -> Option<(String, String)> {
+    let q_low = query.to_ascii_lowercase();
+    let mut first: Option<(String, String)> = None;
+    for blk in html.split("class=\"artist_preview__title\" href=\"").skip(1) {
+        let Some(href_end) = blk.find('"') else {
+            continue;
+        };
+        let href = decode_html_entities(&blk[..href_end]);
+        if !href.starts_with("/artist_") {
+            continue;
+        }
+        let Some(name_start) = blk[href_end..].find('>') else {
+            continue;
+        };
+        let rest = &blk[href_end + name_start + 1..];
+        let name_end = rest.find("</a>").unwrap_or(rest.len());
+        let name = strip_html_tags(&decode_html_entities(&rest[..name_end]))
+            .trim()
+            .to_string();
+        if name.to_ascii_lowercase() == q_low {
+            return Some((href, name));
+        }
+        if first.is_none() {
+            first = Some((href, name));
+        }
+    }
+    first
 }
 
 fn strip_html_tags(input: &str) -> String {
@@ -315,36 +477,103 @@ fn check_html_usable(html: &str) -> Result<()> {
     Ok(())
 }
 
+/// Búsqueda y navegación completa de MusicMP3:
+/// - Con `query`: ignora cualquier filtro de género y combina la discografía completa del
+///   artista coincidente (`Studio Albums`, `Singles / EP`, `Compilations`, `Lives`, `Remixes`),
+///   álbumes encontrados (`all=albums`) y canciones (`all=songs`).
+/// - Sin `query` y `category = None`: combina destacados + nuevos álbumes sin filtrar por género.
+pub fn fetch_musicmp3_catalog_full(
+    category: Option<MusicMp3Category>,
+    query: Option<&str>,
+    limit: usize,
+) -> Result<Vec<StreamingItem>> {
+    if let Some(q) = query.map(normalize_query).filter(|s| !s.is_empty()) {
+        let mut combined = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let enc = url_encode(&q);
+
+        // 1. Página de artista completa (ej. Depeche Mode → 75 lanzamientos con secciones y años).
+        let artists_url = format!("https://musicmp3.ru/search.html?text={enc}&all=artists");
+        if let Ok(ar_html) = get_text_with_referer(&artists_url, Some(MUSICMP3_REFERER))
+            && check_html_usable(&ar_html).is_ok()
+            && let Some((href, name)) = extract_artist_page_match(&ar_html, &q)
+        {
+            let page_url = format!("https://musicmp3.ru{href}");
+            if let Ok(page_html) = get_text_with_referer(&page_url, Some(MUSICMP3_REFERER))
+                && check_html_usable(&page_html).is_ok()
+            {
+                for it in parse_artist_discography_html(&page_html, &name, limit) {
+                    if seen.insert(it.id.clone()) {
+                        combined.push(it);
+                    }
+                }
+            }
+        }
+
+        // 2. Álbumes que coincidan con el término (`all=albums`).
+        let albums_url = format!("https://musicmp3.ru/search.html?text={enc}&all=albums");
+        if let Ok(ahtml) = get_text_with_referer(&albums_url, Some(MUSICMP3_REFERER))
+            && check_html_usable(&ahtml).is_ok()
+        {
+            for it in parse_albums(&ahtml, "", 40) {
+                if seen.insert(it.id.clone()) {
+                    combined.push(it);
+                }
+            }
+        }
+
+        // 3. Canciones directas (`all=songs`).
+        let songs_url = format!("https://musicmp3.ru/search.html?text={enc}&all=songs");
+        if let Ok(shtml) = get_text_with_referer(&songs_url, Some(MUSICMP3_REFERER))
+            && check_html_usable(&shtml).is_ok()
+        {
+            for it in parse_songs(&shtml, None, "", "", 60) {
+                if seen.insert(it.id.clone()) {
+                    combined.push(it);
+                }
+            }
+        }
+
+        combined.truncate(limit);
+        return Ok(combined);
+    }
+
+    match category {
+        Some(cat) => {
+            let url = format!("https://musicmp3.ru{}", cat.path());
+            let html = get_text_with_referer(&url, Some(MUSICMP3_REFERER))?;
+            check_html_usable(&html)?;
+            Ok(parse_albums(&html, "", limit))
+        }
+        None => {
+            let mut combined = Vec::new();
+            let mut seen = std::collections::HashSet::new();
+            for path in ["/new_albums.html", "/genres.html"] {
+                let url = format!("https://musicmp3.ru{path}");
+                if let Ok(html) = get_text_with_referer(&url, Some(MUSICMP3_REFERER))
+                    && check_html_usable(&html).is_ok()
+                {
+                    for it in parse_albums(&html, "", limit) {
+                        if seen.insert(it.id.clone()) {
+                            combined.push(it);
+                            if combined.len() >= limit {
+                                return Ok(combined);
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(combined)
+        }
+    }
+}
+
 pub fn fetch_musicmp3_catalog(
     category: MusicMp3Category,
     query: Option<&str>,
     limit: usize,
 ) -> Result<Vec<StreamingItem>> {
-    if let Some(q) = query.map(normalize_query).filter(|s| !s.is_empty()) {
-        // Primero canciones directas (como en EclipseTV); si no hay, álbumes.
-        let songs_url = format!(
-            "https://musicmp3.ru/search.html?text={}&all=songs",
-            url_encode(&q)
-        );
-        let html = get_text_with_referer(&songs_url, Some(MUSICMP3_REFERER))?;
-        check_html_usable(&html)?;
-        let songs = parse_songs(&html, None, "", "", limit);
-        if !songs.is_empty() {
-            return Ok(songs);
-        }
-        let albums_url = format!(
-            "https://musicmp3.ru/search.html?text={}&all=albums",
-            url_encode(&q)
-        );
-        let ahtml = get_text_with_referer(&albums_url, Some(MUSICMP3_REFERER))?;
-        check_html_usable(&ahtml)?;
-        return Ok(parse_albums(&ahtml, "", limit));
-    }
-
-    let url = format!("https://musicmp3.ru{}", category.path());
-    let html = get_text_with_referer(&url, Some(MUSICMP3_REFERER))?;
-    check_html_usable(&html)?;
-    Ok(parse_albums(&html, "", limit))
+    fetch_musicmp3_catalog_full(Some(category), query, limit)
 }
 
 pub fn fetch_musicmp3_album_tracks(path_rel: &str, fallback_artist: &str, fallback_album: &str, fallback_poster: Option<&str>) -> Result<Vec<StreamingItem>> {
@@ -418,5 +647,24 @@ mod tests {
         assert_eq!(songs[0].meta, "St. Elsewhere");
         assert_eq!(songs[0].duration_ms, Some(179_000));
         assert!(!songs[0].artist.contains("itemprop"));
+    }
+
+    #[test]
+    fn parses_musicmp3_artist_sections_and_year() {
+        let html = r#"<h1 class="page_title__h1"><div>Depeche Mode</div></h1><div class="page_section"><h2 class="page_subtitle marked_left">Biography</h2><p>bio</p></div><div class="page_section"><h2 class="page_subtitle marked_left">Studio Albums</h2><div class="album_report"><a class="album_report__link" href="/artist_depeche-mode__album_violator.html"><img class="album_report__image" src="https://files.musicmp3.ru/covers/v.jpg"/><span class="album_report__name">Violator</span></a><span class="album_report__date">1990</span></div></div><div class="page_section"><h2 class="page_subtitle marked_left">Singles</h2><div class="album_report"><a class="album_report__link" href="/artist_depeche-mode__album_enjoy-the-silence-single.html"><span class="album_report__name">Enjoy the Silence</span></a><span class="album_report__date">1990</span></div></div><div class="page_section"><h2 class="page_subtitle marked_left">Compilation albums</h2><div class="album_report"><a class="album_report__link" href="/artist_depeche-mode__album_best-of.html"><span class="album_report__name">The Best Of</span></a><span class="album_report__date">2006</span></div></div>"#;
+        let items = parse_artist_discography_html(html, "Depeche Mode", 20);
+        assert_eq!(items.len(), 3);
+        assert_eq!(classify_streaming_item(&items[0]), ReleaseCategory::StudioAlbum);
+        assert_eq!(extract_item_year(&items[0]), Some(1990));
+        assert_eq!(classify_streaming_item(&items[1]), ReleaseCategory::SingleEp);
+        assert_eq!(classify_streaming_item(&items[2]), ReleaseCategory::Compilation);
+        assert_eq!(extract_item_year(&items[2]), Some(2006));
+    }
+
+    #[test]
+    fn extracts_exact_artist_match_from_search() {
+        let html = r#"<li class="artist_preview"><a class="artist_preview__title" href="/artist_depeche-tribute.html">Depeche Tribute</a></li><li class="artist_preview"><a class="artist_preview__title" href="/artist_depeche-mode.html">Depeche Mode</a></li>"#;
+        let m = extract_artist_page_match(html, "Depeche Mode");
+        assert_eq!(m, Some(("/artist_depeche-mode.html".into(), "Depeche Mode".into())));
     }
 }
