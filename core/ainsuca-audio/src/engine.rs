@@ -4,11 +4,11 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use crate::decoder::{DecodedChunk, TrackDecoder};
+use crate::decoder::TrackDecoder;
 use crate::dsp::{EQ_BAND_COUNT, GraphicEq, compute_replaygain_multiplier};
 use crate::error::{AudioError, Result};
 use crate::sink::{AudioSink, PipeWireCatSink};
-use crate::stream::FfmpegStreamReader;
+use crate::stream::{FfmpegStreamReader, StreamPoll};
 use crate::visualizer::{SpectrumAnalyzer, VisualizerFrame};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,6 +83,8 @@ pub struct PlaybackSnapshot {
     pub volume: f32,
     pub is_live: bool,
     pub is_remote: bool,
+    pub buffering: bool,
+    pub buffer_ms: u64,
     pub replaygain_enabled: bool,
     pub preamp_db: f32,
     pub applied_rg_db: Option<f64>,
@@ -106,6 +108,8 @@ impl Default for PlaybackSnapshot {
             volume: 1.0,
             is_live: false,
             is_remote: false,
+            buffering: false,
+            buffer_ms: 0,
             replaygain_enabled: true,
             preamp_db: 0.0,
             applied_rg_db: None,
@@ -252,10 +256,27 @@ impl MediaReader {
         }
     }
 
-    fn next_chunk(&mut self) -> Result<Option<DecodedChunk>> {
+    fn is_buffering(&self) -> bool {
         match self {
-            MediaReader::Local(d) => d.next_chunk(),
-            MediaReader::Stream(s) => s.next_chunk(),
+            MediaReader::Local(_) => false,
+            MediaReader::Stream(s) => s.is_buffering(),
+        }
+    }
+
+    fn buffered_ms(&self) -> u64 {
+        match self {
+            MediaReader::Local(_) => 0,
+            MediaReader::Stream(s) => s.buffered_ms(),
+        }
+    }
+
+    fn poll_chunk(&mut self) -> Result<StreamPoll> {
+        match self {
+            MediaReader::Local(d) => match d.next_chunk()? {
+                Some(c) => Ok(StreamPoll::Chunk(c)),
+                None => Ok(StreamPoll::Eof),
+            },
+            MediaReader::Stream(s) => s.poll_chunk(Duration::from_millis(35)),
         }
     }
 }
@@ -329,6 +350,8 @@ fn run_engine<F>(
             guard.channels = d.reader.channels();
             guard.is_live = d.item.is_live;
             guard.is_remote = d.item.is_remote();
+            guard.buffering = d.reader.is_buffering();
+            guard.buffer_ms = d.reader.buffered_ms();
             guard.applied_rg_db = if rg_on && !d.item.is_remote() {
                 d.item.rg_gain_db
             } else {
@@ -340,6 +363,8 @@ fn run_engine<F>(
             guard.duration_ms = None;
             guard.is_live = false;
             guard.is_remote = false;
+            guard.buffering = false;
+            guard.buffer_ms = 0;
             guard.applied_rg_db = None;
         }
     };
@@ -699,8 +724,20 @@ fn run_engine<F>(
             standby_deck = open_deck(next_item, 0).ok();
         }
 
-        match deck.reader.next_chunk() {
-            Ok(Some(mut chunk)) => {
+        match deck.reader.poll_chunk() {
+            Ok(StreamPoll::Buffering) => {
+                let mut guard = snapshot.lock().unwrap_or_else(|e| e.into_inner());
+                guard.state = state;
+                guard.buffering = true;
+                guard.buffer_ms = deck.reader.buffered_ms();
+                guard.current_path = Some(deck.item.path.clone());
+                guard.position_ms = deck.reader.position_ms();
+                guard.duration_ms = deck.reader.duration_ms().or(deck.item.duration_hint_ms);
+                guard.is_live = deck.item.is_live;
+                guard.is_remote = deck.item.is_remote();
+                continue;
+            }
+            Ok(StreamPoll::Chunk(mut chunk)) => {
                 let gain = effective_gain(&deck.item, volume, replaygain_enabled, preamp_db);
                 eq.process_interleaved(&mut chunk.samples, gain);
                 let viz = analyzer.analyze_interleaved(
@@ -734,6 +771,8 @@ fn run_engine<F>(
                         guard.channels = d.reader.channels();
                         guard.is_live = d.item.is_live;
                         guard.is_remote = d.item.is_remote();
+                        guard.buffering = d.reader.is_buffering();
+                        guard.buffer_ms = d.reader.buffered_ms();
                         guard.applied_rg_db = if replaygain_enabled && !d.item.is_remote() {
                             d.item.rg_gain_db
                         } else {
@@ -745,11 +784,13 @@ fn run_engine<F>(
                         guard.duration_ms = None;
                         guard.is_live = false;
                         guard.is_remote = false;
+                        guard.buffering = false;
+                        guard.buffer_ms = 0;
                         guard.applied_rg_db = None;
                     }
                 }
             }
-            res @ (Ok(None) | Err(_)) => {
+            res @ (Ok(StreamPoll::Eof) | Err(_)) => {
                 let was_remote = active_deck
                     .as_ref()
                     .is_some_and(|d| d.item.is_remote());

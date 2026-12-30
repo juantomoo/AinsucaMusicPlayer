@@ -44,7 +44,7 @@ const DICTS = {
 
     "tip.brand": "Ainsuca — Ir a la biblioteca local",
     "tip.nav_local": "Biblioteca: carpetas explícitas y canciones locales",
-    "tip.nav_streaming": "Stream: Explorar, MusicMP3, SoundCloud, Audius, HearThis y Archive.org",
+    "tip.nav_streaming": "Stream: Explorar, MusicMP3, audio comunitario, Audius, HearThis y Archive.org",
     "tip.nav_radio": "Radio: emisoras en vivo de Radio Browser y SomaFM",
     "tip.nav_now": "Sonar: portada, visuales y letras sincronizadas",
     "tip.nav_queue": "Cola: canciones siguientes, favoritas, no me gusta y descargas",
@@ -156,6 +156,14 @@ const DICTS = {
     "settings.update_no_checker": "Sin conexión al verificador remoto.",
     "settings.update_downloading": "Descargando APK de actualización…",
 
+    "settings.debug_title": "7. Diagnóstico y reporte de errores",
+    "settings.debug_copy": "Copiar informe",
+    "settings.debug_report": "Reportar error",
+    "settings.debug_clear": "Limpiar",
+    "stream.resolving": "Resolviendo audio completo en MusicMP3…",
+    "stream.buffering": "Cargando buffer de streaming…",
+    "stream.preview_warn": "Vista previa (~30 s) — no se encontró versión completa",
+
     "theme.obsidian": "Obsidian",
     "theme.oled": "OLED puro",
     "theme.emerald": "Esmeralda",
@@ -209,7 +217,7 @@ const DICTS = {
 
     "tip.brand": "Ainsuca — Go to local library",
     "tip.nav_local": "Library: explicit folders and local songs",
-    "tip.nav_streaming": "Stream: Explore, MusicMP3, SoundCloud, Audius, HearThis and Archive.org",
+    "tip.nav_streaming": "Stream: Explore, MusicMP3, community audio, Audius, HearThis and Archive.org",
     "tip.nav_radio": "Radio: live stations from Radio Browser and SomaFM",
     "tip.nav_now": "Now: album cover, visuals and synced lyrics",
     "tip.nav_queue": "Queue: up next, favorites, disliked and downloads",
@@ -321,6 +329,14 @@ const DICTS = {
     "settings.update_no_checker": "Remote update checker unavailable.",
     "settings.update_downloading": "Downloading update APK…",
 
+    "settings.debug_title": "7. Diagnostics & error reporting",
+    "settings.debug_copy": "Copy report",
+    "settings.debug_report": "Report issue",
+    "settings.debug_clear": "Clear",
+    "stream.resolving": "Resolving full audio via MusicMP3…",
+    "stream.buffering": "Buffering stream…",
+    "stream.preview_warn": "Preview (~30s) — full track not found",
+
     "theme.obsidian": "Obsidian",
     "theme.oled": "Pure OLED",
     "theme.emerald": "Emerald",
@@ -374,7 +390,7 @@ const DICTS = {
 
     "tip.brand": "Ainsuca — Ir para a biblioteca local",
     "tip.nav_local": "Biblioteca: pastas explícitas e músicas locais",
-    "tip.nav_streaming": "Stream: Explorar, MusicMP3, SoundCloud, Audius, HearThis e Archive.org",
+    "tip.nav_streaming": "Stream: Explorar, MusicMP3, áudio comunitário, Audius, HearThis e Archive.org",
     "tip.nav_radio": "Rádio: estações ao vivo do Radio Browser e SomaFM",
     "tip.nav_now": "Tocando: capa do álbum, visuais e letras sincronizadas",
     "tip.nav_queue": "Fila: próximas músicas, favoritas, não gostei e downloads",
@@ -485,6 +501,14 @@ const DICTS = {
     "settings.pwa_uptodate": "PWA atualizada.",
     "settings.update_no_checker": "Verificador remoto indisponível.",
     "settings.update_downloading": "Baixando APK de atualização…",
+
+    "settings.debug_title": "7. Diagnóstico e relatório de erros",
+    "settings.debug_copy": "Copiar relatório",
+    "settings.debug_report": "Relatar erro",
+    "settings.debug_clear": "Limpar",
+    "stream.resolving": "Resolvendo áudio completo no MusicMP3…",
+    "stream.buffering": "Carregando buffer do stream…",
+    "stream.preview_warn": "Prévia (~30 s) — versão completa não encontrada",
 
     "theme.obsidian": "Obsidian",
     "theme.oled": "OLED puro",

@@ -30,6 +30,13 @@ ainsuca --json ui action queue_tab '{"tab":"downloads"}'
 ainsuca --json ui action stage_mode '{"mode":"lyrics"}'
 ainsuca --json ui action toggle_info
 
+# Diagnóstico completo del entorno en PC (ffmpeg, pw-cat, yt-dlp, DB, socket IPC, log)
+ainsuca doctor
+ainsuca --json doctor
+
+# Lanzar escritorio con trazas detalladas en terminal (además de ~/.local/state/ainsuca/ainsuca.log)
+AINSUCA_DEBUG=1 ainsuca-desktop
+
 # Leer (o limpiar) registro circular de eventos, toasts y errores
 ainsuca --json ui logs
 ainsuca --json ui logs --clear

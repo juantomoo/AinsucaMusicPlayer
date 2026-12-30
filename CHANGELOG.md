@@ -2,6 +2,20 @@
 
 Todos los cambios relevantes de **Ainsuca** se documentan en este archivo.
 
+## [0.2.0-beta.4] — 2026-12-30
+
+### Cambiado / Corregido
+- **Eliminación de marcas comerciales visibles:** removidas todas las menciones visibles a plataformas y marcas comerciales de terceros en la interfaz de Escritorio, PWA, Android APK, CLI, plugins, `README.md` y documentación (`Explorar` / `Catálogo global`, `Comunidad`, `Extractor externo (yt-dlp)`).
+- **Explorar como vista principal de Streaming + resolución completa (adiós clips de 29s):**
+  - Al abrir `Streaming` (en Escritorio y APK Android) se abre **`Explorar`** directamente.
+  - `resolver.rs` y `apps/ainsuca-web/app.js` ahora priorizan **MusicMP3 ★** usando búsqueda completa (`fetch_musicmp3_catalog_full`), título limpio y exploración de hasta 2 álbumes coincidentes antes de recurrir a fuentes de respaldo. Las vistas previas de ~30 s se descartan si existe alternativa completa y, cuando son último recurso, se avisa explícitamente al usuario.
+- **Transición automática de álbumes en streaming y buffer robusto (`ainsuca-audio`):**
+  - Nueva cola remota de streaming en `ainsuca-desktop` (`stream_queue` + `stream_queue_idx`) y en `Explorar` de PWA/APK: pulsar una canción dentro de un álbum/playlist/tendencias encola la lista completa; **`Siguiente`**, **`Anterior`**, **`Repeat`** y **`Shuffle`** y el auto-avance al terminar cada canción ahora funcionan en streaming.
+  - `FfmpegStreamReader` (`stream.rs`): hilo lector dedicado con **buffer en memoria de ~8 s** (pre-llenado rápido de ~425 ms), reconexión HTTP/HTTPS automática, captura de `stderr` para diagnóstico exacto y estado en vivo **`buffering` / `buffer_ms`** propagado a la UI (`RESOLVIENDO…`, `BUFFER · …ms`, `ERROR`). En Android, `MediaPlayer` ahora reporta `MEDIA_INFO_BUFFERING_START/END` y porcentaje.
+- **Debug persistente y reporte de errores en PC:**
+  - Nuevo `apps/ainsuca-desktop/src/logger.rs` (`~/.local/state/ainsuca/ainsuca.log`, rotación a `2 MiB`, salida a `stderr` con `--debug` o `AINSUCA_DEBUG=1`), tarjeta **7. Diagnóstico y reporte de errores** en Ajustes (`Copiar informe`, `Abrir log`, `Reportar error` en GitHub Issues, `Limpiar`), panel equivalente en PWA/APK y comando CLI **`ainsuca doctor`** (soporta `--json`).
+- **Landing oficial + PWA en `/app/` (`pages.yml`):** nueva landing *Ainsuca Obsidian* en `site/` publicada en `https://juantomoo.github.io/AinsucaMusicPlayer/` con la PWA (`ainsuca-pwa-v15`) en `https://juantomoo.github.io/AinsucaMusicPlayer/app/` y enlace destacado desde `juantomoo.github.io`. Android `versionCode=6`.
+
 ## [0.2.0-beta.3] — 2026-12-30
 
 ### Cambiado / Añadido

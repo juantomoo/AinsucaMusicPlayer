@@ -5,6 +5,7 @@ mod explore;
 mod i18n;
 mod icons;
 mod ipc;
+mod logger;
 mod lyrics_layout;
 mod mpris;
 mod panels;
@@ -42,8 +43,9 @@ use ainsuca_online::{
     fetch_lrclib_candidates, fetch_lrclib_lyrics_with_duration, fetch_musicmp3_album_tracks,
     fetch_musicmp3_catalog_full, fetch_radio_browser, fetch_rich_media_info, format_lrc,
     is_http_url, is_plugin_active, list_plugins, lyrics_from_raw_text, norm_catalog_key,
-    resolve_soundcloud_stream, resolve_streaming_audio, resolve_ytdlp_stream,
-    search_deezer_universal, search_soundcloud_tracks, search_ytmusic, set_plugin_enabled,
+    resolve_soundcloud_stream, resolve_streaming_audio, resolve_streaming_audio_with_trace,
+    resolve_ytdlp_stream, search_deezer_universal, search_soundcloud_tracks, search_ytmusic,
+    set_plugin_enabled,
 };
 use ainsuca_queue::{PlayQueue, RepeatMode};
 use iced::widget::{
@@ -176,6 +178,12 @@ pub(crate) enum PendingCatalogDownload {
     },
 }
 
+#[derive(Debug, Clone)]
+enum StreamQueueEntry {
+    Direct(StreamingItem),
+    Catalog(CatalogTrack),
+}
+
 enum BgEvent {
     ScanDone {
         added: u64,
@@ -282,6 +290,7 @@ enum BgEvent {
     ResolvedAudioReady {
         title: String,
         artist: String,
+        trace: Vec<String>,
         result: Result<StreamingItem, String>,
     },
 }
@@ -328,7 +337,6 @@ enum Message {
     ReloadStreaming,
     OpenStreamingItem(StreamingItem),
     CloseRemoteAlbum,
-    PlayRemoteTrack(StreamingItem),
     TogglePlayPause,
     NextTrack,
     PrevTrack,
@@ -463,7 +471,18 @@ enum Message {
     OpenCatalogAlbum(u64),
     OpenCatalogPlaylist(u64),
     CloseCatalogDetail,
-    PlayCatalogTrack(CatalogTrack),
+    PlayCatalogTrackInList {
+        tracks: Vec<CatalogTrack>,
+        index: usize,
+    },
+    PlayRemoteTrackInList {
+        tracks: Vec<StreamingItem>,
+        index: usize,
+    },
+    CopyDebugReport,
+    OpenLogFile,
+    ReportIssue,
+    ClearDebugLogs,
     OpenCatalogTrackDownloadModal(CatalogTrack),
     OpenCatalogAlbumDownloadModal(CatalogAlbum),
     OpenCatalogTracksDownloadModal {
@@ -655,7 +674,11 @@ struct AinsucaApp {
     taste_profile: TasteProfile,
     confirm_delete_disliked_uid: Option<String>,
     plugins_list: Vec<PluginStatus>,
-    extra_stream_mode: u8, // 0 = normal StreamingSource, 1 = Deezer Explorar, 2 = SoundCloud, 3 = YT Music
+    extra_stream_mode: u8, // 0 = normal StreamingSource, 1 = Explorar (principal), 2 = Comunitario, 3 = Extractor externo
+    stream_queue: Vec<StreamQueueEntry>,
+    stream_queue_idx: usize,
+    stream_resolving: bool,
+    stream_resolve_seq: u64,
     catalog_data: Option<UniversalCatalog>,
     catalog_rec_seeds: Vec<String>,
     catalog_artist_detail: Option<ArtistDetail>,
@@ -1015,7 +1038,11 @@ impl AinsucaApp {
             taste_profile: TasteProfile::default(),
             confirm_delete_disliked_uid: None,
             plugins_list: list_plugins(),
-            extra_stream_mode: 0,
+            extra_stream_mode: 1,
+            stream_queue: Vec::new(),
+            stream_queue_idx: 0,
+            stream_resolving: false,
+            stream_resolve_seq: 0,
             catalog_data: None,
             catalog_rec_seeds: Vec::new(),
             catalog_artist_detail: None,
@@ -1502,20 +1529,121 @@ impl AinsucaApp {
             .find(|t| normalize_key_part(&t.artist) == na && normalize_key_part(&t.title) == nt)
             .cloned()
         {
+            self.stream_resolving = false;
             self.play_collection(vec![local], 0);
             self.set_toast(format!("Reproduciendo copia local: {artist} — {title}"));
             return;
         }
-        self.set_toast(format!("Buscando stream para {artist} — {title}…"));
+        self.stream_resolve_seq += 1;
+        let _seq = self.stream_resolve_seq;
+        self.stream_resolving = true;
+        self.playing_remote = true;
+        self.set_toast(format!("{} ({artist} — {title})", t("stream.resolving")));
         let tx = self.bg_tx.clone();
         thread::spawn(move || {
-            let res = resolve_streaming_audio(&artist, &title, dur_ms).map_err(|e| e.to_string());
+            let (res, trace) = resolve_streaming_audio_with_trace(&artist, &title, dur_ms);
             let _ = tx.send(BgEvent::ResolvedAudioReady {
                 title,
                 artist,
-                result: res,
+                trace,
+                result: res.map_err(|e| e.to_string()),
             });
         });
+    }
+
+    fn play_stream_queue_entry(&mut self, idx: usize) {
+        let Some(entry) = self.stream_queue.get(idx).cloned() else {
+            return;
+        };
+        self.stream_queue_idx = idx;
+        match entry {
+            StreamQueueEntry::Direct(item) => self.play_streaming_track(item),
+            StreamQueueEntry::Catalog(ct) => {
+                self.request_resolve_and_play(
+                    ct.artist,
+                    ct.title,
+                    (ct.duration_ms > 0).then_some(ct.duration_ms),
+                );
+            }
+        }
+    }
+
+    fn advance_stream_queue(&mut self, from_eos: bool) {
+        if self.stream_queue.is_empty() {
+            if !from_eos {
+                let _ = self.engine.send(EngineCommand::Stop);
+            }
+            return;
+        }
+        let repeat = self.queue.repeat_mode();
+        if from_eos && repeat == RepeatMode::One {
+            self.play_stream_queue_entry(self.stream_queue_idx);
+            return;
+        }
+        let next_idx = if self.queue.is_shuffle() && self.stream_queue.len() > 1 {
+            let seed = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.subsec_nanos() as usize)
+                .unwrap_or(1);
+            let candidate = seed % self.stream_queue.len();
+            if candidate == self.stream_queue_idx {
+                (candidate + 1) % self.stream_queue.len()
+            } else {
+                candidate
+            }
+        } else if self.stream_queue_idx + 1 < self.stream_queue.len() {
+            self.stream_queue_idx + 1
+        } else if repeat == RepeatMode::All || !from_eos {
+            0
+        } else {
+            self.set_toast("Fin del álbum / lista en streaming");
+            return;
+        };
+        self.play_stream_queue_entry(next_idx);
+    }
+
+    fn prev_stream_queue(&mut self) {
+        if self.snap.position_ms > 3_000 || self.stream_queue.is_empty() {
+            let _ = self.engine.send(EngineCommand::SeekMs(0));
+            self.snap.position_ms = 0;
+            self.lyrics_manual_hold_ticks = 0;
+            self.last_active_lyric_idx = None;
+            return;
+        }
+        let prev_idx = if self.stream_queue_idx > 0 {
+            self.stream_queue_idx - 1
+        } else {
+            self.stream_queue.len() - 1
+        };
+        self.play_stream_queue_entry(prev_idx);
+    }
+
+    fn build_debug_report(&self) -> String {
+        let ffmpeg = ainsuca_online::find_binary("ffmpeg")
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "NO ENCONTRADO".into());
+        let pwcat = ainsuca_online::find_binary("pw-cat")
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "NO ENCONTRADO".into());
+        let tail = logger::read_log_tail(40);
+        format!(
+            "Ainsuca v{}\nSO: {} ({})\nffmpeg: {}\npw-cat: {}\nEstado audio: {:?} | buffering: {} | buffer_ms: {}\nRemoto: {} | en vivo: {} | stream_queue: {}/{}\nÚltimo error: {}\nLog: {}\n\n--- Últimos eventos ---\n{}\n",
+            ainsuca_online::CURRENT_VERSION,
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            ffmpeg,
+            pwcat,
+            self.snap.state,
+            self.snap.buffering,
+            self.snap.buffer_ms,
+            self.playing_remote,
+            self.snap.is_live,
+            self.stream_queue_idx + usize::from(!self.stream_queue.is_empty()),
+            self.stream_queue.len(),
+            self.snap.last_error.as_deref().unwrap_or("ninguno"),
+            logger::log_file_path().display(),
+            tail
+        )
     }
 
     fn start_duplicates_scan(&mut self) {
@@ -2559,6 +2687,7 @@ impl AinsucaApp {
                         let _ = tx.send(BgEvent::ResolvedAudioReady {
                             title,
                             artist,
+                            trace: vec!["Resolución directa completada".into()],
                             result: Ok(item_clone),
                         });
                     }
@@ -2566,6 +2695,7 @@ impl AinsucaApp {
                         let _ = tx.send(BgEvent::ResolvedAudioReady {
                             title,
                             artist,
+                            trace: vec![format!("Resolución directa falló: {e}")],
                             result: Err(e.to_string()),
                         });
                     }
@@ -3256,11 +3386,34 @@ impl AinsucaApp {
                 BgEvent::ResolvedAudioReady {
                     title,
                     artist,
+                    trace,
                     result,
-                } => match result {
-                    Ok(item) => self.play_streaming_track(item),
-                    Err(e) => self.set_toast(format!("No se encontró audio para {artist} — {title}: {e}")),
-                },
+                } => {
+                    self.stream_resolving = false;
+                    if !trace.is_empty() {
+                        self.devtools.record_cat(
+                            if result.is_ok() { "INFO" } else { "WARN" },
+                            "resolver",
+                            format!("{artist} — {title}: {}", trace.join(" | ")),
+                        );
+                    }
+                    match result {
+                        Ok(item) => {
+                            if item.meta.contains("Vista previa") {
+                                self.set_toast(format!("{}: {artist} — {title}", t("stream.preview_warn")));
+                            }
+                            self.play_streaming_track(item);
+                        }
+                        Err(e) => {
+                            self.devtools.record_cat(
+                                "ERROR",
+                                "resolver",
+                                format!("sin audio para {artist} — {title}: {e}"),
+                            );
+                            self.set_toast(format!("No se encontró audio completo para {artist} — {title}"));
+                        }
+                    }
+                }
             }
         }
         lyrics_changed
@@ -3313,6 +3466,7 @@ impl AinsucaApp {
                 if self.snap.last_error != self.last_error_seen {
                     self.last_error_seen = self.snap.last_error.clone();
                     if let Some(ref err) = self.last_error_seen {
+                        self.devtools.record_cat("ERROR", "audio", err.clone());
                         self.set_toast(format!("Audio: {err}"));
                     }
                 }
@@ -3352,6 +3506,14 @@ impl AinsucaApp {
                 }
                 if self.snap.eos_events > self.last_eos {
                     self.last_eos = self.snap.eos_events;
+                    if self.playing_remote
+                        && !self.snap.is_live
+                        && !self.stream_resolving
+                        && self.snap.last_error.is_none()
+                        && !self.stream_queue.is_empty()
+                    {
+                        self.advance_stream_queue(true);
+                    }
                 }
                 self.covers.poll();
                 if self.drain_bg_events() {
@@ -3374,6 +3536,9 @@ impl AinsucaApp {
                         self.start_duplicates_scan();
                     }
                     Page::Radio if !self.radio_loaded_once => self.load_radio(),
+                    Page::Streaming if self.extra_stream_mode == 1 && self.catalog_data.is_none() && !self.catalog_loading => {
+                        self.load_catalog_explore();
+                    }
                     Page::Streaming if !self.streaming_loaded_once => self.load_streaming(),
                     Page::NowPlaying if self.stage_mode == StageMode::Lyrics => {
                         self.ensure_lyrics_loaded(false);
@@ -4422,13 +4587,32 @@ impl AinsucaApp {
                 self.streaming_query.clear();
                 self.load_streaming();
             }
-            Message::ReloadStreaming => self.load_streaming(),
+            Message::ReloadStreaming => {
+                if self.extra_stream_mode == 1 {
+                    self.load_catalog_explore();
+                } else if self.extra_stream_mode == 2 || self.extra_stream_mode == 3 {
+                    self.load_extra_streaming(self.extra_stream_mode);
+                } else {
+                    self.load_streaming();
+                }
+            }
             Message::OpenStreamingItem(item) => match item.kind {
-                StreamingKind::Track => self.play_streaming_track(item),
+                StreamingKind::Track => {
+                    self.stream_queue = vec![StreamQueueEntry::Direct(item.clone())];
+                    self.stream_queue_idx = 0;
+                    self.play_streaming_track(item);
+                }
                 StreamingKind::Album => self.load_remote_album(item),
             },
             Message::CloseRemoteAlbum => self.selected_remote_album = None,
-            Message::PlayRemoteTrack(item) => self.play_streaming_track(item),
+            Message::PlayRemoteTrackInList { tracks, index } => {
+                if tracks.is_empty() {
+                    return Task::none();
+                }
+                let idx = index.min(tracks.len() - 1);
+                self.stream_queue = tracks.into_iter().map(StreamQueueEntry::Direct).collect();
+                self.play_stream_queue_entry(idx);
+            }
             Message::TogglePlayPause => match self.snap.state {
                 PlaybackState::Playing => {
                     let _ = self.engine.send(EngineCommand::Pause);
@@ -4458,7 +4642,7 @@ impl AinsucaApp {
             },
             Message::NextTrack => {
                 if self.playing_remote {
-                    let _ = self.engine.send(EngineCommand::Stop);
+                    self.advance_stream_queue(false);
                 } else if self.queue.advance().is_some() {
                     self.play_current_from_queue();
                 } else {
@@ -4469,7 +4653,9 @@ impl AinsucaApp {
                 if self.snap.is_live {
                     return Task::none();
                 }
-                if self.snap.position_ms > 3_000 || self.playing_remote {
+                if self.playing_remote {
+                    self.prev_stream_queue();
+                } else if self.snap.position_ms > 3_000 {
                     let _ = self.engine.send(EngineCommand::SeekMs(0));
                     self.snap.position_ms = 0;
                     self.lyrics_manual_hold_ticks = 0;
@@ -4845,8 +5031,41 @@ impl AinsucaApp {
                 self.catalog_album_detail = None;
                 self.catalog_playlist_detail = None;
             }
-            Message::PlayCatalogTrack(t) => {
-                self.request_resolve_and_play(t.artist, t.title, (t.duration_ms > 0).then_some(t.duration_ms));
+            Message::PlayCatalogTrackInList { tracks, index } => {
+                if tracks.is_empty() {
+                    return Task::none();
+                }
+                let idx = index.min(tracks.len() - 1);
+                self.stream_queue = tracks.into_iter().map(StreamQueueEntry::Catalog).collect();
+                self.play_stream_queue_entry(idx);
+            }
+            Message::CopyDebugReport => {
+                let report = self.build_debug_report();
+                self.set_toast("Informe técnico copiado al portapapeles");
+                return iced::clipboard::write(report);
+            }
+            Message::OpenLogFile => {
+                let p = logger::log_file_path();
+                let target = p.parent().unwrap_or(&p).to_path_buf();
+                let _ = std::fs::create_dir_all(&target);
+                let _ = std::process::Command::new("xdg-open").arg(&p).spawn();
+                self.set_toast(format!("Abriendo {}", p.display()));
+            }
+            Message::ReportIssue => {
+                let report = self.build_debug_report();
+                let summary = self
+                    .snap
+                    .last_error
+                    .as_deref()
+                    .unwrap_or("Error o comportamiento inesperado");
+                let url = logger::build_github_issue_url(summary, &report);
+                let _ = std::process::Command::new("xdg-open").arg(&url).spawn();
+                self.set_toast("Abriendo reporte prellenado en GitHub Issues…");
+            }
+            Message::ClearDebugLogs => {
+                self.devtools.events.clear();
+                logger::clear_log_file();
+                self.set_toast("Logs de diagnóstico limpiados");
             }
             Message::OpenCatalogTrackDownloadModal(t) => {
                 self.download_modal_items.clear();
@@ -6120,7 +6339,7 @@ impl AinsucaApp {
                         TipPos::Bottom,
                     ),
                     tip(
-                        button(text("SoundCloud").size(12))
+                        button(text("Comunidad").size(12))
                             .padding([7, 13])
                             .style(theme::filter_pill_style(self.extra_stream_mode == 2))
                             .on_press(Message::OpenSoundCloudMode),
@@ -6161,7 +6380,7 @@ impl AinsucaApp {
                 .spacing(6);
                 if is_plugin_active("yt-dlp") {
                     r = r.push(tip(
-                        button(text("YT Music").size(12))
+                        button(text("Externo").size(12))
                             .padding([7, 13])
                             .style(theme::filter_pill_style(self.extra_stream_mode == 3))
                             .on_press(Message::OpenYtMusicMode),
@@ -6516,7 +6735,7 @@ impl AinsucaApp {
                 .color(theme::TEXT_MUTED)
                 .into()
         } else if self.rich_info_loading && self.rich_info.is_none() {
-            text("Buscando fotos y biografía en Deezer y Wikipedia…")
+            text("Buscando fotos y biografía editorial…")
                 .size(13)
                 .color(theme::accent_light())
                 .into()
@@ -8425,7 +8644,10 @@ impl AinsucaApp {
                 let row_msg = if self.stream_select_mode {
                     Message::ToggleSelectStreamItem(t.id.clone())
                 } else {
-                    Message::PlayRemoteTrack(t.clone())
+                    Message::PlayRemoteTrackInList {
+                        tracks: tracks.clone(),
+                        index: i,
+                    }
                 };
                 let prefix = if self.stream_select_mode {
                     if is_sel { "☑" } else { "☐" }.to_string()
@@ -8482,7 +8704,7 @@ impl AinsucaApp {
                             && self.streaming_source == StreamingSource::MusicMp3
                     ))
                     .on_press(Message::SelectStreamingSource(StreamingSource::MusicMp3)),
-                button(text("SoundCloud").size(12))
+                button(text("Comunidad").size(12))
                     .padding([6, 12])
                     .style(theme::filter_pill_style(self.extra_stream_mode == 2))
                     .on_press(Message::OpenSoundCloudMode),
@@ -8511,7 +8733,7 @@ impl AinsucaApp {
             .spacing(6);
             if is_plugin_active("yt-dlp") {
                 r = r.push(
-                    button(text("YT Music").size(12))
+                    button(text("Externo").size(12))
                         .padding([6, 12])
                         .style(theme::filter_pill_style(self.extra_stream_mode == 3))
                         .on_press(Message::OpenYtMusicMode),
@@ -8527,12 +8749,12 @@ impl AinsucaApp {
         };
 
         let sub_filters: Element<'_, Message> = if self.extra_stream_mode == 2 {
-            text("SoundCloud APIv2 — pistas, sets y mezclas independientes")
+            text("Audio comunitario — pistas, sets y mezclas independientes")
                 .size(12)
                 .color(theme::TEXT_MUTED)
                 .into()
         } else if self.extra_stream_mode == 3 {
-            text("YouTube Music (InnerTube + plugin opcional yt-dlp)")
+            text("Extractor externo opcional (plugin yt-dlp)")
                 .size(12)
                 .color(theme::TEXT_MUTED)
                 .into()
@@ -8611,7 +8833,7 @@ impl AinsucaApp {
                 text("Streaming")
                     .size(if is_mobile { 18 } else { 22 })
                     .color(theme::TEXT_PRIMARY),
-                text("Explorar (Deezer) · MusicMP3 ★ · SoundCloud · Audius · HearThis · Archive")
+                text("Explorar · MusicMP3 ★ · Comunidad · Audius · HearThis · Archive")
                     .size(12)
                     .color(theme::TEXT_SECONDARY),
             ]
@@ -9283,6 +9505,7 @@ impl AinsucaApp {
                 self.view_taste_settings_card(is_mobile),
                 self.view_plugins_settings_card(),
                 self.view_updater_settings_card(),
+                self.view_debug_settings_card(),
                 about_card,
             ]
             .spacing(14),
@@ -9441,12 +9664,18 @@ impl AinsucaApp {
 
     fn view_floating_player(&self, compact: bool) -> Element<'_, Message> {
         let left_inner: Element<'_, Message> = if let Some(meta) = &self.now_playing {
-            let badge_color = if meta.is_live {
-                theme::ACCENT_CORAL
+            let (badge_txt, badge_color) = if self.stream_resolving {
+                ("RESOLVIENDO…".to_string(), theme::accent_light())
+            } else if self.snap.buffering {
+                (format!("BUFFER · {}ms", self.snap.buffer_ms), theme::accent_light())
+            } else if self.snap.last_error.is_some() && meta.is_remote {
+                ("ERROR".to_string(), theme::ACCENT_CORAL)
+            } else if meta.is_live {
+                (meta.badge.clone(), theme::ACCENT_CORAL)
             } else if meta.is_remote {
-                theme::ACCENT_EMERALD
+                (meta.badge.clone(), theme::ACCENT_EMERALD)
             } else {
-                theme::accent_light()
+                (meta.badge.clone(), theme::accent_light())
             };
             row![
                 self.cover_element(meta.cover_key.as_deref(), &meta.cover_fallback, 58.0, 12.0),
@@ -9457,7 +9686,7 @@ impl AinsucaApp {
                     text(truncate(&meta.subtitle, 28))
                         .size(11)
                         .color(theme::TEXT_SECONDARY),
-                    container(text(&meta.badge).size(9).color(badge_color))
+                    container(text(badge_txt).size(9).color(badge_color))
                         .padding([2, 7])
                         .style(theme::pill_container_style(badge_color)),
                 ]

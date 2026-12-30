@@ -1,5 +1,9 @@
 use std::io::Read;
 use std::process::{Child, ChildStdout, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 use crate::decoder::DecodedChunk;
 use crate::error::{AudioError, Result};
@@ -7,19 +11,38 @@ use crate::error::{AudioError, Result};
 const STREAM_RATE: u32 = 48_000;
 const STREAM_CHANNELS: u16 = 2;
 /// ~85 ms de audio por bloque (`4096 frames * 2 ch * 4 bytes = 32768 bytes`).
-const CHUNK_BYTES: usize = 4096 * (STREAM_CHANNELS as usize) * 4;
+const CHUNK_FRAMES: usize = 4096;
+const CHUNK_BYTES: usize = CHUNK_FRAMES * (STREAM_CHANNELS as usize) * 4;
+const CHUNK_MS: u64 = (CHUNK_FRAMES as u64 * 1000) / STREAM_RATE as u64;
+/// Capacidad de buffer de lectura en segundo plano (~8.2 segundos de PCM 48 kHz estéreo).
+const RING_CHUNKS: usize = 96;
+/// Pre-llenado inicial (~425 ms) antes de comenzar a sonar para evitar cortes.
+const PREBUFFER_CHUNKS: usize = 5;
+const MAX_STDERR_BYTES: usize = 2048;
+
+enum ReaderMsg {
+    Chunk(DecodedChunk),
+    Eof,
+    Error(String),
+}
 
 /// Decodifica cualquier stream HTTP/HTTPS (MP3, AAC+, OGG, FLAC, HLS `.m3u8`, Icecast/SHOUTcast)
-/// usando `ffmpeg` hacia PCM `f32le` estéreo 48 kHz para pasarlo por el mismo DSP/EQ/PipeWire de Ainsuca.
+/// usando `ffmpeg` en un hilo lector con buffer de ~8 s hacia PCM `f32le` estéreo 48 kHz.
+/// Captura `stderr` para diagnóstico exacto ante timeouts, HTTP 403/404 o errores TLS.
 pub struct FfmpegStreamReader {
     url: String,
     is_live: bool,
     duration_ms: Option<u64>,
-    child: Child,
-    stdout: Option<ChildStdout>,
-    byte_buf: Vec<u8>,
-    rem_buf: Vec<u8>,
+    child: Arc<Mutex<Option<Child>>>,
+    rx: mpsc::Receiver<ReaderMsg>,
+    reader_thread: Option<JoinHandle<()>>,
+    stderr_thread: Option<JoinHandle<()>>,
+    stop_flag: Arc<AtomicBool>,
+    buffered_chunks: Arc<AtomicUsize>,
+    buffering: bool,
+    eof_reached: bool,
     frames_decoded: u64,
+    stderr_tail: Arc<Mutex<String>>,
 }
 
 impl FfmpegStreamReader {
@@ -44,21 +67,20 @@ impl FfmpegStreamReader {
         cmd.args([
             "-hide_banner",
             "-loglevel",
-            "error",
+            "warning",
             "-nostdin",
             "-rw_timeout",
-            "12000000",
+            "15000000",
+            "-reconnect",
+            "1",
+            "-reconnect_streamed",
+            "1",
+            "-reconnect_on_network_error",
+            "1",
+            "-reconnect_delay_max",
+            "5",
         ]);
-        if is_live {
-            cmd.args([
-                "-reconnect",
-                "1",
-                "-reconnect_streamed",
-                "1",
-                "-reconnect_delay_max",
-                "5",
-            ]);
-        } else if start_ms > 0 {
+        if !is_live && start_ms > 0 {
             let secs = format!("{:.3}", start_ms as f64 / 1000.0);
             cmd.args(["-ss", &secs]);
         }
@@ -79,7 +101,7 @@ impl FfmpegStreamReader {
                     .collect::<String>()
             })
             .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| "Ainsuca/0.1 (OpenSource Music Player; Linux)".into());
+            .unwrap_or_else(|| "Ainsuca/0.2 (Music Player; Linux)".into());
         cmd.args([
             "-user_agent",
             &clean_ua,
@@ -100,25 +122,147 @@ impl FfmpegStreamReader {
         ])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        .stderr(Stdio::piped());
 
         let mut child = cmd
             .spawn()
             .map_err(|e| AudioError::Decode(format!("no se pudo iniciar ffmpeg para streaming: {e}")))?;
-        let stdout = child
+        let stdout: ChildStdout = child
             .stdout
             .take()
             .ok_or_else(|| AudioError::Decode("ffmpeg no expuso stdout".into()))?;
+        let stderr_pipe = child.stderr.take();
+
+        let stderr_tail = Arc::new(Mutex::new(String::new()));
+        let stderr_tail_bg = Arc::clone(&stderr_tail);
+        let stderr_thread = stderr_pipe.map(|mut err_r| {
+            thread::Builder::new()
+                .name("ainsuca-ffmpeg-err".into())
+                .spawn(move || {
+                    let mut buf = [0u8; 512];
+                    while let Ok(n) = err_r.read(&mut buf) {
+                        if n == 0 {
+                            break;
+                        }
+                        let chunk = String::from_utf8_lossy(&buf[..n]);
+                        if let Ok(mut tail) = stderr_tail_bg.lock() {
+                            tail.push_str(&chunk);
+                            if tail.len() > MAX_STDERR_BYTES {
+                                let cut = tail.len() - MAX_STDERR_BYTES;
+                                let mut idx = cut;
+                                while idx < tail.len() && !tail.is_char_boundary(idx) {
+                                    idx += 1;
+                                }
+                                tail.drain(..idx);
+                            }
+                        }
+                    }
+                })
+                .ok()
+        }).flatten();
+
+        let child_arc = Arc::new(Mutex::new(Some(child)));
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop_flag);
+        let buffered_chunks = Arc::new(AtomicUsize::new(0));
+        let buffered_bg = Arc::clone(&buffered_chunks);
+        let stderr_for_reader = Arc::clone(&stderr_tail);
+
+        let (tx, rx) = mpsc::sync_channel::<ReaderMsg>(RING_CHUNKS);
+        let initial_frames = (start_ms * STREAM_RATE as u64) / 1000;
+
+        let reader_thread = thread::Builder::new()
+            .name("ainsuca-stream-buf".into())
+            .spawn(move || {
+                let mut stdout = stdout;
+                let mut byte_buf = vec![0u8; CHUNK_BYTES];
+                let mut rem_buf = Vec::with_capacity(16);
+                let mut frames_total = initial_frames;
+                let frame_bytes = (STREAM_CHANNELS as usize) * 4;
+                let mut produced_any = false;
+
+                loop {
+                    if stop_bg.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let mut filled = rem_buf.len().min(byte_buf.len());
+                    if filled > 0 {
+                        byte_buf[..filled].copy_from_slice(&rem_buf[..filled]);
+                        rem_buf.clear();
+                    }
+                    while filled < byte_buf.len() {
+                        match stdout.read(&mut byte_buf[filled..]) {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                filled += n;
+                                // Entrega rápida al inicio para reducir latencia del primer sonido.
+                                if !produced_any && filled >= 8192 {
+                                    break;
+                                }
+                            }
+                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                            Err(e) => {
+                                let _ = tx.send(ReaderMsg::Error(format!(
+                                    "error leyendo audio remoto: {e}"
+                                )));
+                                return;
+                            }
+                        }
+                    }
+                    let usable = filled - (filled % frame_bytes);
+                    if usable < filled {
+                        rem_buf.extend_from_slice(&byte_buf[usable..filled]);
+                    }
+                    if usable == 0 {
+                        if !produced_any {
+                            let detail = stderr_for_reader
+                                .lock()
+                                .ok()
+                                .map(|s| s.trim().replace('\n', " | "))
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or_else(|| "el servidor cerró la conexión sin entregar audio".into());
+                            let _ = tx.send(ReaderMsg::Error(format!("ffmpeg sin audio: {detail}")));
+                        } else {
+                            let _ = tx.send(ReaderMsg::Eof);
+                        }
+                        return;
+                    }
+                    let mut samples = Vec::with_capacity(usable / 4);
+                    for b in byte_buf[..usable].chunks_exact(4) {
+                        samples.push(f32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+                    }
+                    let frames = (samples.len() / STREAM_CHANNELS as usize) as u64;
+                    frames_total += frames;
+                    produced_any = true;
+                    let chunk = DecodedChunk {
+                        samples,
+                        sample_rate: STREAM_RATE,
+                        channels: STREAM_CHANNELS,
+                        position_ms: frames_total.saturating_mul(1000) / STREAM_RATE as u64,
+                    };
+                    buffered_bg.fetch_add(1, Ordering::Relaxed);
+                    if tx.send(ReaderMsg::Chunk(chunk)).is_err() {
+                        buffered_bg.fetch_sub(1, Ordering::Relaxed);
+                        break;
+                    }
+                }
+            })
+            .ok();
 
         Ok(Self {
             url: trimmed_url.to_string(),
             is_live,
             duration_ms,
-            child,
-            stdout: Some(stdout),
-            byte_buf: vec![0u8; CHUNK_BYTES],
-            rem_buf: Vec::with_capacity(16),
-            frames_decoded: (start_ms * STREAM_RATE as u64) / 1000,
+            child: child_arc,
+            rx,
+            reader_thread,
+            stderr_thread,
+            stop_flag,
+            buffered_chunks,
+            buffering: true,
+            eof_reached: false,
+            frames_decoded: initial_frames,
+            stderr_tail,
         })
     }
 
@@ -146,57 +290,126 @@ impl FfmpegStreamReader {
         self.frames_decoded.saturating_mul(1000) / STREAM_RATE as u64
     }
 
-    pub fn next_chunk(&mut self) -> Result<Option<DecodedChunk>> {
-        let stdout = self
-            .stdout
-            .as_mut()
-            .ok_or_else(|| AudioError::Decode("stream cerrado".into()))?;
-        let mut filled = self.rem_buf.len().min(self.byte_buf.len());
-        if filled > 0 {
-            self.byte_buf[..filled].copy_from_slice(&self.rem_buf[..filled]);
-            self.rem_buf.clear();
+    pub fn is_buffering(&self) -> bool {
+        self.buffering
+    }
+
+    pub fn buffered_ms(&self) -> u64 {
+        self.buffered_chunks.load(Ordering::Relaxed) as u64 * CHUNK_MS
+    }
+
+    pub fn stderr_summary(&self) -> Option<String> {
+        self.stderr_tail
+            .lock()
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    }
+
+    /// Intenta obtener el siguiente bloque PCM.
+    /// Mientras se llena el pre-buffer inicial (`PREBUFFER_CHUNKS`), devuelve `Ok(Some(silencio mínimo))`?
+    /// No: devuelve un estado `buffering` consultable por el motor usando `try_next_chunk` para
+    /// mantener vivos los comandos de UI (`Pause`/`Stop`/`Seek`/`Next`) sin bloquear el hilo de audio!
+    pub fn poll_chunk(&mut self, wait: Duration) -> Result<StreamPoll> {
+        if self.eof_reached {
+            return Ok(StreamPoll::Eof);
         }
-        while filled < self.byte_buf.len() {
-            match stdout.read(&mut self.byte_buf[filled..]) {
-                Ok(0) => break,
-                Ok(n) => {
-                    filled += n;
-                    if filled >= 8192 {
-                        break;
+        if self.buffering {
+            let queued = self.buffered_chunks.load(Ordering::Relaxed);
+            if queued >= PREBUFFER_CHUNKS {
+                self.buffering = false;
+            } else {
+                // Comprueba si el lector ya envió EOF/Error antes de llenar el pre-buffer.
+                match self.rx.recv_timeout(wait) {
+                    Ok(ReaderMsg::Chunk(chunk)) => {
+                        self.buffered_chunks.fetch_sub(1, Ordering::Relaxed);
+                        let frames = (chunk.samples.len() / STREAM_CHANNELS as usize) as u64;
+                        self.frames_decoded += frames;
+                        // Si ya tenemos suficiente o el stream es corto, arrancamos reproducción.
+                        if self.buffered_chunks.load(Ordering::Relaxed) >= PREBUFFER_CHUNKS.saturating_sub(1)
+                            || self.frames_decoded >= (STREAM_RATE as u64 / 3)
+                        {
+                            self.buffering = false;
+                        }
+                        return Ok(StreamPoll::Chunk(chunk));
+                    }
+                    Ok(ReaderMsg::Eof) => {
+                        self.eof_reached = true;
+                        self.buffering = false;
+                        return Ok(StreamPoll::Eof);
+                    }
+                    Ok(ReaderMsg::Error(e)) => {
+                        self.eof_reached = true;
+                        self.buffering = false;
+                        return Err(AudioError::Decode(e));
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => return Ok(StreamPoll::Buffering),
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        self.eof_reached = true;
+                        self.buffering = false;
+                        return Ok(StreamPoll::Eof);
                     }
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(AudioError::Decode(format!("error leyendo stream: {e}"))),
             }
         }
-        let frame_bytes = (STREAM_CHANNELS as usize) * 4;
-        let usable = filled - (filled % frame_bytes);
-        if usable < filled {
-            self.rem_buf.extend_from_slice(&self.byte_buf[usable..filled]);
-        }
-        if usable == 0 {
-            return Ok(None);
-        }
-        let mut samples = Vec::with_capacity(usable / 4);
-        for b in self.byte_buf[..usable].chunks_exact(4) {
-            samples.push(f32::from_le_bytes([b[0], b[1], b[2], b[3]]));
-        }
-        let frames = (samples.len() / STREAM_CHANNELS as usize) as u64;
-        self.frames_decoded += frames;
 
-        Ok(Some(DecodedChunk {
-            samples,
-            sample_rate: STREAM_RATE,
-            channels: STREAM_CHANNELS,
-            position_ms: self.position_ms(),
-        }))
+        match self.rx.recv_timeout(wait) {
+            Ok(ReaderMsg::Chunk(chunk)) => {
+                self.buffered_chunks.fetch_sub(1, Ordering::Relaxed);
+                let frames = (chunk.samples.len() / STREAM_CHANNELS as usize) as u64;
+                self.frames_decoded += frames;
+                Ok(StreamPoll::Chunk(chunk))
+            }
+            Ok(ReaderMsg::Eof) => {
+                self.eof_reached = true;
+                Ok(StreamPoll::Eof)
+            }
+            Ok(ReaderMsg::Error(e)) => {
+                self.eof_reached = true;
+                Err(AudioError::Decode(e))
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                self.buffering = true;
+                Ok(StreamPoll::Buffering)
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                self.eof_reached = true;
+                Ok(StreamPoll::Eof)
+            }
+        }
     }
+
+    pub fn next_chunk(&mut self) -> Result<Option<DecodedChunk>> {
+        loop {
+            match self.poll_chunk(Duration::from_millis(50))? {
+                StreamPoll::Chunk(c) => return Ok(Some(c)),
+                StreamPoll::Buffering => continue,
+                StreamPoll::Eof => return Ok(None),
+            }
+        }
+    }
+}
+
+pub enum StreamPoll {
+    Chunk(DecodedChunk),
+    Buffering,
+    Eof,
 }
 
 impl Drop for FfmpegStreamReader {
     fn drop(&mut self) {
-        self.stdout.take();
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        self.stop_flag.store(true, Ordering::Relaxed);
+        if let Ok(mut guard) = self.child.lock()
+            && let Some(mut c) = guard.take()
+        {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+        if let Some(h) = self.reader_thread.take() {
+            let _ = h.join();
+        }
+        if let Some(h) = self.stderr_thread.take() {
+            let _ = h.join();
+        }
     }
 }

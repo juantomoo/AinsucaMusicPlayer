@@ -318,3 +318,63 @@ pub fn run_mcp_server(socket: &Path) -> Result<()> {
 
     Ok(())
 }
+
+pub fn handle_doctor(db_path: &Path, socket: &Path, as_json: bool) -> Result<()> {
+    let ffmpeg = ainsuca_online::find_binary("ffmpeg").map(|p| p.display().to_string());
+    let pw_cat = ainsuca_online::find_binary("pw-cat").map(|p| p.display().to_string());
+    let ytdlp = ainsuca_online::find_binary("yt-dlp").map(|p| p.display().to_string());
+    let db_exists = db_path.exists();
+    let ipc_up = socket.exists();
+    let log_path = if let Ok(xdg) = std::env::var("XDG_STATE_HOME")
+        && !xdg.is_empty()
+    {
+        PathBuf::from(xdg).join("ainsuca").join("ainsuca.log")
+    } else if let Ok(home) = std::env::var("HOME")
+        && !home.is_empty()
+    {
+        PathBuf::from(home).join(".local").join("state").join("ainsuca").join("ainsuca.log")
+    } else {
+        std::env::temp_dir().join("ainsuca.log")
+    };
+    let tail: Vec<String> = std::fs::read_to_string(&log_path)
+        .map(|raw| raw.lines().rev().take(15).map(ToString::to_string).collect::<Vec<_>>().into_iter().rev().collect())
+        .unwrap_or_default();
+    let snap = ipc_call(socket, "ui_snapshot", json!({})).ok();
+
+    let report = json!({
+        "version": CURRENT_VERSION,
+        "os": std::env::consts::OS,
+        "arch": std::env::consts::ARCH,
+        "dependencies": {
+            "ffmpeg": ffmpeg,
+            "pw_cat": pw_cat,
+            "yt_dlp_optional": ytdlp,
+        },
+        "db_path": db_path.display().to_string(),
+        "db_exists": db_exists,
+        "socket_path": socket.display().to_string(),
+        "desktop_ipc_active": ipc_up,
+        "log_path": log_path.display().to_string(),
+        "log_exists": log_path.exists(),
+        "live_snapshot": snap,
+        "recent_log_lines": tail,
+    });
+    if as_json {
+        print_val(&report, true)?;
+    } else {
+        println!("Ainsuca Doctor v{} ({} {})", CURRENT_VERSION, std::env::consts::OS, std::env::consts::ARCH);
+        println!("  ffmpeg:   {}", report["dependencies"]["ffmpeg"].as_str().unwrap_or("FALTA (requerido para radio/streaming)"));
+        println!("  pw-cat:   {}", report["dependencies"]["pw_cat"].as_str().unwrap_or("FALTA (requerido para audio PipeWire)"));
+        println!("  yt-dlp:   {}", report["dependencies"]["yt_dlp_optional"].as_str().unwrap_or("no instalado (opcional)"));
+        println!("  SQLite:   {} ({})", db_path.display(), if db_exists { "OK" } else { "no creada aún" });
+        println!("  IPC:      {} ({})", socket.display(), if ipc_up { "ACTIVO" } else { "escritorio cerrado" });
+        println!("  Log:      {} ({})", log_path.display(), if log_path.exists() { "OK" } else { "vacío" });
+        if !tail.is_empty() {
+            println!("\nÚltimas líneas de log:");
+            for l in &tail {
+                println!("  {l}");
+            }
+        }
+    }
+    Ok(())
+}

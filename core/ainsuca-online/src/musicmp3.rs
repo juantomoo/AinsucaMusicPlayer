@@ -494,19 +494,26 @@ pub fn fetch_musicmp3_catalog_full(
 
         // 1. Página de artista completa (ej. Depeche Mode → 75 lanzamientos con secciones y años).
         let artists_url = format!("https://musicmp3.ru/search.html?text={enc}&all=artists");
-        if let Ok(ar_html) = get_text_with_referer(&artists_url, Some(MUSICMP3_REFERER))
-            && check_html_usable(&ar_html).is_ok()
-            && let Some((href, name)) = extract_artist_page_match(&ar_html, &q)
-        {
-            let page_url = format!("https://musicmp3.ru{href}");
-            if let Ok(page_html) = get_text_with_referer(&page_url, Some(MUSICMP3_REFERER))
-                && check_html_usable(&page_html).is_ok()
-            {
-                for it in parse_artist_discography_html(&page_html, &name, limit) {
-                    if seen.insert(it.id.clone()) {
-                        combined.push(it);
+        match get_text_with_referer(&artists_url, Some(MUSICMP3_REFERER)) {
+            Ok(ar_html) => {
+                if check_html_usable(&ar_html).is_ok()
+                    && let Some((href, name)) = extract_artist_page_match(&ar_html, &q)
+                {
+                    let page_url = format!("https://musicmp3.ru{href}");
+                    if let Ok(page_html) = get_text_with_referer(&page_url, Some(MUSICMP3_REFERER))
+                        && check_html_usable(&page_html).is_ok()
+                    {
+                        for it in parse_artist_discography_html(&page_html, &name, limit) {
+                            if seen.insert(it.id.clone()) {
+                                combined.push(it);
+                            }
+                        }
                     }
                 }
+            }
+            Err(e) => {
+                // Si el primer request falla por timeout/red, salimos rápido para no bloquear al usuario.
+                return Err(e);
             }
         }
 

@@ -46,7 +46,7 @@ pub use plugins::{
 pub use radio::{
     RADIO_CATEGORIES, RadioCategory, RadioStation, fetch_radio_browser, fetch_somafm_channels,
 };
-pub use resolver::resolve_streaming_audio;
+pub use resolver::{resolve_streaming_audio, resolve_streaming_audio_with_trace};
 pub use soundcloud::{resolve_soundcloud_stream, search_soundcloud_tracks};
 pub use streaming::{
     ArchiveCategory, AudiusGenre, StreamingItem, StreamingKind, StreamingSource,

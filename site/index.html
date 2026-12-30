@@ -1,0 +1,128 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Ainsuca — el canto del ave · Reproductor de música en Rust</title>
+  <meta name="description" content="Ainsuca es un reproductor multiplataforma de música local, streaming, radio en vivo y letras sincronizadas construido en Rust puro. Privacidad local estricta." />
+  <meta name="theme-color" content="#060605" />
+  <link rel="icon" type="image/svg+xml" href="./assets/brand/ainsuca-icon.svg" />
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <div class="halos" aria-hidden="true"></div>
+  <div class="wrap">
+    <nav class="nav" aria-label="Navegación">
+      <a class="nav-brand" href="./">
+        <img src="./assets/brand/ainsuca-icon.svg" alt="Ainsuca" />
+        <span>AINSUCA</span>
+      </a>
+      <div class="nav-links">
+        <a href="#funciones">Funciones</a>
+        <a href="#descargas">Descargas</a>
+        <a href="https://github.com/juantomoo/AinsucaMusicPlayer/blob/main/docs/ARCHITECTURE.md" target="_blank" rel="noopener">Docs</a>
+        <a href="https://github.com/juantomoo/AinsucaMusicPlayer" target="_blank" rel="noopener">Código</a>
+        <a href="https://juantomoo.github.io/" target="_blank" rel="noopener">juantomoo</a>
+        <a class="btn primary sm" href="./app/">Abrir PWA</a>
+      </div>
+    </nav>
+
+    <header class="hero">
+      <img class="hero-icon" src="./assets/brand/ainsuca-icon.svg" alt="Emblema de Ainsuca" />
+      <img class="hero-wordmark" src="./assets/brand/ainsuca-wordmark.svg" alt="Ainsuca Music Player" />
+      <div class="eyebrow">«el canto del ave» · muyscubum (lengua muisca)</div>
+      <p class="lead">
+        Reproductor multiplataforma de música local, streaming, radio en vivo y letras sincronizadas escrito en <strong>Rust puro</strong>. Sin escaneos globales de tu dispositivo, sin telemetría y con una estética editorial <em>Obsidian</em> unificada.
+      </p>
+      <div class="cta-row">
+        <a class="btn primary" href="./app/">Abrir reproductor web (PWA) →</a>
+        <a class="btn accent" href="#descargas">Descargar Linux / Android</a>
+        <a class="btn ghost" href="https://github.com/juantomoo/AinsucaMusicPlayer/releases/latest" target="_blank" rel="noopener">Última release</a>
+      </div>
+      <div class="meta-row">
+        v0.2.0-beta.4 · Rust 1.89+ · Español / English / Português · Licencia MITNC-1.1
+      </div>
+    </header>
+
+    <section class="section" id="funciones">
+      <h2>Diseñado para escuchar sin fricción</h2>
+      <p class="sub">Un solo núcleo de audio, indexación SQLite + FTS5 y streaming en Rust alimenta el escritorio Linux, el CLI/MCP, la APK Android y la PWA.</p>
+      <div class="grid">
+        <article class="card">
+          <span class="badge">Privacidad</span>
+          <h3>Solo tus carpetas</h3>
+          <p>En todas las plataformas Ainsuca indexa únicamente las carpetas explícitas que tú agregas (SAF en Android, IndexedDB en PWA, SQLite en Linux). Nunca escanea todo el dispositivo.</p>
+        </article>
+        <article class="card">
+          <span class="badge amber">Streaming</span>
+          <h3>Explorar + audio completo</h3>
+          <p>Explorar abre con tendencias, artistas, álbumes y playlists personalizadas según tu biblioteca local. Cada canción se resuelve completa vía MusicMP3 y fuentes abiertas, con cola de álbum automática y buffer de ~8 s.</p>
+        </article>
+        <article class="card">
+          <span class="badge">Audio</span>
+          <h3>EQ 10 bandas &amp; ReplayGain</h3>
+          <p>Decodificación local con Symphonia, streaming con buffer en hilo dedicado y reconexión automática, ecualizador Biquad, EBU R128, Moodbar cromática y controles MPRIS2 en KDE Plasma.</p>
+        </article>
+        <article class="card">
+          <span class="badge amber">Letras</span>
+          <h3>LRCLIB + edición offline</h3>
+          <p>Auto-scroll preciso, búsqueda alternativa, editor con marca de tiempo en vivo, ajuste de sincronización (±0.1s/±0.5s) y guardado local en SQLite.</p>
+        </article>
+        <article class="card">
+          <span class="badge">i18n &amp; UX</span>
+          <h3>Adaptable y multilingüe</h3>
+          <p>Español, inglés y portugués automáticos según el idioma del dispositivo, tooltips explicativos en cada control y barras verticales ampliadas para uso cómodo en móvil.</p>
+        </article>
+        <article class="card">
+          <span class="badge amber">Diagnóstico</span>
+          <h3>Debug claro y MCP</h3>
+          <p>Logs rotativos locales (<code>ainsuca.log</code>), comando <code>ainsuca doctor</code>, panel de diagnóstico con informe copiable/reportable y servidor MCP nativo para agentes de IA.</p>
+        </article>
+      </div>
+    </section>
+
+    <section class="section" id="descargas">
+      <h2>Elige tu plataforma</h2>
+      <p class="sub">Todas las descargas publicadas se generan desde GitHub Actions con firma propia y verificación SHA-256.</p>
+      <div class="dl-grid">
+        <article class="card dl-card">
+          <div>
+            <span class="badge">Navegador / Instalable</span>
+            <h3>PWA Web App</h3>
+            <p>Ejecútala al instante en cualquier dispositivo o instálala en tu pantalla de inicio. Carpetas locales, radio en vivo, streaming abierto y letras sincronizadas.</p>
+          </div>
+          <a class="btn primary" href="./app/">Abrir PWA (/app/) →</a>
+        </article>
+        <article class="card dl-card">
+          <div>
+            <span class="badge amber">Android 8.0+</span>
+            <h3>APK Firmada (sin Gradle)</h3>
+            <p>Audio nativo en segundo plano (<code>MediaStyle</code>), Explorar completo, MusicMP3, descargas hacia tu carpeta SAF y actualización remota integrada.</p>
+            <code>org.ainsuca.player</code>
+          </div>
+          <a class="btn accent" href="https://github.com/juantomoo/AinsucaMusicPlayer/releases/latest" target="_blank" rel="noopener">Descargar APK (Releases)</a>
+        </article>
+        <article class="card dl-card">
+          <div>
+            <span class="badge">Linux x86_64</span>
+            <h3>Escritorio + CLI + MCP</h3>
+            <p>Aplicación nativa en Iced 0.14 con integración MPRIS2 / KDE Plasma, TUI Ratatui, CLI JSON y <code>ainsuca doctor</code>.</p>
+            <code>./packaging/linux/install-local.sh</code>
+          </div>
+          <a class="btn ghost" href="https://github.com/juantomoo/AinsucaMusicPlayer/releases/latest" target="_blank" rel="noopener">Descargar Linux (.tar.gz)</a>
+        </article>
+      </div>
+    </section>
+
+    <footer class="footer">
+      <div>Ainsuca · Licencia <a href="https://github.com/juantomoo/AinsucaMusicPlayer/blob/main/LICENSE" target="_blank" rel="noopener">MIT + No Capture (MITNC-1.1)</a></div>
+      <div class="nav-links">
+        <a href="./app/">PWA</a>
+        <a href="https://github.com/juantomoo/AinsucaMusicPlayer" target="_blank" rel="noopener">GitHub</a>
+        <a href="https://github.com/juantomoo/AinsucaMusicPlayer/issues" target="_blank" rel="noopener">Reportar error</a>
+        <a href="https://juantomoo.github.io/" target="_blank" rel="noopener">Portafolio juantomoo</a>
+      </div>
+    </footer>
+  </div>
+</body>
+</html>

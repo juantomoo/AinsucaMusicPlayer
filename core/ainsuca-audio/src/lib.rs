@@ -14,5 +14,5 @@ pub use dsp::{
 pub use engine::{EngineCommand, EngineHandle, PlayItem, PlaybackSnapshot, PlaybackState};
 pub use error::{AudioError, Result};
 pub use sink::{AudioSink, NullSink, PipeWireCatSink};
-pub use stream::FfmpegStreamReader;
+pub use stream::{FfmpegStreamReader, StreamPoll};
 pub use visualizer::{SPECTRUM_BARS, SpectrumAnalyzer, VisualizerFrame, WAVE_POINTS};

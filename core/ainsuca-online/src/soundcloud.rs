@@ -131,19 +131,19 @@ pub fn search_soundcloud_tracks(query: &str, limit: usize) -> Result<Vec<Streami
             let title = t
                 .get("title")
                 .and_then(|x| x.as_str())
-                .unwrap_or("SoundCloud")
+                .unwrap_or("Comunidad")
                 .to_string();
             let artist = t
                 .get("user")
                 .and_then(|u| u.get("username"))
                 .and_then(|x| x.as_str())
-                .unwrap_or("SoundCloud")
+                .unwrap_or("Comunidad")
                 .to_string();
             let genre = t
                 .get("genre")
                 .and_then(|x| x.as_str())
                 .filter(|s| !s.is_empty())
-                .unwrap_or("SoundCloud")
+                .unwrap_or("Comunidad")
                 .to_string();
             let art = t
                 .get("artwork_url")
@@ -157,7 +157,7 @@ pub fn search_soundcloud_tracks(query: &str, limit: usize) -> Result<Vec<Streami
                 .filter(|u| is_http_url(u));
             out.push(StreamingItem {
                 id: format!("sc:{id}"),
-                source: "SoundCloud".into(),
+                source: "Comunidad".into(),
                 kind: StreamingKind::Track,
                 title,
                 artist,

@@ -14,7 +14,7 @@ use agent_cli::{
     handle_discover, handle_folders, handle_info, handle_lyrics, handle_playlist, handle_queue,
     handle_radio, handle_stream, ipc_call, parse_seek_arg, parse_toggle_arg, print_val,
 };
-use devtools_cli::{UiCmd, handle_ui, run_mcp_server};
+use devtools_cli::{UiCmd, handle_doctor, handle_ui, run_mcp_server};
 use extra_cli::{
     CatalogCmd, PluginsCmd, TasteCmd, UpdateCmd, YtCmd, handle_catalog, handle_enrich,
     handle_plugins, handle_react, handle_resolve, handle_taste, handle_update, handle_yt,
@@ -254,7 +254,7 @@ enum Commands {
         #[command(subcommand)]
         sub: TasteCmd,
     },
-    /// Catálogo universal estilo Spotify/Deezer (charts, artistas, álbumes, playlists).
+    /// Catálogo global (tendencias, artistas, álbumes, playlists).
     Catalog {
         #[command(subcommand)]
         sub: CatalogCmd,
@@ -264,12 +264,12 @@ enum Commands {
         #[command(subcommand)]
         sub: PluginsCmd,
     },
-    /// Búsqueda/playlists/streams de YouTube Music (requiere plugin `yt-dlp`).
+    /// Búsqueda/playlists/streams externos (requiere plugin opcional `yt-dlp`).
     Yt {
         #[command(subcommand)]
         sub: YtCmd,
     },
-    /// Resuelve el mejor stream real para una canción (MusicMP3 → SoundCloud → Audius → yt-dlp).
+    /// Resuelve el mejor stream real para una canción (MusicMP3 principal y fuentes abiertas).
     Resolve {
         artist: String,
         title: String,
@@ -281,7 +281,7 @@ enum Commands {
         #[command(subcommand)]
         sub: UpdateCmd,
     },
-    /// Enriquece metadatos y portada de un archivo local vía MusicBrainz + CAA + iTunes.
+    /// Enriquece metadatos y portada de un archivo local vía MusicBrainz + CAA.
     Enrich {
         target: String,
         #[arg(long)]
@@ -292,6 +292,8 @@ enum Commands {
         #[command(subcommand)]
         sub: UiCmd,
     },
+    /// Diagnóstico completo del entorno en PC (audio, ffmpeg, pw-cat, DB, socket IPC, logs).
+    Doctor,
     /// Inicia el servidor MCP stdio (JSON-RPC 2.0) para controlar y depurar la GUI de Ainsuca desde agentes de IA.
     Mcp,
 }
@@ -969,6 +971,7 @@ fn main() -> Result<()> {
         Commands::Update { sub } => handle_update(sub, as_json)?,
         Commands::Enrich { target, overwrite } => handle_enrich(&db_path, &target, overwrite, as_json)?,
         Commands::Ui { sub } => handle_ui(&socket, sub, as_json)?,
+        Commands::Doctor => handle_doctor(&db_path, &socket, as_json)?,
         Commands::Mcp => run_mcp_server(&socket)?,
     }
 

@@ -49,7 +49,7 @@ pub enum TasteCmd {
 
 #[derive(Subcommand)]
 pub enum CatalogCmd {
-    /// Charts globales de Deezer (artistas, álbumes, canciones y playlists).
+    /// Tendencias globales (artistas, álbumes, canciones y playlists).
     Charts {
         #[arg(long, default_value_t = 12)]
         limit: usize,
@@ -62,9 +62,9 @@ pub enum CatalogCmd {
     },
     /// Perfil completo de artista (top canciones, discografía y relacionados).
     Artist { id: u64 },
-    /// Lista completa de canciones de un álbum de Deezer.
+    /// Lista completa de canciones de un álbum del catálogo global.
     Album { id: u64 },
-    /// Abre una playlist pública de Deezer por ID o URL.
+    /// Abre una playlist pública del catálogo global por ID o URL.
     Playlist { id_or_url: String },
 }
 
@@ -84,7 +84,7 @@ pub enum PluginsCmd {
 
 #[derive(Subcommand)]
 pub enum YtCmd {
-    /// Busca canciones en YouTube Music vía InnerTube (sin Python).
+    /// Busca canciones mediante extractor externo opcional.
     Search {
         query: String,
         #[arg(long, default_value_t = 15)]
@@ -366,7 +366,7 @@ pub fn handle_catalog(sub: CatalogCmd, as_json: bool) -> Result<()> {
         }
         CatalogCmd::Playlist { id_or_url } => {
             let id = parse_deezer_playlist_id(&id_or_url)
-                .context("ID o URL de playlist Deezer inválido")?;
+                .context("ID o URL de playlist de catálogo inválido")?;
             let detail = fetch_deezer_playlist(id)?;
             if as_json {
                 println!("{}", serde_json::to_string_pretty(&detail)?);

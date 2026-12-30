@@ -563,6 +563,23 @@ public class MainActivity extends Activity {
                     return true;
                 });
 
+                mp.setOnInfoListener((player, what, extra) -> {
+                    if (player != mediaPlayer) return false;
+                    if (what == MediaPlayer.MEDIA_INFO_BUFFERING_START) {
+                        emitNativeState("buffering", "Cargando buffer de streaming…");
+                    } else if (what == MediaPlayer.MEDIA_INFO_BUFFERING_END) {
+                        emitNativeState("playing", null);
+                    }
+                    return false;
+                });
+
+                mp.setOnBufferingUpdateListener((player, percent) -> {
+                    if (player != mediaPlayer || percent >= 98) return;
+                    if (!isPrepared) {
+                        emitNativeState("buffering", "Buffer " + percent + "%…");
+                    }
+                });
+
                 if (currentSrc.startsWith("content://")) {
                     Uri contentUri = Uri.parse(currentSrc);
                     try (ParcelFileDescriptor pfd = getContentResolver().openFileDescriptor(contentUri, "r")) {
@@ -1158,7 +1175,7 @@ public class MainActivity extends Activity {
                 }
             } catch (Exception ignored) { }
         }
-        throw new Exception("No se pudo obtener client_id público de SoundCloud");
+        throw new Exception("No se pudo obtener client_id público de la fuente comunitaria");
     }
 
     private void emitJsJson(String fn, int reqId, String payloadJson, String err) {
@@ -1577,13 +1594,14 @@ public class MainActivity extends Activity {
                             if (!art.isEmpty()) art = art.replace("-large.", "-t500x500.");
                             JSONObject it = new JSONObject();
                             it.put("id", "sc:" + t.optLong("id"));
-                            it.put("source", "SoundCloud");
+                            it.put("source", "Comunidad");
                             it.put("kind", "track");
-                            it.put("title", t.optString("title", "SoundCloud"));
-                            it.put("artist", user == null ? "SoundCloud" : user.optString("username", "SoundCloud"));
-                            it.put("album", t.optString("genre", "SoundCloud"));
+                            it.put("title", t.optString("title", "Audio"));
+                            it.put("artist", user == null ? "Comunidad" : user.optString("username", "Comunidad"));
+                            it.put("album", t.optString("genre", "Comunidad"));
                             it.put("art", art);
                             it.put("scTranscoding", best);
+                            it.put("isPreview", best.contains("/preview/") || t.optDouble("duration", 0.0) <= 35000.0);
                             it.put("url", "sc://" + t.optLong("id"));
                             it.put("duration", t.optDouble("duration", 0.0) / 1000.0);
                             it.put("isLive", false);
@@ -1607,11 +1625,11 @@ public class MainActivity extends Activity {
                     String raw = httpGetText(transcodingUrl + sep + "client_id=" + URLEncoder.encode(cid, "UTF-8"),
                             "https://soundcloud.com/", BROWSER_UA);
                     String resolved = new JSONObject(raw).optString("url", "");
-                    if (resolved.isEmpty()) throw new Exception("Stream de SoundCloud vacío");
+                    if (resolved.isEmpty()) throw new Exception("Stream comunitario vacío");
                     startNativePlayback(resolved, title, artist, album, false, 0.0, "https://soundcloud.com/", BROWSER_UA);
                 } catch (Exception e) {
                     Log.e(TAG, "SoundCloud play error: " + e.getMessage());
-                    emitNativeState("error", "SoundCloud: " + e.getMessage());
+                    emitNativeState("error", "Audio comunitario: " + e.getMessage());
                 }
             }, "ainsuca-sc-play").start();
         }
@@ -1623,7 +1641,7 @@ public class MainActivity extends Activity {
                     String pq = pathAndQuery == null ? "" : pathAndQuery.trim();
                     if (!pq.startsWith("/")) pq = "/" + pq;
                     if (pq.contains("://") || pq.contains("\r") || pq.contains("\n")) {
-                        throw new Exception("Ruta Deezer inválida");
+                        throw new Exception("Ruta de catálogo inválida");
                     }
                     String raw = httpGetText("https://api.deezer.com" + pq, "https://www.deezer.com/", BROWSER_UA);
                     emitJsJson("onAinsucaNativeCatalog", reqId, raw, null);
@@ -1650,7 +1668,7 @@ public class MainActivity extends Activity {
             try {
                 return getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
             } catch (Exception e) {
-                return "0.2.0-beta.3";
+                return "0.2.0-beta.4";
             }
         }
 

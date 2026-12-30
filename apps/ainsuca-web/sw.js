@@ -1,4 +1,4 @@
-const CACHE_NAME = "ainsuca-pwa-v14";
+const CACHE_NAME = "ainsuca-pwa-v15";
 const SHELL = [
   "./",
   "./index.html",

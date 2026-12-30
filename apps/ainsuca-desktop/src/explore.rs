@@ -499,7 +499,7 @@ impl AinsucaApp {
                             18.0,
                         ),
                         column![
-                            text("ARTISTA · DEEZER")
+                            text("ARTISTA · CATÁLOGO GLOBAL")
                                 .size(10)
                                 .color(theme::accent_light()),
                             text(&art.artist.name)
@@ -549,7 +549,10 @@ impl AinsucaApp {
                         .padding([8, 10])
                         .width(Length::Fill)
                         .style(theme::row_button_style(false))
-                        .on_press(Message::PlayCatalogTrack(t.clone())),
+                        .on_press(Message::PlayCatalogTrackInList {
+                            tracks: art.top_tracks.clone(),
+                            index: i,
+                        }),
                         button(icon(Icon::Download, 14.0, theme::TEXT_SECONDARY))
                             .padding(7)
                             .style(theme::ghost_icon_button_style)
@@ -671,7 +674,7 @@ impl AinsucaApp {
                             14.0
                         ),
                         column![
-                            text("ÁLBUM · DEEZER")
+                            text("ÁLBUM · CATÁLOGO GLOBAL")
                                 .size(10)
                                 .color(theme::ACCENT_EMERALD),
                             text(&alb.title)
@@ -712,7 +715,10 @@ impl AinsucaApp {
                         .padding([8, 10])
                         .width(Length::Fill)
                         .style(theme::row_button_style(false))
-                        .on_press(Message::PlayCatalogTrack(t.clone())),
+                        .on_press(Message::PlayCatalogTrackInList {
+                            tracks: tracks.clone(),
+                            index: i,
+                        }),
                         button(icon(Icon::Download, 14.0, theme::TEXT_SECONDARY))
                             .padding(7)
                             .style(theme::ghost_icon_button_style)
@@ -762,7 +768,7 @@ impl AinsucaApp {
             out = out.push(
                 container(
                     column![
-                        text("PLAYLIST PÚBLICA · DEEZER")
+                        text("PLAYLIST PÚBLICA · CATÁLOGO GLOBAL")
                             .size(10)
                             .color(theme::accent_light()),
                         text(&pl.playlist.title)
@@ -800,7 +806,10 @@ impl AinsucaApp {
                         .padding([8, 10])
                         .width(Length::Fill)
                         .style(theme::row_button_style(false))
-                        .on_press(Message::PlayCatalogTrack(t.clone())),
+                        .on_press(Message::PlayCatalogTrackInList {
+                            tracks: pl.tracks.clone(),
+                            index: i,
+                        }),
                         button(icon(Icon::Download, 14.0, theme::TEXT_SECONDARY))
                             .padding(7)
                             .style(theme::ghost_icon_button_style)
@@ -943,7 +952,7 @@ impl AinsucaApp {
 
         if !data.tracks.is_empty() {
             out = out.push(
-                text("Canciones (se resuelven automáticamente vía Local / MusicMP3 / SoundCloud / Audius / yt-dlp)")
+                text("Canciones (se resuelven completas vía biblioteca local / MusicMP3 / fuentes abiertas)")
                     .size(theme::fs(13.5))
                     .color(theme::TEXT_PRIMARY),
             );
@@ -964,7 +973,10 @@ impl AinsucaApp {
                         .padding([8, 10])
                         .width(Length::Fill)
                         .style(theme::row_button_style(false))
-                        .on_press(Message::PlayCatalogTrack(t.clone())),
+                        .on_press(Message::PlayCatalogTrackInList {
+                            tracks: data.tracks.clone(),
+                            index: i,
+                        }),
                         button(icon(Icon::Download, 14.0, theme::TEXT_SECONDARY))
                             .padding(7)
                             .style(theme::ghost_icon_button_style)
@@ -977,6 +989,118 @@ impl AinsucaApp {
         }
 
         out.into()
+    }
+
+    /// Tarjeta de diagnóstico, logs persistentes y reporte de errores en PC.
+    pub(crate) fn view_debug_settings_card(&self) -> Element<'_, Message> {
+        let log_path = crate::logger::log_file_path();
+        let recent_lines: Vec<String> = self
+            .devtools
+            .events
+            .iter()
+            .rev()
+            .take(8)
+            .map(|e| format!("[{}] {}", e.level, truncate(&e.message, 92)))
+            .collect();
+        let log_preview = if recent_lines.is_empty() {
+            "Sin eventos recientes todavía.".to_string()
+        } else {
+            recent_lines.join("\n")
+        };
+        let ffmpeg_ok = ainsuca_online::find_binary("ffmpeg").is_some();
+        let pw_ok = ainsuca_online::find_binary("pw-cat").is_some();
+        let status_summary = format!(
+            "ffmpeg: {} · pw-cat: {} · buffer: {} ms · estado: {}{}",
+            if ffmpeg_ok { "OK" } else { "FALTA" },
+            if pw_ok { "OK" } else { "FALTA" },
+            self.snap.buffer_ms,
+            if self.snap.buffering {
+                "buffering"
+            } else {
+                match self.snap.state {
+                    ainsuca_audio::PlaybackState::Playing => "reproduciendo",
+                    ainsuca_audio::PlaybackState::Paused => "pausa",
+                    ainsuca_audio::PlaybackState::Stopped => "detenido",
+                }
+            },
+            self.snap
+                .last_error
+                .as_deref()
+                .map(|e| format!(" · ERROR: {}", truncate(e, 72)))
+                .unwrap_or_default()
+        );
+
+        let actions = row![
+            crate::widgets::tip(
+                button(text(crate::i18n::t("settings.debug_copy")).size(theme::fs(11.5)))
+                    .padding([6, 12])
+                    .style(theme::toggle_pill_style(false))
+                    .on_press(Message::CopyDebugReport),
+                crate::i18n::t("tip.debug_copy"),
+                iced::widget::tooltip::Position::Top,
+            ),
+            crate::widgets::tip(
+                button(text(crate::i18n::t("settings.debug_open")).size(theme::fs(11.5)))
+                    .padding([6, 12])
+                    .style(theme::toggle_pill_style(false))
+                    .on_press(Message::OpenLogFile),
+                crate::i18n::t("tip.debug_open"),
+                iced::widget::tooltip::Position::Top,
+            ),
+            crate::widgets::tip(
+                button(
+                    text(crate::i18n::t("settings.debug_report"))
+                        .size(theme::fs(11.5))
+                        .color(theme::INK_ON_LIGHT),
+                )
+                .padding([6, 12])
+                .style(theme::hero_cta_button_style)
+                .on_press(Message::ReportIssue),
+                crate::i18n::t("tip.debug_report"),
+                iced::widget::tooltip::Position::Top,
+            ),
+            crate::widgets::tip(
+                button(text(crate::i18n::t("settings.debug_clear")).size(theme::fs(11.5)))
+                    .padding([6, 12])
+                    .style(theme::toggle_pill_style(false))
+                    .on_press(Message::ClearDebugLogs),
+                crate::i18n::t("tip.debug_clear"),
+                iced::widget::tooltip::Position::Top,
+            ),
+        ]
+        .spacing(8);
+
+        container(
+            column![
+                text(crate::i18n::t("settings.debug_title"))
+                    .size(theme::fs(15.0))
+                    .color(theme::TEXT_PRIMARY),
+                text(status_summary)
+                    .size(theme::fs(11.5))
+                    .color(if self.snap.last_error.is_some() || !ffmpeg_ok || !pw_ok {
+                        theme::ACCENT_CORAL
+                    } else {
+                        theme::ACCENT_EMERALD
+                    }),
+                text(format!("Log: {}", log_path.display()))
+                    .size(theme::fs(10.5))
+                    .color(theme::TEXT_MUTED),
+                container(
+                    text(log_preview)
+                        .size(theme::fs(10.5))
+                        .color(theme::TEXT_SECONDARY),
+                )
+                .padding(10)
+                .width(Length::Fill)
+                .style(theme::info_drawer_style),
+                actions,
+            ]
+            .spacing(8),
+        )
+        .padding(16)
+        .width(Length::Fill)
+        .style(theme::bento_card_style)
+        .into()
     }
 
     /// Tarjeta de actualización remota (GitHub Releases con verificación SHA-256).

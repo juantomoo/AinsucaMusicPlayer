@@ -185,7 +185,7 @@ fn parse_playlist(v: &Value) -> Option<CatalogPlaylist> {
         .or_else(|| v.get("creator"))
         .and_then(|u| u.get("name"))
         .and_then(|x| x.as_str())
-        .unwrap_or("Deezer")
+        .unwrap_or("Catálogo global")
         .to_string();
     Some(CatalogPlaylist {
         id,

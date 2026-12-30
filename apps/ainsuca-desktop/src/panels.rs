@@ -1129,7 +1129,7 @@ impl AinsucaApp {
                     crate::PendingCatalogDownload::Track(t) => (
                         "Descargar canción (Explorar)".to_string(),
                         format!("{} — {}", t.artist, t.title),
-                        "Se resolverá automáticamente vía MusicMP3 / SoundCloud / Audius / yt-dlp.".to_string(),
+                        "Se resolverá automáticamente vía MusicMP3 y fuentes abiertas.".to_string(),
                         if t.album.trim().is_empty() {
                             "Singles".to_string()
                         } else {

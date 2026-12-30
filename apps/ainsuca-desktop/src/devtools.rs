@@ -13,8 +13,6 @@ use crate::settings::{AccentPreset, CardStyle, CornerRadius, ThemePreset};
 use crate::ui_types::QueueTab;
 use crate::{AinsucaApp, Message, Page, StageMode};
 
-const MAX_DEV_EVENTS: usize = 120;
-
 #[derive(Debug, Clone)]
 pub struct DevEvent {
     pub ts_ms: u64,
@@ -30,18 +28,24 @@ pub struct DevToolsState {
 
 impl DevToolsState {
     pub fn record(&mut self, level: &'static str, message: impl Into<String>) {
+        self.record_cat(level, "ui", message);
+    }
+
+    pub fn record_cat(&mut self, level: &'static str, category: &'static str, message: impl Into<String>) {
+        let msg = message.into();
         let ts_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
-        if self.events.len() >= MAX_DEV_EVENTS {
+        if self.events.len() >= 250 {
             self.events.pop_front();
         }
         self.events.push_back(DevEvent {
             ts_ms,
             level,
-            message: message.into(),
+            message: format!("[{category}] {msg}"),
         });
+        crate::logger::append_log(level, category, &msg);
     }
 
     pub fn events_json(&self) -> Value {
@@ -151,6 +155,11 @@ impl AinsucaApp {
             },
             "playback": {
                 "state": playback_state,
+                "buffering": self.snap.buffering,
+                "buffer_ms": self.snap.buffer_ms,
+                "resolving": self.stream_resolving,
+                "stream_queue_len": self.stream_queue.len(),
+                "stream_queue_idx": self.stream_queue_idx,
                 "position_ms": self.snap.position_ms,
                 "duration_ms": self.snap.duration_ms,
                 "volume": self.volume,
