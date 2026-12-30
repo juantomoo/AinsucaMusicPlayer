@@ -1,4 +1,4 @@
-const CACHE_NAME = "ainsuca-pwa-v12";
+const CACHE_NAME = "ainsuca-pwa-v13";
 const SHELL = [
   "./",
   "./index.html",
@@ -7,8 +7,14 @@ const SHELL = [
   "./taste.js",
   "./manifest.json",
   "./icons/ainsuca.svg",
+  "./icons/ainsuca-mark.svg",
+  "./icons/ainsuca-wordmark.svg",
+  "./icons/favicon-32.png",
+  "./icons/icon-180.png",
   "./icons/icon-192.png",
   "./icons/icon-512.png",
+  "./icons/icon-maskable-192.png",
+  "./icons/icon-maskable-512.png",
 ];
 
 self.addEventListener("install", (event) => {

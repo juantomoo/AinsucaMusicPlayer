@@ -4,7 +4,7 @@
 
 Reproductor abierto de música local, radio en vivo y streaming **100% Rust puro**, con aplicación de escritorio nativa (**`ainsuca-desktop`**), CLI/TUI completo para humanos, scripts y **agentes de IA** (**`ainsuca`**), **PWA instalable** (**`apps/ainsuca-web/`**) y **APK Android** (**`packaging/android/`**).
 
-- **Versión:** `v0.2.0-beta.1`
+- **Versión:** `v0.2.0-beta.2`
 - **Licencia:** MIT ([LICENSE](LICENSE)) — sin dependencias GPL obligatorias (`Symphonia` MPL-2.0, `Lofty`/`ebur128`/`rusqlite`/`zbus` MIT/Apache-2.0). `Cargo.lock` versionado.
 - **PWA en línea:** https://juantomoo.github.io/AinsucaMusicPlayer/
 - **Privacidad local estricta:** en **todos** los reproductores (Escritorio, CLI, PWA y Android APK), Ainsuca **nunca escanea todo el dispositivo** buscando audio. Solo indexa y reproduce las **carpetas explícitas** que tú agregues (puedes añadir varias o quitar cualquiera sin borrar archivos).
@@ -86,7 +86,7 @@ ainsuca --json open lyrics
   - Compilar APK firmado:
     ```bash
     python3 scripts/build-android-apk.py
-    adb install -r dist/Ainsuca-android-v0.2.0-beta.1.apk
+    adb install -r dist/Ainsuca-android-v0.2.0-beta.2.apk
     ```
 
 ---
@@ -130,6 +130,6 @@ cargo build --release --workspace --locked
 Publicar una nueva versión en GitHub Releases:
 
 ```bash
-git tag v0.2.0-beta.1
-git push origin v0.2.0-beta.1
+git tag v0.2.0-beta.2
+git push origin v0.2.0-beta.2
 ```

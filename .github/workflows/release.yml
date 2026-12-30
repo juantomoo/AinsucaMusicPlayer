@@ -40,6 +40,7 @@ jobs:
           cp target/release/ainsuca-desktop "$PKG/"
           cp packaging/linux/ainsuca.desktop "$PKG/packaging/linux/"
           cp packaging/linux/ainsuca.svg "$PKG/packaging/linux/"
+          cp -r packaging/linux/icons "$PKG/packaging/linux/"
           cp packaging/linux/install-local.sh "$PKG/packaging/linux/"
           cp README.md LICENSE CHANGELOG.md "$PKG/"
           tar -czf "${PKG}.tar.gz" "$PKG"

@@ -2,6 +2,17 @@
 
 Todos los cambios relevantes de **Ainsuca** se documentan en este archivo.
 
+## [0.2.0-beta.2] — 2026-12-30
+
+### Cambiado / Añadido
+- **Identidad visual oficial (SVG vectorial + multi-formato + splash screens):**
+  - Nuevo emblema oficial de **Ainsuca** (cresta y pico de loro) y logotipo tipográfico **`AINSUCA / MUSIC PLAYER`** vectorizados con exactitud a partir del diseño original en `assets/brand/` (`ainsuca-mark.svg`, `ainsuca-icon.svg`, `ainsuca-round.svg`, `ainsuca-maskable.svg`, `ainsuca-monochrome.svg`, `ainsuca-wordmark.svg`, `ainsuca-splash-desktop.svg`, `ainsuca-splash-mobile.svg` y PNGs maestros).
+  - **Respeto estricto a la paleta dinámica de la app:** el fondo oscuro usa `bg_base`/`--bg`, el plumaje y `MUSIC PLAYER` usan `accent`/`--accent`, y el pico/ojo/marco/`AINSUCA` usan `TEXT_PRIMARY`/`--text` (`#F7F4EF`).
+  - **Desktop (`ainsuca-desktop`):** `widgets.rs` renderiza el SVG vectorial exacto cacheado y añade un splash screen al iniciar (se cierra automáticamente o con clic).
+  - **Linux:** `packaging/linux/ainsuca.svg` + PNGs `hicolor/{64,128,256,512}x{size}/apps/ainsuca.png` instalados por `install-local.sh` y empaquetados en `release.yml`.
+  - **PWA (`ainsuca-pwa-v13`):** logo inline y splash screen `#splash-screen` dinámicos, `favicon-32.png`, `icon-180.png`, iconos `maskable` (`192`/`512`) y `apple-touch-startup-image` (`1080×2400`, `1170×2532`, `1920×1080`).
+  - **Android APK (`versionCode=4`):** iconos adaptativos vectoriales (`mipmap-anydpi-v26` + `monochrome`), `android:roundIcon`, mipmaps `mdpi`→`xxxhdpi`, icono de notificación monocromático `ic_stat_ainsuca.xml`, splash screen pre-Android 12 (`splash_background.xml`) y Android 12+ (`values-v31/styles.xml`).
+
 ## [0.2.0-beta.1] — 2026-12-30
 
 ### Añadido / Mejorado

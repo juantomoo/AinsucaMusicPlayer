@@ -164,8 +164,27 @@ pub fn current() -> ThemeState {
     state_lock().read().map(|g| *g).unwrap_or_default()
 }
 
+pub fn bg_base() -> Color {
+    current().bg_base
+}
+
 pub fn accent() -> Color {
     current().accent
+}
+
+pub fn color_to_hex(c: Color) -> String {
+    let r = (c.r.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let g = (c.g.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let b = (c.b.clamp(0.0, 1.0) * 255.0).round() as u8;
+    format!("#{r:02X}{g:02X}{b:02X}")
+}
+
+pub fn splash_overlay_style(_theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(bg_base())),
+        border: Border::default(),
+        ..Default::default()
+    }
 }
 
 pub fn accent_light() -> Color {

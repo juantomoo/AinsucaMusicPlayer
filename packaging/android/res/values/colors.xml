@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="ainsuca_bg">#060605</color>
+    <color name="ic_launcher_background">#060605</color>
+    <color name="ainsuca_accent">#F59E0B</color>
+    <color name="ainsuca_neutral">#F7F4EF</color>
+</resources>

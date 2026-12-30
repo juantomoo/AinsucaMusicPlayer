@@ -2601,7 +2601,7 @@ function renderSettings() {
     <div class="settings-card">
       <div class="settings-label">Actualización remota</div>
       <div class="subtitle" style="margin-bottom:8px">
-        Versión actual: v${esc((hasAndroidBridge() && typeof window.AinsucaAndroid.getAppVersion === "function") ? window.AinsucaAndroid.getAppVersion() : "0.2.0-beta.1")}${state.updateStatus ? " · " + esc(state.updateStatus) : ""}
+        Versión actual: v${esc((hasAndroidBridge() && typeof window.AinsucaAndroid.getAppVersion === "function") ? window.AinsucaAndroid.getAppVersion() : "0.2.0-beta.2")}${state.updateStatus ? " · " + esc(state.updateStatus) : ""}
       </div>
       <div class="pills">
         <button class="pill-btn tonal" id="btn-check-update">${state.updateChecking ? "Buscando…" : "Buscar actualización"}</button>
@@ -2612,7 +2612,7 @@ function renderSettings() {
       </div>
     </div>
     <div class="settings-card">
-      <strong>Ainsuca v0.2.0-beta.1</strong>
+      <strong>Ainsuca v0.2.0-beta.2</strong>
       <span class="subtitle">Licencia MIT · Diseño unificado Obsidian Glass para Linux, Android APK y PWA.</span>
     </div>
   `;
@@ -2924,3 +2924,6 @@ if ("serviceWorker" in navigator && (location.protocol === "https:" || location.
 restoreSession();
 renderLocal();
 refreshLocalFoldersAndTracks();
+setTimeout(() => {
+  document.getElementById("splash-screen")?.classList.add("hide");
+}, 520);

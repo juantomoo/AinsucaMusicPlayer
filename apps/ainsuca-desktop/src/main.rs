@@ -68,7 +68,8 @@ use ui_types::{
     TrackFilter, TrackSort, sanitize_filename,
 };
 use widgets::{
-    AinsucaLogo, AudioVisualizer, MoodbarSeekBar, ObsidianBackdrop, PlaceholderCover,
+    AudioVisualizer, MoodbarSeekBar, ObsidianBackdrop, PlaceholderCover, ainsuca_logo_svg,
+    ainsuca_mark_svg, ainsuca_wordmark_svg,
 };
 
 const EQ_LABELS: [&str; EQ_BAND_COUNT] = [
@@ -467,6 +468,7 @@ enum Message {
     },
     CheckForUpdates,
     InstallUpdate,
+    DismissSplash,
     ScreenshotCaptured(window::Screenshot),
     KeyPressed(keyboard::Key, keyboard::Modifiers),
 }
@@ -662,6 +664,7 @@ struct AinsucaApp {
     update_installing: bool,
     update_info: Option<UpdateInfo>,
     update_status_msg: String,
+    splash_ticks: u16,
     devtools: devtools::DevToolsState,
 }
 
@@ -1020,6 +1023,7 @@ impl AinsucaApp {
             update_installing: false,
             update_info: None,
             update_status_msg: String::new(),
+            splash_ticks: 18,
             devtools: devtools::DevToolsState::default(),
             toast: "Listo para reproducir".into(),
         };
@@ -3276,6 +3280,9 @@ impl AinsucaApp {
                 if self.toast_ticks > 0 {
                     self.toast_ticks -= 1;
                 }
+                if self.splash_ticks > 0 {
+                    self.splash_ticks -= 1;
+                }
                 if self.settings_dirty_ticks > 0 {
                     self.settings_dirty_ticks -= 1;
                     if self.settings_dirty_ticks == 0 {
@@ -4876,6 +4883,9 @@ impl AinsucaApp {
                     });
                 }
             }
+            Message::DismissSplash => {
+                self.splash_ticks = 0;
+            }
             Message::ScreenshotCaptured(ss) => {
                 let pending = std::mem::take(&mut self.devtools.pending_screenshots);
                 for (path_str, reply) in pending {
@@ -4963,6 +4973,7 @@ impl AinsucaApp {
             || self.rich_info_loading
             || self.discovery_loading
             || self.toast_ticks > 0
+            || self.splash_ticks > 0
             || self.settings_dirty_ticks > 0
             || self.search_dirty_ticks > 0
             || self.ignore_scroll_ticks > 0;
@@ -5854,6 +5865,31 @@ impl AinsucaApp {
         if let Some(modal) = self.view_playlist_picker_modal() {
             layers = layers.push(modal);
         }
+        if self.splash_ticks > 0 {
+            let mark_sz = if is_mobile { 128.0 } else { 172.0 };
+            let wm_w = if is_mobile { 210.0 } else { 290.0 };
+            let splash = button(
+                container(
+                    column![
+                        ainsuca_mark_svg(mark_sz),
+                        ainsuca_wordmark_svg(wm_w),
+                    ]
+                    .spacing(16)
+                    .align_x(Alignment::Center),
+                )
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .center_x(Length::Fill)
+                .center_y(Length::Fill)
+                .style(theme::splash_overlay_style),
+            )
+            .padding(0)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .style(theme::ghost_icon_button_style)
+            .on_press(Message::DismissSplash);
+            layers = layers.push(splash);
+        }
         layers.width(Length::Fill).height(Length::Fill).into()
     }
 
@@ -5886,7 +5922,7 @@ impl AinsucaApp {
 
         container(
             column![
-                canvas(AinsucaLogo).width(42).height(42),
+                ainsuca_logo_svg(42.0),
                 space::vertical().height(4),
                 dock_btn(Icon::Home, "Inicio", Page::Home),
                 dock_btn(Icon::Albums, "Álbumes", Page::Albums),
@@ -5940,7 +5976,7 @@ impl AinsucaApp {
         container(
             scrollable(
                 row![
-                    canvas(AinsucaLogo).width(26).height(26),
+                    ainsuca_logo_svg(26.0),
                     nav(Icon::Home, "Inicio", Page::Home),
                     nav(Icon::Albums, "Álbumes", Page::Albums),
                     nav(Icon::Tracks, "Canciones", Page::Tracks),

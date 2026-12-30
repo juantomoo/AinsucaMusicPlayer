@@ -142,10 +142,9 @@ def read_version() -> str:
 
 
 def prepare_icons():
-    res_mipmap = ANDROID_DIR / "res" / "mipmap-xxxhdpi"
-    res_mipmap.mkdir(parents=True, exist_ok=True)
-    icon_src = WEB_DIR / "icons" / "icon-192.png"
-    shutil.copy2(icon_src, res_mipmap / "ic_launcher.png")
+    # Los mipmaps (mdpi..xxxhdpi), iconos adaptativos vectoriales y splash screens
+    # se generan y versionan en packaging/android/res/ desde assets/brand/.
+    return
 
 
 def write_sha256(file_path: pathlib.Path) -> pathlib.Path:

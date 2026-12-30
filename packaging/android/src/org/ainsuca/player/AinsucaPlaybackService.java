@@ -221,7 +221,7 @@ public class AinsucaPlaybackService extends Service {
         b.setContentTitle(displayTitle)
                 .setContentText(displaySub)
                 .setSubText(album == null || album.trim().isEmpty() ? null : album)
-                .setSmallIcon(android.R.drawable.ic_media_play)
+                .setSmallIcon(R.drawable.ic_stat_ainsuca)
                 .setContentIntent(contentIntent)
                 .setOngoing(playing)
                 .setOnlyAlertOnce(true)

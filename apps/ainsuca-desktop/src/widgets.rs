@@ -1,124 +1,70 @@
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+
 use ainsuca_audio::{SPECTRUM_BARS, VisualizerFrame, WAVE_POINTS};
 use ainsuca_library::Moodbar;
 use iced::mouse;
 use iced::widget::canvas::{self, Frame, Geometry, Path, Program, Stroke};
-use iced::{Color, Point, Rectangle, Renderer, Size, Theme, Vector};
+use iced::widget::svg::{self, Svg};
+use iced::{Color, ContentFit, Length, Point, Rectangle, Renderer, Size, Theme, Vector};
 
 use crate::theme;
 
-/// Emblema geométrico de Ainsuca ("el canto del ave" en lengua muisca):
-/// silueta de loro cuyo plumaje y aro responden al color de acento elegido por el usuario.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct AinsucaLogo;
+const BRAND_ICON_SVG: &str = include_str!("../../../assets/brand/ainsuca-icon.svg");
+const BRAND_MARK_SVG: &str = include_str!("../../../assets/brand/ainsuca-mark.svg");
+const BRAND_WORDMARK_SVG: &str = include_str!("../../../assets/brand/ainsuca-wordmark.svg");
 
-impl<Message> Program<Message> for AinsucaLogo {
-    type State = ();
-
-    fn draw(
-        &self,
-        _state: &(),
-        renderer: &Renderer,
-        _theme: &Theme,
-        bounds: Rectangle,
-        _cursor: mouse::Cursor,
-    ) -> Vec<Geometry> {
-        let mut frame = Frame::new(renderer, bounds.size());
-        let w = bounds.width;
-        let h = bounds.height;
-        let accent = theme::accent();
-        let accent_hi = theme::accent_light();
-        let accent_deep = Color {
-            r: accent.r * 0.62,
-            g: accent.g * 0.62,
-            b: accent.b * 0.62,
-            a: 1.0,
-        };
-        let p = |x: f32, y: f32| Point::new(w * x / 128.0, h * y / 128.0);
-
-        // Medallón Obsidian + aro dinámico con el color destacado
-        let center = p(64.0, 64.0);
-        frame.fill(&Path::circle(center, w * 0.48), Color::from_rgb(0.075, 0.066, 0.055));
-        frame.stroke(
-            &Path::circle(center, w * 0.455),
-            Stroke::default()
-                .with_color(Color { a: 0.78, ..accent })
-                .with_width((w * 0.032).max(1.4)),
-        );
-
-        // Cola larga curva del loro (dentro del medallón con margen limpio)
-        let tail = Path::new(|b| {
-            b.move_to(p(45.0, 72.0));
-            b.bezier_curve_to(p(39.0, 86.0), p(35.0, 96.0), p(34.0, 105.0));
-            b.bezier_curve_to(p(42.0, 101.0), p(48.0, 93.0), p(55.0, 80.0));
-            b.close();
-        });
-        frame.fill(&tail, accent_deep);
-
-        let tail_inner = Path::new(|b| {
-            b.move_to(p(51.0, 74.0));
-            b.bezier_curve_to(p(46.0, 86.0), p(43.0, 96.0), p(43.0, 103.0));
-            b.bezier_curve_to(p(50.0, 98.0), p(56.0, 89.0), p(61.0, 78.0));
-            b.close();
-        });
-        frame.fill(&tail_inner, accent);
-
-        // Cuerpo, cuello, cabeza y cresta continua (sin piezas separadas)
-        let body = Path::new(|b| {
-            b.move_to(p(52.0, 84.0));
-            b.bezier_curve_to(p(39.0, 78.0), p(36.0, 58.0), p(43.0, 41.0));
-            b.bezier_curve_to(p(47.0, 31.0), p(53.0, 26.0), p(60.0, 24.0));
-            b.bezier_curve_to(p(55.0, 20.0), p(49.0, 19.0), p(44.0, 23.0));
-            b.bezier_curve_to(p(52.0, 19.0), p(64.0, 19.0), p(73.0, 25.0));
-            b.bezier_curve_to(p(79.0, 29.0), p(83.0, 35.0), p(83.0, 43.0));
-            b.bezier_curve_to(p(82.0, 62.0), p(72.0, 81.0), p(52.0, 84.0));
-            b.close();
-        });
-        frame.fill(&body, accent);
-
-        // Ala plegada destacada en tono claro del acento
-        let wing = Path::new(|b| {
-            b.move_to(p(45.0, 64.0));
-            b.bezier_curve_to(p(48.0, 50.0), p(60.0, 47.0), p(67.0, 56.0));
-            b.bezier_curve_to(p(63.0, 71.0), p(53.0, 80.0), p(42.0, 85.0));
-            b.bezier_curve_to(p(42.0, 77.0), p(43.0, 70.0), p(45.0, 64.0));
-            b.close();
-        });
-        frame.fill(&wing, accent_hi);
-
-        // Pico ganchudo superior característico de loro (unido al rostro)
-        let upper_beak = Path::new(|b| {
-            b.move_to(p(79.0, 33.0));
-            b.bezier_curve_to(p(94.0, 32.0), p(102.0, 41.0), p(97.0, 58.0));
-            b.bezier_curve_to(p(93.0, 50.0), p(87.0, 46.0), p(78.0, 47.0));
-            b.close();
-        });
-        frame.fill(&upper_beak, theme::TEXT_PRIMARY);
-
-        // Mandíbula inferior encajada bajo el pico superior
-        let lower_beak = Path::new(|b| {
-            b.move_to(p(79.0, 47.0));
-            b.bezier_curve_to(p(86.0, 46.0), p(90.0, 49.0), p(88.0, 54.0));
-            b.bezier_curve_to(p(84.0, 56.0), p(79.0, 54.0), p(77.0, 50.0));
-            b.close();
-        });
-        frame.fill(&lower_beak, accent_deep);
-
-        // Parche facial suave + ojo expresivo con brillo
-        frame.fill(
-            &Path::circle(p(69.5, 39.5), w * 0.068),
-            Color { a: 0.92, ..theme::TEXT_PRIMARY },
-        );
-        frame.fill(
-            &Path::circle(p(71.0, 39.3), w * 0.036),
-            Color::from_rgb(0.06, 0.05, 0.04),
-        );
-        frame.fill(
-            &Path::circle(p(72.5, 37.8), w * 0.013),
-            theme::TEXT_PRIMARY,
-        );
-
-        vec![frame.into_geometry()]
+fn cached_brand_handle(kind: u8, raw: &str) -> svg::Handle {
+    static CACHE: OnceLock<Mutex<HashMap<(u8, String, String, String), svg::Handle>>> =
+        OnceLock::new();
+    let bg = theme::color_to_hex(theme::bg_base());
+    let accent = theme::color_to_hex(theme::accent());
+    let neutral = theme::color_to_hex(theme::TEXT_PRIMARY);
+    let key = (kind, bg.clone(), accent.clone(), neutral.clone());
+    let map = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(mut guard) = map.lock() {
+        if let Some(h) = guard.get(&key) {
+            return h.clone();
+        }
+        let themed = raw
+            .replace("#060605", &bg)
+            .replace("#F59E0B", &accent)
+            .replace("#F7F4EF", &neutral);
+        let handle = svg::Handle::from_memory(themed.into_bytes());
+        guard.insert(key, handle.clone());
+        return handle;
     }
+    let themed = raw
+        .replace("#060605", &bg)
+        .replace("#F59E0B", &accent)
+        .replace("#F7F4EF", &neutral);
+    svg::Handle::from_memory(themed.into_bytes())
+}
+
+/// Ícono squircle oficial de Ainsuca (vector SVG exacto), recoloreado dinámicamente
+/// con la paleta activa de la app: fondo oscuro (`bg_base`), acento vivo (`accent`) y neutro (`TEXT_PRIMARY`).
+pub fn ainsuca_logo_svg<'a>(size: f32) -> Svg<'a, Theme> {
+    Svg::new(cached_brand_handle(0, BRAND_ICON_SVG))
+        .width(Length::Fixed(size))
+        .height(Length::Fixed(size))
+        .content_fit(ContentFit::Contain)
+}
+
+/// Emblema sin marco (solo la cabeza/cresta del loro) para el splash screen.
+pub fn ainsuca_mark_svg<'a>(size: f32) -> Svg<'a, Theme> {
+    Svg::new(cached_brand_handle(1, BRAND_MARK_SVG))
+        .width(Length::Fixed(size))
+        .height(Length::Fixed(size))
+        .content_fit(ContentFit::Contain)
+}
+
+/// Logotipo tipográfico «AINSUCA / MUSIC PLAYER» exacto para el splash screen.
+pub fn ainsuca_wordmark_svg<'a>(width: f32) -> Svg<'a, Theme> {
+    let height = width * (135.1 / 520.0);
+    Svg::new(cached_brand_handle(2, BRAND_WORDMARK_SVG))
+        .width(Length::Fixed(width))
+        .height(Length::Fixed(height))
+        .content_fit(ContentFit::Contain)
 }
 
 /// Fondo Obsidian Glass con halos radiales ultra suaves (sin banding visible).

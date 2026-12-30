@@ -303,6 +303,14 @@ impl AinsucaApp {
                 let action = args.get("action").and_then(Value::as_str).unwrap_or("");
                 self.devtools.record("info", format!("ui_action: {action}"));
                 let task = match action {
+                    "show_splash" => {
+                        self.splash_ticks = 120;
+                        Task::none()
+                    }
+                    "dismiss_splash" => {
+                        self.splash_ticks = 0;
+                        Task::none()
+                    }
                     "check_update" => self.update(Message::CheckForUpdates),
                     "install_update" => self.update(Message::InstallUpdate),
                     "open_explore" => self.update(Message::OpenCatalogExplore),
