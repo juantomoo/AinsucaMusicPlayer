@@ -4,7 +4,7 @@
 
 Reproductor abierto de música local, radio en vivo y streaming **100% Rust puro**, con aplicación de escritorio nativa (**`ainsuca-desktop`**), CLI/TUI completo para humanos, scripts y **agentes de IA** (**`ainsuca`**), **PWA instalable** (**`apps/ainsuca-web/`**) y **APK Android** (**`packaging/android/`**).
 
-- **Versión:** `v0.1.0-alpha.0`
+- **Versión:** `v0.1.0-alpha.1`
 - **Licencia:** MIT ([LICENSE](LICENSE)) — sin dependencias GPL obligatorias (`Symphonia` MPL-2.0, `Lofty`/`ebur128`/`rusqlite`/`zbus` MIT/Apache-2.0). `Cargo.lock` versionado.
 - **PWA en línea:** https://juantomoo.github.io/AinsucaMusicPlayer/
 - **Privacidad local estricta:** en **todos** los reproductores (Escritorio, CLI, PWA y Android APK), Ainsuca **nunca escanea todo el dispositivo** buscando audio. Solo indexa y reproduce las **carpetas explícitas** que tú agregues (puedes añadir varias o quitar cualquiera sin borrar archivos).
@@ -85,7 +85,7 @@ ainsuca --json open lyrics
   - Compilar APK firmado:
     ```bash
     python3 scripts/build-android-apk.py
-    adb install -r dist/Ainsuca-android-v0.1.0-alpha.0.apk
+    adb install -r dist/Ainsuca-android-v0.1.0-alpha.1.apk
     ```
 
 ---
@@ -96,7 +96,7 @@ ainsuca --json open lyrics
 ainsuca/
 ├── .github/workflows/
 │   ├── ci.yml             # Tests + build release + validación JS/Python en cada push/PR
-│   ├── release.yml        # Al crear tag v*, empaqueta Linux x86_64 (.tar.gz + .sha256) y publica Release
+│   ├── release.yml        # Al crear tag v*, publica Linux x86_64 y APK Android firmados (.sha256)
 │   └── pages.yml          # Publica apps/ainsuca-web/ en GitHub Pages
 ├── core/
 │   ├── ainsuca-library/   # Escáner incremental multi-carpeta, Lofty 0.26, Moodbar, duplicados, SQLite + FTS5
@@ -128,6 +128,6 @@ cargo build --release --workspace --locked
 Publicar una nueva versión en GitHub Releases:
 
 ```bash
-git tag v0.1.0-alpha.0
-git push origin v0.1.0-alpha.0
+git tag v0.1.0-alpha.1
+git push origin v0.1.0-alpha.1
 ```

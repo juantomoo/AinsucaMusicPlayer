@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Compila Ainsuca para Android (org.ainsuca.player) sin Gradle usando aapt2 + javac + d8 + apksigner."""
+import hashlib
 import os
 import pathlib
 import re
@@ -13,11 +14,66 @@ WEB_DIR = REPO_ROOT / "apps" / "ainsuca-web"
 BUILD_DIR = ANDROID_DIR / "build"
 DIST_DIR = REPO_ROOT / "dist"
 TOOLCHAIN = pathlib.Path.home() / ".local" / "share" / "eclipsetv-toolchain"
-JDK_BIN = TOOLCHAIN / "jdk-17" / "bin"
-SDK_DIR = TOOLCHAIN / "android-sdk"
-BUILD_TOOLS = SDK_DIR / "build-tools" / "34.0.0"
+
+
+def resolve_jdk_home() -> pathlib.Path | None:
+    for candidate in (
+        os.environ.get("JAVA_HOME"),
+        str(TOOLCHAIN / "jdk-17"),
+    ):
+        if candidate and (pathlib.Path(candidate) / "bin" / "javac").is_file():
+            return pathlib.Path(candidate)
+    javac = shutil.which("javac")
+    if javac:
+        return pathlib.Path(javac).resolve().parent.parent
+    return None
+
+
+def resolve_sdk_dir() -> pathlib.Path:
+    for candidate in (
+        os.environ.get("ANDROID_SDK_ROOT"),
+        os.environ.get("ANDROID_HOME"),
+        str(TOOLCHAIN / "android-sdk"),
+    ):
+        if candidate and pathlib.Path(candidate).is_dir():
+            return pathlib.Path(candidate)
+    return TOOLCHAIN / "android-sdk"
+
+
+def resolve_build_tools(sdk_dir: pathlib.Path) -> pathlib.Path:
+    preferred = sdk_dir / "build-tools" / "34.0.0"
+    if preferred.is_dir():
+        return preferred
+    bt_root = sdk_dir / "build-tools"
+    if bt_root.is_dir():
+        candidates = sorted(
+            (p for p in bt_root.iterdir() if p.is_dir() and (p / "aapt2").is_file()),
+            key=lambda p: p.name,
+            reverse=True,
+        )
+        for c in candidates:
+            if c.name.startswith("34."):
+                return c
+        if candidates:
+            return candidates[0]
+    return preferred
+
+
+def resolve_signing() -> tuple[pathlib.Path, str, str, str]:
+    ks_env = os.environ.get("ANDROID_KEYSTORE_PATH")
+    keystore = pathlib.Path(ks_env) if ks_env else (TOOLCHAIN / "debug.keystore")
+    ks_pass = os.environ.get("ANDROID_KEYSTORE_PASS") or "android"
+    key_alias = os.environ.get("ANDROID_KEY_ALIAS") or "androiddebugkey"
+    key_pass = os.environ.get("ANDROID_KEY_PASS") or ks_pass
+    return keystore, ks_pass, key_alias, key_pass
+
+
+JDK_HOME = resolve_jdk_home()
+JDK_BIN = (JDK_HOME / "bin") if JDK_HOME else pathlib.Path("")
+SDK_DIR = resolve_sdk_dir()
+BUILD_TOOLS = resolve_build_tools(SDK_DIR)
 PLATFORM_JAR = SDK_DIR / "platforms" / "android-34" / "android.jar"
-KEYSTORE = TOOLCHAIN / "debug.keystore"
+KEYSTORE, KS_PASS, KEY_ALIAS, KEY_PASS = resolve_signing()
 
 
 def run(cmd, env=None):
@@ -28,14 +84,15 @@ def run(cmd, env=None):
 def ensure_keystore():
     if KEYSTORE.exists():
         return
-    TOOLCHAIN.mkdir(parents=True, exist_ok=True)
+    KEYSTORE.parent.mkdir(parents=True, exist_ok=True)
+    keytool = (JDK_BIN / "keytool") if JDK_HOME else pathlib.Path("keytool")
     run([
-        JDK_BIN / "keytool",
+        keytool,
         "-genkeypair", "-v",
         "-keystore", KEYSTORE,
-        "-storepass", "android",
-        "-alias", "androiddebugkey",
-        "-keypass", "android",
+        "-storepass", KS_PASS,
+        "-alias", KEY_ALIAS,
+        "-keypass", KEY_PASS,
         "-keyalg", "RSA",
         "-keysize", "2048",
         "-validity", "10000",
@@ -56,6 +113,16 @@ def prepare_icons():
     shutil.copy2(icon_src, res_mipmap / "ic_launcher.png")
 
 
+def write_sha256(file_path: pathlib.Path) -> pathlib.Path:
+    digest = hashlib.sha256()
+    with file_path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            digest.update(chunk)
+    sha_path = file_path.with_name(f"{file_path.name}.sha256")
+    sha_path.write_text(f"{digest.hexdigest()}  {file_path.name}\n", encoding="utf-8")
+    return sha_path
+
+
 def main():
     if not PLATFORM_JAR.exists() or not BUILD_TOOLS.exists():
         raise SystemExit(
@@ -63,8 +130,9 @@ def main():
         )
 
     env = os.environ.copy()
-    env["JAVA_HOME"] = str(TOOLCHAIN / "jdk-17")
-    env["PATH"] = f"{JDK_BIN}:{env.get('PATH', '')}"
+    if JDK_HOME:
+        env["JAVA_HOME"] = str(JDK_HOME)
+        env["PATH"] = f"{JDK_BIN}:{env.get('PATH', '')}"
 
     ensure_keystore()
     prepare_icons()
@@ -95,8 +163,9 @@ def main():
     ])
 
     java_files = sorted(ANDROID_DIR.glob("src/**/*.java")) + sorted((BUILD_DIR / "gen").glob("**/*.java"))
+    javac_bin = (JDK_BIN / "javac") if JDK_HOME else pathlib.Path("javac")
     run([
-        JDK_BIN / "javac",
+        javac_bin,
         "-encoding", "UTF-8",
         "-source", "1.8",
         "-target", "1.8",
@@ -126,13 +195,16 @@ def main():
     run([
         BUILD_TOOLS / "apksigner", "sign",
         "--ks", KEYSTORE,
-        "--ks-pass", "pass:android",
-        "--key-pass", "pass:android",
+        "--ks-key-alias", KEY_ALIAS,
+        "--ks-pass", f"pass:{KS_PASS}",
+        "--key-pass", f"pass:{KEY_PASS}",
         "--out", final_apk,
         aligned_apk,
     ], env=env)
     run([BUILD_TOOLS / "apksigner", "verify", "--verbose", final_apk], env=env)
+    sha_path = write_sha256(final_apk)
     print(f"\n[OK] APK listo: {final_apk} ({final_apk.stat().st_size:,} bytes)")
+    print(f"[OK] SHA-256: {sha_path}")
 
 
 if __name__ == "__main__":

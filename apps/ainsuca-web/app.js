@@ -2584,7 +2584,7 @@ function renderSettings() {
     <div class="settings-card">
       <div class="settings-label">Actualización remota</div>
       <div class="subtitle" style="margin-bottom:8px">
-        Versión actual: v${esc((hasAndroidBridge() && typeof window.AinsucaAndroid.getAppVersion === "function") ? window.AinsucaAndroid.getAppVersion() : "0.1.0-alpha.0")}${state.updateStatus ? " · " + esc(state.updateStatus) : ""}
+        Versión actual: v${esc((hasAndroidBridge() && typeof window.AinsucaAndroid.getAppVersion === "function") ? window.AinsucaAndroid.getAppVersion() : "0.1.0-alpha.1")}${state.updateStatus ? " · " + esc(state.updateStatus) : ""}
       </div>
       <div class="pills">
         <button class="pill-btn tonal" id="btn-check-update">${state.updateChecking ? "Buscando…" : "Buscar actualización"}</button>
@@ -2595,7 +2595,7 @@ function renderSettings() {
       </div>
     </div>
     <div class="settings-card">
-      <strong>Ainsuca v0.1.0-alpha.0</strong>
+      <strong>Ainsuca v0.1.0-alpha.1</strong>
       <span class="subtitle">Licencia MIT · Diseño unificado Obsidian Glass para Linux, Android APK y PWA.</span>
     </div>
   `;
@@ -2849,6 +2849,8 @@ window.onAinsucaUpdateProgress = (ev) => {
     state.updateStatus = `Descargando actualización (${fmtBytes(ev.bytesDone)}${pct ? ` · ${pct}%` : ""})…`;
   } else if (ev?.status === "installing") {
     state.updateStatus = "Abriendo instalador de Android…";
+  } else if (ev?.status === "permission_needed") {
+    state.updateStatus = ev.error || "Activa 'Instalar apps desconocidas' para Ainsuca y vuelve a pulsar Instalar.";
   } else if (ev?.status === "failed") {
     state.updateStatus = `Error actualizando: ${ev.error || "fallo"}`;
   }

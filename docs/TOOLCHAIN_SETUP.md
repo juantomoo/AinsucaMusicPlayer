@@ -25,10 +25,10 @@ El script [scripts/build-android-apk.py](../scripts/build-android-apk.py) compil
 
 ```bash
 python3 scripts/build-android-apk.py
-adb install -r dist/Ainsuca-android-v0.1.0-alpha.0.apk
+adb install -r dist/Ainsuca-android-v0.1.0-alpha.1.apk
 ```
 
-> **Nota para teléfonos Xiaomi / Redmi (MIUI / HyperOS):** para instalar por `adb install`, activa **Depuración USB** y **Instalar vía USB** en *Opciones de desarrollador* con la pantalla desbloqueada. Si MIUI bloquea `INSTALL_FAILED_USER_RESTRICTED`, abre el archivo `Ainsuca-android-v0.1.0-alpha.0.apk` desde la carpeta *Descargas* del teléfono.
+> **Nota para teléfonos Xiaomi / Redmi (MIUI / HyperOS):** para instalar por `adb install`, activa **Depuración USB** y **Instalar vía USB** en *Opciones de desarrollador* con la pantalla desbloqueada. Si MIUI bloquea `INSTALL_FAILED_USER_RESTRICTED`, abre el archivo `Ainsuca-android-v0.1.0-alpha.1.apk` desde la carpeta *Descargas* del teléfono.
 
 ## 3. PWA (GitHub Pages)
 

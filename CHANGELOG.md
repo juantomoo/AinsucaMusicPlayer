@@ -2,6 +2,14 @@
 
 Todos los cambios relevantes de **Ainsuca** se documentan en este archivo.
 
+## [0.1.0-alpha.1] — 2026-12-29
+
+### Añadido / Mejorado
+- **Release multiplataforma completo en GitHub Actions (`release.yml`):** ahora compila y publica conjuntamente los binarios de **Linux x86_64** (`.tar.gz` + `.sha256`) y el **APK Android firmado** (`Ainsuca-android-*.apk` + `.sha256`) con `prerelease: false` para habilitar las actualizaciones remotas directas en ambos sistemas.
+- **`scripts/build-android-apk.py` compatible con CI y firma consistente:** detecta `JAVA_HOME`, `ANDROID_SDK_ROOT`/`ANDROID_HOME`, variables de firma (`ANDROID_KEYSTORE_PATH`, `ANDROID_KEYSTORE_PASS`, `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASS`) y genera `.apk.sha256`.
+- **Actualizador Android endurecido (`MainActivity.java`):** revalida el host HTTPS de GitHub en cada redirección y guía al usuario si falta el permiso *Instalar apps desconocidas* (`canRequestPackageInstalls()`).
+- **Icono lanzador Android actualizado** con el logotipo de loro (`ic_launcher.png`).
+
 ## [0.1.0-alpha.0] — 2026-12-29
 
 ### Añadido

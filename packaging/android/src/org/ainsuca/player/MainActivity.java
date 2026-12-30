@@ -1593,7 +1593,7 @@ public class MainActivity extends Activity {
             try {
                 return getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
             } catch (Exception e) {
-                return "0.1.0-alpha.0";
+                return "0.1.0-alpha.1";
             }
         }
 
@@ -1678,6 +1678,7 @@ public class MainActivity extends Activity {
                             conn = null;
                             if (loc == null || loc.isEmpty()) throw new Exception("Redirección sin destino");
                             cur = new URL(new URL(cur), loc).toString();
+                            if (!isAllowedGithubUrl(cur)) throw new Exception("Redirección a host no permitido");
                             continue;
                         }
                         break;
@@ -1709,6 +1710,17 @@ public class MainActivity extends Activity {
                         if (check.read() != 'P' || check.read() != 'K') {
                             throw new Exception("El archivo descargado no es un APK válido");
                         }
+                    }
+                    if (android.os.Build.VERSION.SDK_INT >= 26
+                            && !getPackageManager().canRequestPackageInstalls()) {
+                        emitUpdateProgress(reqId, "permission_needed", done, total > 0 ? total : done,
+                                "Activa 'Instalar apps desconocidas' para Ainsuca y vuelve a pulsar Instalar.");
+                        Intent permIntent = new Intent(
+                                android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                                Uri.parse("package:" + getPackageName()));
+                        permIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                        startActivity(permIntent);
+                        return;
                     }
                     emitUpdateProgress(reqId, "installing", done, total > 0 ? total : done, null);
                     Uri apkUri = Uri.parse("content://" + ApkFileProvider.AUTHORITY + "/" + outFile.getName());
