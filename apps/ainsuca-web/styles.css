@@ -216,6 +216,8 @@ html, body {
 .card:hover { background: var(--surface-hover); transform: translateY(-1px); }
 .card.playing { background: var(--accent-soft); }
 
+.cover-wrap { flex-shrink: 0; }
+.card.vertical .cover-wrap { width: 100%; }
 .cover {
   width: 56px;
   height: 56px;
@@ -234,11 +236,12 @@ html, body {
 .badge {
   display: inline-block;
   margin-top: 5px;
-  padding: 2px 7px;
+  padding: 2px 8px;
   border-radius: 99px;
   font-size: 9.5px;
   font-weight: 600;
   letter-spacing: 0.04em;
+  white-space: nowrap;
   background: rgba(52, 211, 153, 0.14);
   color: var(--emerald);
 }
@@ -452,6 +455,7 @@ input[type="range"] { flex: 1; accent-color: var(--accent); cursor: pointer; }
   .nav-items { flex-direction: row; width: auto; gap: 2px; }
   .nav-btn { min-width: 56px; padding: 6px 8px; font-size: 10px; }
   .grid { grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); }
+  .radio-grid { grid-template-columns: 1fr; }
 
   .player-bar {
     left: 8px;

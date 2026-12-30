@@ -380,6 +380,12 @@ function bindRadioFilters() {
     })
   );
 }
+function coverHtml(art, label) {
+  const ch = esc((label || "A")[0].toUpperCase());
+  if (!art) return `<div class="cover">${ch}</div>`;
+  return `<div class="cover-wrap"><img class="cover" src="${esc(art)}" alt="" loading="lazy" onerror="this.remove();this.nextElementSibling.style.display='grid'" /><div class="cover cover-fb" style="display:none">${ch}</div></div>`;
+}
+
 function renderRadio() {
   const el = document.getElementById("view-radio");
   if (!state.radioItems.length) {
@@ -389,9 +395,9 @@ function renderRadio() {
   }
   el.innerHTML =
     radioHeaderHtml() +
-    `<div class="grid">${state.radioItems.map((it, i) => `
+    `<div class="grid radio-grid">${state.radioItems.map((it, i) => `
       <button class="card ${state.now?.url === it.url ? "playing" : ""}" data-ridx="${i}">
-        ${it.art ? `<img class="cover" src="${esc(it.art)}" alt="" loading="lazy" />` : `<div class="cover">${esc(it.title[0] || "R")}</div>`}
+        ${coverHtml(it.art, it.title)}
         <div style="min-width:0;flex:1">
           <div class="card-title">${esc(it.title)}</div>
           <div class="card-sub">${esc(it.artist)} · ${esc(it.sub)}</div>
@@ -537,7 +543,7 @@ function renderStreaming() {
     streamHeaderHtml() +
     `<div class="grid">${state.streamItems.map((it, i) => `
       <button class="card vertical ${state.now?.url === it.url ? "playing" : ""}" data-sidx="${i}">
-        ${it.art ? `<img class="cover" src="${esc(it.art)}" alt="" loading="lazy" />` : `<div class="cover">${esc(it.title[0] || "♪")}</div>`}
+        ${coverHtml(it.art, it.title)}
         <div class="card-title">${esc(it.title)}</div>
         <div class="card-sub">${esc(it.artist)}</div>
         <span class="badge">${it.kind === "album" ? "ÁLBUM" : "CANCIÓN"}</span>
