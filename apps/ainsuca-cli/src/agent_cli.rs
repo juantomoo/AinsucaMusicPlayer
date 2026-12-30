@@ -72,6 +72,133 @@ pub fn print_val(val: &Value, as_json: bool) -> Result<()> {
 }
 
 #[derive(Subcommand)]
+pub enum FoldersCmd {
+    /// Lista las carpetas explícitas de la biblioteca local.
+    List,
+    /// Agrega una carpeta local (sin escanear el resto del dispositivo).
+    Add { dir: PathBuf },
+    /// Quita una carpeta local de la biblioteca (nunca borra archivos del disco).
+    Remove { dir: PathBuf },
+    /// Escanea únicamente las carpetas configuradas y limpia referencias externas.
+    Scan,
+}
+
+pub fn load_music_dirs(db: &LibraryDb) -> Vec<String> {
+    let map = db.get_all_settings().unwrap_or_default();
+    if let Some(raw) = map.get("paths.music_dirs")
+        && let Ok(list) = serde_json::from_str::<Vec<String>>(raw)
+    {
+        return list
+            .into_iter()
+            .map(|d| d.trim().to_string())
+            .filter(|d| !d.is_empty())
+            .collect();
+    }
+    if let Some(single) = map.get("paths.music_dir").filter(|s| !s.trim().is_empty()) {
+        return vec![single.clone()];
+    }
+    Vec::new()
+}
+
+pub fn save_music_dirs(db: &mut LibraryDb, dirs: &[String]) -> Result<()> {
+    let primary = dirs.first().cloned().unwrap_or_default();
+    let json_list = serde_json::to_string(dirs)?;
+    db.set_settings_batch(&[
+        ("paths.music_dir", primary),
+        ("paths.music_dirs", json_list),
+    ])?;
+    Ok(())
+}
+
+pub fn handle_folders(db_path: &Path, sub: FoldersCmd, as_json: bool) -> Result<()> {
+    let mut db = LibraryDb::open(db_path)?;
+    match sub {
+        FoldersCmd::List => {
+            let dirs = load_music_dirs(&db);
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&json!({ "folders": dirs }))?);
+            } else if dirs.is_empty() {
+                println!("No hay carpetas locales configuradas.");
+            } else {
+                for d in dirs {
+                    println!("• {d}");
+                }
+            }
+        }
+        FoldersCmd::Add { dir } => {
+            if !dir.is_dir() {
+                anyhow::bail!("la carpeta no existe: {}", dir.display());
+            }
+            let canon = dir.canonicalize().unwrap_or(dir);
+            let s = canon.to_string_lossy().into_owned();
+            let mut dirs = load_music_dirs(&db);
+            if !dirs.iter().any(|d| Path::new(d) == canon.as_path()) {
+                dirs.push(s.clone());
+                save_music_dirs(&mut db, &dirs)?;
+            }
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&json!({ "folders": dirs }))?);
+            } else {
+                println!("Carpeta agregada: {s}");
+            }
+        }
+        FoldersCmd::Remove { dir } => {
+            let mut dirs = load_music_dirs(&db);
+            let canon = dir.canonicalize().unwrap_or_else(|_| dir.clone());
+            let before = dirs.len();
+            dirs.retain(|d| {
+                let p = Path::new(d);
+                p != dir.as_path() && p != canon.as_path()
+            });
+            if dirs.len() < before {
+                save_music_dirs(&mut db, &dirs)?;
+                let removed_refs = db.delete_tracks_under_root(&dir)?
+                    + db.delete_tracks_under_root(&canon)?;
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&json!({ "folders": dirs, "removed_refs": removed_refs }))?);
+                } else {
+                    println!("Carpeta quitada ({removed_refs} referencias eliminadas de SQLite; archivos intactos).");
+                }
+            } else if as_json {
+                println!("{}", serde_json::to_string_pretty(&json!({ "folders": dirs, "removed_refs": 0 }))?);
+            } else {
+                println!("Esa carpeta no estaba configurada.");
+            }
+        }
+        FoldersCmd::Scan => {
+            let dirs = load_music_dirs(&db);
+            if dirs.is_empty() {
+                anyhow::bail!("no hay carpetas locales configuradas (usa 'ainsuca folders add <RUTA>')");
+            }
+            let roots: Vec<PathBuf> = dirs.iter().map(PathBuf::from).filter(|p| p.is_dir()).collect();
+            let pruned_outside = db.delete_tracks_outside_roots(&roots)?;
+            let mut added = 0u64;
+            let mut skipped = 0u64;
+            let mut pruned = pruned_outside as u64;
+            for r in &roots {
+                let rep = ainsuca_library::scan_directory(&mut db, r, true)?;
+                added += rep.added_or_updated;
+                skipped += rep.skipped_unchanged;
+                pruned += rep.pruned_missing;
+            }
+            let stats = db.stats()?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&json!({
+                    "folders": dirs,
+                    "added_or_updated": added,
+                    "skipped_unchanged": skipped,
+                    "pruned": pruned,
+                    "stats": stats,
+                }))?);
+            } else {
+                println!("Escaneo de {} carpeta(s): +{added} act., {skipped} sin cambios, {pruned} limpiadas.", roots.len());
+            }
+        }
+    }
+    Ok(())
+}
+
+#[derive(Subcommand)]
 pub enum QueueCmd {
     /// Lista las canciones en la cola del reproductor de escritorio.
     List,

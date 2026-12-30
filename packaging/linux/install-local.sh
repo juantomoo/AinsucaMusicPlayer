@@ -9,11 +9,11 @@ ICON_DIR="${HOME}/.local/share/icons/hicolor/scalable/apps"
 mkdir -p "$BIN_DIR" "$APP_DIR" "$ICON_DIR"
 
 if [[ -x "$ROOT/target/release/ainsuca-desktop" ]]; then
-  cp "$ROOT/target/release/ainsuca-desktop" "$BIN_DIR/ainsuca-desktop"
-  cp "$ROOT/target/release/ainsuca" "$BIN_DIR/ainsuca"
+  install -m 755 "$ROOT/target/release/ainsuca-desktop" "$BIN_DIR/ainsuca-desktop"
+  install -m 755 "$ROOT/target/release/ainsuca" "$BIN_DIR/ainsuca"
 elif [[ -x "$ROOT/ainsuca-desktop" ]]; then
-  cp "$ROOT/ainsuca-desktop" "$BIN_DIR/ainsuca-desktop"
-  cp "$ROOT/ainsuca" "$BIN_DIR/ainsuca"
+  install -m 755 "$ROOT/ainsuca-desktop" "$BIN_DIR/ainsuca-desktop"
+  install -m 755 "$ROOT/ainsuca" "$BIN_DIR/ainsuca"
 else
   echo "No se encontraron binarios release. Compila primero con: cargo build --release --workspace" >&2
   exit 1

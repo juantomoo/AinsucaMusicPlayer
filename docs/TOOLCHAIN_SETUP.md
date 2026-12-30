@@ -1,40 +1,55 @@
-# Preparación de Herramientas (Fedora Linux y Android)
+# Preparación de Herramientas (Fedora Linux, Android y PWA)
 
-En **Fase 0** (`ainsuca-cli` y `cargo test`) solo necesitas `rustc`, `cargo` y `gcc`, ya instalados en tu sistema Fedora 44.
+## 1. Requisitos base (Desktop y CLI en Fedora 44)
 
-Para avanzar a **Fase 1** (UI en **Flutter**, salida nativa `cpal`/PipeWire/ALSA, **MPRIS2** y compilación hacia **Android**), instala lo siguiente cuando decidas activar esa fase:
+Ya incluidos si compilas con `rustc`/`cargo` del sistema:
+- `rustc` / `cargo` (>= 1.89)
+- `gcc`, `pkg-config`, `openssl-devel`, `dbus-devel`
+- `ffmpeg` (para Radio en vivo y Streaming remoto)
+- `pw-cat` (`pipewire-utils`, para salida de audio en Linux)
 
-## 1. Librerías de desarrollo en Fedora 44 (audio nativo + UI escritorio)
+Para compilar `ainsuca-desktop` y `ainsuca` en modo release e instalarlos en `~/.local/bin/`:
 
 ```bash
-sudo dnf install \
-  pipewire-devel alsa-lib-devel pulseaudio-libs-devel \
-  gtk3-devel clang cmake ninja-build xz-devel
+cargo build --release --workspace --locked
+./packaging/linux/install-local.sh
 ```
 
-## 2. `rustup` + targets Android
+## 2. APK Android (`org.ainsuca.player`, sin Gradle)
 
-Actualmente `rustc`/`cargo` provienen del RPM de Fedora (`1.100.1`), que no incluye compilación cruzada a Android. Para compilar el núcleo Rust hacia `arm64-v8a` / `armeabi-v7a`:
+El script [scripts/build-android-apk.py](../scripts/build-android-apk.py) compila la app Android WebView + puente SAF (`ACTION_OPEN_DOCUMENT_TREE`, sin escaneo global del teléfono) usando `aapt2`, `javac`, `d8`, `zipalign` y `apksigner` desde `~/.local/share/eclipsetv-toolchain/`:
+
+- JDK 17 (`jdk-17/`)
+- Android SDK `platforms;android-34` y `build-tools;34.0.0`
+- Keystore local (`debug.keystore`, generado automáticamente si no existe)
+
+```bash
+python3 scripts/build-android-apk.py
+adb install -r dist/Ainsuca-android-v0.1.0-alpha.0.apk
+```
+
+> **Nota para teléfonos Xiaomi / Redmi (MIUI / HyperOS):** para instalar por `adb install`, activa **Depuración USB** y **Instalar vía USB** en *Opciones de desarrollador* con la pantalla desbloqueada. Si MIUI bloquea `INSTALL_FAILED_USER_RESTRICTED`, abre el archivo `Ainsuca-android-v0.1.0-alpha.0.apk` desde la carpeta *Descargas* del teléfono.
+
+## 3. PWA (GitHub Pages)
+
+No requiere bundler: `apps/ainsuca-web/` es HTML/CSS/ES modules puros con `manifest.json` y `sw.js`. El workflow `.github/workflows/pages.yml` la publica automáticamente en:
+
+- https://juantomoo.github.io/AinsucaMusicPlayer/
+
+Validación local de sintaxis:
+
+```bash
+node --check apps/ainsuca-web/app.js
+node --check apps/ainsuca-web/sw.js
+python3 -m py_compile scripts/build-android-apk.py
+```
+
+## 4. Futuro cliente Android nativo en Rust (`OboeSink` + `flutter_rust_bridge`)
+
+Cuando se pase del wrapper Android actual al motor nativo Rust en móvil:
 
 ```bash
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
-rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
-cargo install cargo-ndk flutter_rust_bridge_codegen
-```
-
-## 3. Android NDK
-
-Ya tienes Android SDK y JDK 17 en `~/.local/share/eclipsetv-toolchain/`. Puedes instalar el NDK allí mismo con `sdkmanager`:
-
-```bash
-~/.local/share/eclipsetv-toolchain/android-sdk/cmdline-tools/latest/bin/sdkmanager \
-  "ndk;27.2.12479018"
-```
-
-## 4. Flutter SDK (Linux escritorio + Android)
-
-Instala el canal `stable` de Flutter (por ejemplo en `~/.local/share/flutter`) y agrégalo al `PATH`. Verifica luego con:
-
-```bash
-flutter doctor
+rustup target add aarch64-linux-android armv7-linux-androideabi
+cargo install cargo-ndk
 ```

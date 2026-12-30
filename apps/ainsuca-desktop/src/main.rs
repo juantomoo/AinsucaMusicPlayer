@@ -269,6 +269,8 @@ enum Message {
     EqBandChanged(usize, f32),
     ApplyEqPreset(usize),
     ScanPathChanged(String),
+    AddMusicDir,
+    RemoveMusicDir(usize),
     StartScan,
     StartReplayGain,
     CancelReplayGain,
@@ -509,6 +511,7 @@ struct AinsucaApp {
     eq_preset_name: &'static str,
 
     scan_path_input: String,
+    pending_restore_seek_ms: Option<u64>,
     scanning: bool,
     rg_running: bool,
     rg_done: usize,
@@ -717,7 +720,7 @@ impl AinsucaApp {
             Page::Settings
         };
 
-        let scan_init = ui_settings.music_dir.clone();
+        let scan_init = String::new();
         let mut app = Self {
             db_path,
             db,
@@ -847,6 +850,7 @@ impl AinsucaApp {
             eq_gains,
             eq_preset_name,
             scan_path_input: scan_init,
+            pending_restore_seek_ms: None,
             scanning: false,
             rg_running: false,
             rg_done: 0,
@@ -863,10 +867,113 @@ impl AinsucaApp {
         };
 
         app.reload_library_views(true);
+        app.restore_saved_queue(&saved_map);
         app.reload_playlists(true);
         app.refresh_suggested_playlists();
         app.request_home_covers();
         (app, Task::none())
+    }
+
+    fn restore_saved_queue(&mut self, saved_map: &std::collections::HashMap<String, String>) {
+        let Some(raw) = saved_map.get("session.queue") else {
+            return;
+        };
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) else {
+            return;
+        };
+        let pos_ms = val
+            .get("position_ms")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        if let Some(paths) = val.get("paths").and_then(serde_json::Value::as_array) {
+            let wanted: Vec<String> = paths
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .map(ToString::to_string)
+                .collect();
+            if !wanted.is_empty()
+                && let Ok(all) = self.db.list_tracks(None)
+            {
+                let by_path: std::collections::HashMap<&str, &Track> =
+                    all.iter().map(|t| (t.path.as_str(), t)).collect();
+                let restored: Vec<Track> = wanted
+                    .iter()
+                    .filter_map(|p| by_path.get(p.as_str()).copied().cloned())
+                    .collect();
+                if !restored.is_empty() {
+                    let cur_path = val.get("current_path").and_then(serde_json::Value::as_str);
+                    let cur_idx = cur_path
+                        .and_then(|cp| restored.iter().position(|t| t.path == cp))
+                        .unwrap_or(0);
+                    let shuffle = self.queue.is_shuffle();
+                    let repeat = self.queue.repeat_mode();
+                    self.queue.clear();
+                    self.queue.set_repeat_mode(repeat);
+                    self.queue.extend(restored);
+                    let _ = self.queue.jump_to(cur_idx.min(self.queue.len() - 1));
+                    if shuffle {
+                        self.queue.reshuffle();
+                    }
+                    if let Some(track) = self.queue.current().cloned() {
+                        self.load_current_mood();
+                        self.request_track_cover(&track);
+                        self.request_backdrop_for_track(&track);
+                        self.snap.duration_ms = Some(track.duration_ms);
+                        self.snap.position_ms = pos_ms.min(track.duration_ms);
+                        if self.snap.position_ms > 0 {
+                            self.pending_restore_seek_ms = Some(self.snap.position_ms);
+                        }
+                        let rg_label = match (self.rg_enabled, track.rg_track_gain_db) {
+                            (true, Some(g)) => format!("{} · RG {g:+.1} dB", track.format.to_uppercase()),
+                            _ => track.format.to_uppercase(),
+                        };
+                        self.set_now_playing(NowPlayingMeta {
+                            title: track.title.clone(),
+                            artist: track.artist.clone(),
+                            album: track.album.clone(),
+                            subtitle: format!("{} · {}", track.artist, track.album),
+                            badge: rg_label,
+                            cover_key: Some(format!("alb:{}::{}", track.artist, track.album)),
+                            cover_fallback: track.album.clone(),
+                            art_url: None,
+                            is_live: false,
+                            is_remote: false,
+                        });
+                    }
+                }
+            }
+        }
+        if let Some(rem) = val.get("remote")
+            && let Some(item_val) = rem.get("item")
+            && let Ok(item) = serde_json::from_value::<StreamingItem>(item_val.clone())
+        {
+            self.playing_remote = true;
+            self.current_streaming_item = Some(item.clone());
+            self.snap.position_ms = pos_ms;
+            self.snap.duration_ms = item.duration_ms;
+            if pos_ms > 0 {
+                self.pending_restore_seek_ms = Some(pos_ms);
+            }
+            let cover_key = format!("str:{}", item.id);
+            if let Some(ref art) = item.artwork_url {
+                self.covers.request_url(cover_key.clone(), art.clone());
+                let bg_key = format!("bg:str:{}", item.id);
+                self.covers.request_url_backdrop(bg_key.clone(), art.clone());
+                self.fallback_backdrop_key = Some(bg_key);
+            }
+            self.set_now_playing(NowPlayingMeta {
+                title: item.title.clone(),
+                artist: item.artist.clone(),
+                album: item.meta.clone(),
+                subtitle: format!("{} · {}", item.artist, item.source),
+                badge: item.source.to_uppercase(),
+                cover_key: item.artwork_url.as_ref().map(|_| cover_key),
+                cover_fallback: item.title.clone(),
+                art_url: item.artwork_url.clone(),
+                is_live: false,
+                is_remote: true,
+            });
+        }
     }
 
     fn set_toast(&mut self, msg: impl Into<String>) {
@@ -888,6 +995,29 @@ impl AinsucaApp {
             .map(|v| format!("{v:.1}"))
             .collect::<Vec<_>>()
             .join(",");
+        let queue_paths: Vec<String> = self
+            .queue
+            .ordered_items()
+            .into_iter()
+            .map(|t| t.path.clone())
+            .collect();
+        let current_path = self.queue.current().map(|t| t.path.clone());
+        let remote_obj = if self.playing_remote {
+            self.current_streaming_item.as_ref().map(|it| {
+                serde_json::json!({
+                    "item": it,
+                })
+            })
+        } else {
+            None
+        };
+        let queue_json = serde_json::json!({
+            "paths": queue_paths,
+            "current_path": current_path,
+            "position_ms": self.snap.position_ms,
+            "remote": remote_obj,
+        })
+        .to_string();
         let pairs: Vec<(&str, String)> = vec![
             (
                 "session.volume",
@@ -915,6 +1045,7 @@ impl AinsucaApp {
                 if self.queue.is_shuffle() { "1" } else { "0" }.to_string(),
             ),
             ("session.repeat", repeat_str.to_string()),
+            ("session.queue", queue_json),
         ];
         let _ = self.db.set_settings_batch(&pairs);
     }
@@ -1685,8 +1816,10 @@ impl AinsucaApp {
     fn play_current_from_queue(&mut self) {
         if let Some(track) = self.queue.current().cloned() {
             self.playing_remote = false;
+            self.pending_restore_seek_ms = None;
             let item = track_to_play_item(&track);
             let _ = self.engine.send(EngineCommand::PlayNow(item));
+            self.schedule_settings_save();
             self.sync_upcoming();
             self.load_current_mood();
             self.request_track_cover(&track);
@@ -1897,6 +2030,7 @@ impl AinsucaApp {
             is_live: false,
             is_remote: true,
         });
+        self.schedule_settings_save();
         self.toast = format!("Streaming: {} — {}", item.artist, item.title);
     }
 
@@ -1904,26 +2038,42 @@ impl AinsucaApp {
         if self.scanning {
             return;
         }
-        let dir = PathBuf::from(self.scan_path_input.trim());
-        if !dir.is_dir() {
-            self.toast = "La carpeta indicada no existe".into();
+        let dirs: Vec<PathBuf> = self
+            .ui_settings
+            .music_dirs
+            .iter()
+            .map(|s| PathBuf::from(s.trim()))
+            .filter(|p| p.is_dir())
+            .collect();
+        if dirs.is_empty() {
+            self.set_toast("Agrega al menos una carpeta válida de música");
             return;
         }
         self.scanning = true;
-        self.toast = "Escaneando biblioteca…".into();
+        self.set_toast(format!("Escaneando {} carpeta(s)…", dirs.len()));
         let db_path = self.db_path.clone();
         let tx = self.bg_tx.clone();
         thread::spawn(move || {
-            let res = (|| {
+            let res = (|| -> anyhow::Result<(u64, u64, u128)> {
                 let mut db = LibraryDb::open(&db_path)?;
-                scan_directory(&mut db, &dir, false)
+                let _ = db.delete_tracks_outside_roots(&dirs);
+                let mut added = 0u64;
+                let mut skipped = 0u64;
+                let mut elapsed = 0u128;
+                for dir in &dirs {
+                    let r = scan_directory(&mut db, dir, true)?;
+                    added += r.added_or_updated;
+                    skipped += r.skipped_unchanged;
+                    elapsed += r.elapsed_ms;
+                }
+                Ok((added, skipped, elapsed))
             })();
             match res {
-                Ok(r) => {
+                Ok((added, skipped, elapsed_ms)) => {
                     let _ = tx.send(BgEvent::ScanDone {
-                        added: r.added_or_updated,
-                        skipped: r.skipped_unchanged,
-                        elapsed_ms: r.elapsed_ms,
+                        added,
+                        skipped,
+                        elapsed_ms,
                         error: None,
                     });
                 }
@@ -2363,6 +2513,7 @@ impl AinsucaApp {
                         }
                         self.load_current_mood();
                         self.sync_upcoming();
+                        self.schedule_settings_save();
                     }
                 }
                 if self.snap.eos_events > self.last_eos {
@@ -3145,13 +3296,15 @@ impl AinsucaApp {
                 let label = t.title.clone();
                 self.queue.push(t);
                 self.sync_upcoming();
-                self.toast = format!("Añadida a la cola: {label}");
+                self.schedule_settings_save();
+                self.set_toast(format!("Añadida a la cola: {label}"));
             }
             Message::PlayNextTrack(t) => {
                 let label = t.title.clone();
                 self.queue.play_next(t);
                 self.sync_upcoming();
-                self.toast = format!("Sonará siguiente: {label}");
+                self.schedule_settings_save();
+                self.set_toast(format!("Sonará siguiente: {label}"));
             }
             Message::JumpQueue(idx) => {
                 if self.queue.jump_to(idx).is_ok() {
@@ -3161,16 +3314,19 @@ impl AinsucaApp {
             Message::RemoveQueue(idx) => {
                 if self.queue.remove_at_order_pos(idx).is_ok() {
                     self.sync_upcoming();
+                    self.schedule_settings_save();
                 }
             }
             Message::MoveQueueUp(idx) => {
                 if idx > 0 && self.queue.move_order(idx, idx - 1).is_ok() {
                     self.sync_upcoming();
+                    self.schedule_settings_save();
                 }
             }
             Message::MoveQueueDown(idx) => {
                 if idx + 1 < self.queue.len() && self.queue.move_order(idx, idx + 1).is_ok() {
                     self.sync_upcoming();
+                    self.schedule_settings_save();
                 }
             }
             Message::ClearQueue => {
@@ -3195,15 +3351,19 @@ impl AinsucaApp {
                 self.rich_info_sig.clear();
                 self.preferred_backdrop_key = None;
                 self.fallback_backdrop_key = None;
+                self.pending_restore_seek_ms = None;
+                self.schedule_settings_save();
             }
             Message::UndoQueue => {
                 if self.queue.undo() {
                     self.sync_upcoming();
+                    self.schedule_settings_save();
                 }
             }
             Message::RedoQueue => {
                 if self.queue.redo() {
                     self.sync_upcoming();
+                    self.schedule_settings_save();
                 }
             }
             Message::SelectRadioCategory(cat) => {
@@ -3247,12 +3407,20 @@ impl AinsucaApp {
                     let _ = self.engine.send(EngineCommand::Resume);
                 }
                 PlaybackState::Stopped => {
+                    let resume_ms = self.pending_restore_seek_ms.take();
                     if self.playing_remote {
                         if let Some(item) = self.current_streaming_item.clone() {
                             self.play_streaming_track(item);
+                            if let Some(ms) = resume_ms && ms > 0 {
+                                let _ = self.engine.send(EngineCommand::SeekMs(ms));
+                            }
                         }
                     } else if self.queue.current().is_some() {
                         self.play_current_from_queue();
+                        if let Some(ms) = resume_ms && ms > 0 {
+                            let _ = self.engine.send(EngineCommand::SeekMs(ms));
+                            self.snap.position_ms = ms;
+                        }
                     } else if !self.tracks.is_empty() {
                         self.play_collection(self.tracks.clone(), 0);
                     }
@@ -3368,9 +3536,41 @@ impl AinsucaApp {
                 }
             }
             Message::ScanPathChanged(p) => {
-                self.scan_path_input = p.clone();
-                self.ui_settings.music_dir = p;
-                self.schedule_settings_save();
+                self.scan_path_input = p;
+            }
+            Message::AddMusicDir => {
+                let raw = self.scan_path_input.trim().to_string();
+                let path = PathBuf::from(&raw);
+                if raw.is_empty() || !path.is_dir() {
+                    self.set_toast("Escribe la ruta de una carpeta existente");
+                } else if self
+                    .ui_settings
+                    .music_dirs
+                    .iter()
+                    .any(|d| Path::new(d) == path.as_path())
+                {
+                    self.set_toast("Esa carpeta ya está en la biblioteca");
+                } else {
+                    self.ui_settings.music_dirs.push(raw);
+                    self.ui_settings.music_dir =
+                        self.ui_settings.music_dirs.first().cloned().unwrap_or_default();
+                    self.scan_path_input.clear();
+                    self.flush_settings_and_session();
+                    self.start_scan();
+                }
+            }
+            Message::RemoveMusicDir(idx) => {
+                if idx < self.ui_settings.music_dirs.len() {
+                    let removed = self.ui_settings.music_dirs.remove(idx);
+                    self.ui_settings.music_dir =
+                        self.ui_settings.music_dirs.first().cloned().unwrap_or_default();
+                    let _ = self.db.delete_tracks_under_root(Path::new(&removed));
+                    self.duplicates = None;
+                    self.reload_library_views(true);
+                    self.refresh_suggested_playlists();
+                    self.flush_settings_and_session();
+                    self.set_toast(format!("Carpeta quitada (archivos intactos): {removed}"));
+                }
             }
             Message::StartScan => self.start_scan(),
             Message::StartReplayGain => self.start_replaygain_batch(),
@@ -4117,10 +4317,16 @@ impl AinsucaApp {
             }
             "scan" => {
                 if let Some(dir) = args.get("dir").and_then(serde_json::Value::as_str) {
-                    self.scan_path_input = dir.to_string();
+                    let p = PathBuf::from(dir);
+                    if p.is_dir() && !self.ui_settings.music_dirs.iter().any(|d| Path::new(d) == p.as_path()) {
+                        self.ui_settings.music_dirs.push(dir.to_string());
+                        self.ui_settings.music_dir =
+                            self.ui_settings.music_dirs.first().cloned().unwrap_or_default();
+                        self.flush_settings_and_session();
+                    }
                 }
                 self.start_scan();
-                (Ok(serde_json::json!({"scanning": self.scanning})), Task::none())
+                (Ok(serde_json::json!({"scanning": self.scanning, "folders": self.ui_settings.music_dirs})), Task::none())
             }
             other => (Err(format!("comando IPC desconocido: '{other}'")), Task::none()),
         }
@@ -7134,31 +7340,75 @@ impl AinsucaApp {
             .into()
         };
 
+        let mut folder_rows = column![].spacing(6);
+        if self.ui_settings.music_dirs.is_empty() {
+            folder_rows = folder_rows.push(
+                text("No hay carpetas seleccionadas. Ainsuca solo escaneará las carpetas que agregues aquí.")
+                    .size(theme::fs(12.0))
+                    .color(theme::TEXT_MUTED),
+            );
+        } else {
+            for (i, dir) in self.ui_settings.music_dirs.iter().enumerate() {
+                folder_rows = folder_rows.push(
+                    row![
+                        text(truncate(dir, if is_mobile { 30 } else { 64 }))
+                            .size(theme::fs(12.5))
+                            .color(theme::TEXT_SECONDARY)
+                            .width(Length::Fill),
+                        button(icon(Icon::Close, 13.0, theme::ACCENT_CORAL))
+                            .padding(5)
+                            .style(theme::ghost_icon_button_style)
+                            .on_press(Message::RemoveMusicDir(i)),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
+                );
+            }
+        }
+
+        let add_input = text_input("/ruta/a/carpeta/de/musica", &self.scan_path_input)
+            .on_input(Message::ScanPathChanged)
+            .on_submit(Message::AddMusicDir)
+            .padding([10, 14])
+            .size(13)
+            .width(Length::Fill)
+            .style(theme::search_input_style);
+        let add_btn = button(text("Agregar").size(12.5))
+            .padding([10, 14])
+            .style(theme::toggle_pill_style(true))
+            .on_press(Message::AddMusicDir);
+        let scan_btn = button(
+            text(if self.scanning {
+                "Escaneando…"
+            } else {
+                "Escanear"
+            })
+            .size(12.5),
+        )
+        .padding([10, 16])
+        .style(theme::hero_cta_button_style)
+        .on_press(Message::StartScan);
+        let folder_controls: Element<'_, Message> = if is_mobile {
+            column![
+                add_input,
+                row![add_btn, scan_btn].spacing(8),
+            ]
+            .spacing(8)
+            .into()
+        } else {
+            row![add_input, add_btn, scan_btn].spacing(8).into()
+        };
+
         let scan_card = container(
             column![
-                text("Carpeta de música local")
+                text("Carpetas de música local")
                     .size(15)
                     .color(theme::TEXT_PRIMARY),
-                row![
-                    text_input("/ruta/a/tu/musica", &self.scan_path_input)
-                        .on_input(Message::ScanPathChanged)
-                        .padding([10, 14])
-                        .size(13)
-                        .width(Length::Fill)
-                        .style(theme::search_input_style),
-                    button(
-                        text(if self.scanning {
-                            "Escaneando…"
-                        } else {
-                            "Escanear"
-                        })
-                        .size(13)
-                    )
-                    .padding([10, 18])
-                    .style(theme::hero_cta_button_style)
-                    .on_press(Message::StartScan),
-                ]
-                .spacing(10),
+                text("Solo se indexa y reproduce el contenido de las carpetas agregadas (no se escanea todo el equipo).")
+                    .size(theme::fs(11.0))
+                    .color(theme::TEXT_MUTED),
+                folder_rows,
+                folder_controls,
                 text(format!("SQLite: {}", self.db_path.display()))
                     .size(11)
                     .color(theme::TEXT_MUTED),

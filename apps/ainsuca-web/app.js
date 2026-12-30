@@ -30,16 +30,100 @@ const state = {
   streamItems: [],
   remoteAlbum: null,
   localTracks: [],
+  localFolders: [], // [{ id, name, source: 'android'|'idb'|'mem' }]
   queue: [],
   queueIdx: -1,
   shuffle: false,
   now: null,
+  pendingSeekSec: 0,
   lyrics: null,
   lyricsLoading: false,
   eqGains: JSON.parse(localStorage.getItem("ainsuca.eq") || "[0,0,0,0,0,0,0,0,0,0]"),
   accent: localStorage.getItem("ainsuca.accent") || "#f0a848",
   darkness: parseFloat(localStorage.getItem("ainsuca.darkness") || "0.78"),
 };
+
+const AUDIO_EXT_RE = /\.(mp3|flac|ogg|opus|m4a|aac|wav|alac|aiff)$/i;
+const hasAndroidBridge = () => typeof window.AinsucaAndroid === "object" && window.AinsucaAndroid !== null;
+
+function saveSession() {
+  try {
+    const serializableQ = state.queue.filter((t) => t && t.url && !t.url.startsWith("blob:"));
+    const nowUrl = state.now?.url;
+    const idx = nowUrl ? serializableQ.findIndex((t) => t.url === nowUrl) : -1;
+    localStorage.setItem("ainsuca.session", JSON.stringify({
+      queue: serializableQ,
+      queueIdx: idx,
+      now: state.now && !state.now.url?.startsWith("blob:") ? state.now : null,
+      positionSec: Number.isFinite(audio.currentTime) ? audio.currentTime : 0,
+      shuffle: state.shuffle,
+    }));
+  } catch { /* quota */ }
+}
+
+function restoreSession() {
+  try {
+    const raw = localStorage.getItem("ainsuca.session");
+    if (!raw) return;
+    const s = JSON.parse(raw);
+    state.shuffle = Boolean(s.shuffle);
+    document.getElementById("btn-shuffle")?.classList.toggle("active", state.shuffle);
+    if (Array.isArray(s.queue) && s.queue.length) {
+      state.queue = s.queue;
+      state.queueIdx = typeof s.queueIdx === "number" ? s.queueIdx : 0;
+    }
+    if (s.now && s.now.url) {
+      state.now = s.now;
+      state.pendingSeekSec = !s.now.isLive && Number.isFinite(s.positionSec) ? s.positionSec : 0;
+      updateMiniPlayer();
+      updateAmbientBg();
+      updateMediaSession();
+    }
+  } catch { /* ignore */ }
+}
+
+// IndexedDB para persistir FileSystemDirectoryHandle en Chrome/Edge/PWA
+function openFoldersDb() {
+  return new Promise((resolve, reject) => {
+    const req = indexedDB.open("ainsuca-folders", 1);
+    req.onupgradeneeded = () => req.result.createObjectStore("handles", { keyPath: "id" });
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+}
+async function idbGetFolders() {
+  try {
+    const db = await openFoldersDb();
+    return await new Promise((resolve) => {
+      const tx = db.transaction("handles", "readonly");
+      const r = tx.objectStore("handles").getAll();
+      r.onsuccess = () => resolve(r.result || []);
+      r.onerror = () => resolve([]);
+    });
+  } catch { return []; }
+}
+async function idbSaveFolder(entry) {
+  try {
+    const db = await openFoldersDb();
+    await new Promise((resolve) => {
+      const tx = db.transaction("handles", "readwrite");
+      tx.objectStore("handles").put(entry);
+      tx.oncomplete = resolve;
+      tx.onerror = resolve;
+    });
+  } catch { /* ignore */ }
+}
+async function idbRemoveFolder(id) {
+  try {
+    const db = await openFoldersDb();
+    await new Promise((resolve) => {
+      const tx = db.transaction("handles", "readwrite");
+      tx.objectStore("handles").delete(id);
+      tx.oncomplete = resolve;
+      tx.onerror = resolve;
+    });
+  } catch { /* ignore */ }
+}
 
 const audio = document.getElementById("audio-el");
 let audioCtx = null;
@@ -124,10 +208,18 @@ function updateMediaSession() {
   } catch { /* ignore */ }
 }
 
-function playItem(item) {
+function playItem(item, startAtSec = 0) {
   state.now = item;
+  state.pendingSeekSec = 0;
   audio.src = item.url;
   audio.crossOrigin = item.isLocal ? null : "anonymous";
+  if (startAtSec > 0 && !item.isLive) {
+    const applySeek = () => {
+      try { audio.currentTime = startAtSec; } catch { /* ignore */ }
+      audio.removeEventListener("loadedmetadata", applySeek);
+    };
+    audio.addEventListener("loadedmetadata", applySeek);
+  }
   audio.play().catch((err) => {
     // Fallback sin CORS si un stream radio bloquea Web Audio
     if (!item.isLocal && audio.crossOrigin) {
@@ -141,6 +233,7 @@ function playItem(item) {
   updateMiniPlayer();
   updateAmbientBg();
   updateMediaSession();
+  saveSession();
   if (!item.isLive) loadLyrics(item.artist, item.title);
   else state.lyrics = null;
   if (state.page === "now") renderNow();
@@ -196,6 +289,7 @@ function setQueueAndPlay(list, idx = 0) {
   state.queue = list.slice();
   state.queueIdx = idx;
   playItem(state.queue[idx]);
+  saveSession();
   if (state.page === "queue") renderQueue();
 }
 
@@ -458,22 +552,134 @@ function renderStreaming() {
   );
 }
 
-// --- Archivos locales en el dispositivo ---
+// --- Carpetas explícitas seleccionadas por el usuario (sin escaneo global del dispositivo) ---
+async function walkDirHandle(dirHandle, folderId, label, out, depth = 0) {
+  if (depth > 8 || out.length >= 4000) return;
+  for await (const [name, handle] of dirHandle.entries()) {
+    if (out.length >= 4000) break;
+    if (handle.kind === "directory") {
+      await walkDirHandle(handle, folderId, name, out, depth + 1);
+    } else if (handle.kind === "file" && AUDIO_EXT_RE.test(name)) {
+      const file = await handle.getFile();
+      const clean = name.replace(/\.[^.]+$/, "");
+      const parts = clean.split(" - ");
+      out.push({
+        title: parts.length > 1 ? parts.slice(1).join(" - ").trim() : clean,
+        artist: parts.length > 1 ? parts[0].trim() : label,
+        album: label,
+        art: "",
+        url: URL.createObjectURL(file),
+        folderUri: folderId,
+        isLocal: true,
+        isLive: false,
+      });
+    }
+  }
+}
+
+async function refreshLocalFoldersAndTracks() {
+  if (hasAndroidBridge()) {
+    try {
+      const folders = JSON.parse(window.AinsucaAndroid.getFolders() || "[]");
+      state.localFolders = folders.map((f) => ({ id: f.uri, name: f.name, source: "android" }));
+      const tracks = JSON.parse(window.AinsucaAndroid.scanFolders() || "[]");
+      state.localTracks = tracks;
+    } catch {
+      state.localFolders = [];
+      state.localTracks = [];
+    }
+    if (state.page === "local") renderLocal();
+    return;
+  }
+  const saved = await idbGetFolders();
+  state.localFolders = saved.map((e) => ({ id: e.id, name: e.name, source: "idb" }));
+  const collected = [];
+  for (const entry of saved) {
+    try {
+      const perm = await entry.handle.queryPermission({ mode: "read" });
+      if (perm === "granted") {
+        await walkDirHandle(entry.handle, entry.id, entry.name, collected);
+      }
+    } catch { /* user must re-grant */ }
+  }
+  if (collected.length || saved.length) state.localTracks = collected;
+  if (state.page === "local") renderLocal();
+}
+
+window.onAinsucaFoldersChanged = () => {
+  refreshLocalFoldersAndTracks().then(() => {
+    toast(`Carpetas actualizadas: ${state.localTracks.length} canciones`);
+  });
+};
+
+async function addLocalFolder() {
+  if (hasAndroidBridge()) {
+    window.AinsucaAndroid.pickFolder();
+    return;
+  }
+  if (typeof window.showDirectoryPicker === "function") {
+    try {
+      const handle = await window.showDirectoryPicker({ mode: "read" });
+      const id = `idb:${handle.name}:${Date.now()}`;
+      await idbSaveFolder({ id, name: handle.name, handle });
+      await refreshLocalFoldersAndTracks();
+      toast(`Carpeta agregada: ${handle.name} (${state.localTracks.length} canciones)`);
+    } catch { /* cancelled */ }
+    return;
+  }
+  document.getElementById("local-file-input").click();
+}
+
+async function removeLocalFolder(id) {
+  if (hasAndroidBridge()) {
+    window.AinsucaAndroid.removeFolder(id);
+    await refreshLocalFoldersAndTracks();
+    toast("Carpeta quitada (archivos del teléfono intactos)");
+    return;
+  }
+  if (id.startsWith("idb:")) {
+    await idbRemoveFolder(id);
+    await refreshLocalFoldersAndTracks();
+  } else {
+    state.localFolders = state.localFolders.filter((f) => f.id !== id);
+    state.localTracks = state.localTracks.filter((t) => t.folderUri !== id);
+    renderLocal();
+  }
+  toast("Carpeta quitada (archivos intactos)");
+}
+
 function renderLocal() {
   const el = document.getElementById("view-local");
+  const folderHtml = state.localFolders.length
+    ? state.localFolders.map((f) => `
+      <div class="list-row" style="background:rgba(255,255,255,0.03)">
+        <div class="grow"><div class="card-title">${esc(f.name)}</div><div class="card-sub">${f.source === "android" ? "Carpeta del teléfono (SAF)" : "Carpeta seleccionada"}</div></div>
+        <button class="pill-btn" data-rfolder="${esc(f.id)}">Quitar</button>
+      </div>`).join("")
+    : `<div class="subtitle">Ninguna carpeta agregada todavía. Solo se indexará lo que tú selecciones (no se escanea todo el dispositivo).</div>`;
+
   el.innerHTML = `
     <div class="view-header">
-      <div><h1>Canciones locales</h1><div class="subtitle">Reproduce MP3, FLAC, OGG, M4A o WAV desde tu teléfono o PC</div></div>
-      <button class="pill-btn primary" id="btn-pick-files">Elegir archivos</button>
+      <div><h1>Carpetas locales</h1><div class="subtitle">Agrega una o varias carpetas; Ainsuca nunca escanea todo tu dispositivo</div></div>
+      <div style="display:flex;gap:6px">
+        <button class="pill-btn primary" id="btn-add-folder">Agregar carpeta</button>
+        ${state.localFolders.length ? `<button class="pill-btn" id="btn-rescan-folders">Reescanear</button>` : ""}
+      </div>
     </div>
+    <div class="settings-card">${folderHtml}</div>
     ${state.localTracks.length ? state.localTracks.map((t, i) => `
       <div class="list-row ${state.now?.url === t.url ? "active" : ""}" data-lidx="${i}">
         <span class="idx">${i + 1}</span>
-        <div class="grow"><div class="card-title">${esc(t.title)}</div><div class="card-sub">${esc(t.artist)}</div></div>
-      </div>`).join("") : `<div class="empty">Pulsa «Elegir archivos» para cargar música guardada en tu dispositivo.</div>`}
+        <div class="grow"><div class="card-title">${esc(t.title)}</div><div class="card-sub">${esc(t.artist)} · ${esc(t.album || "")}</div></div>
+      </div>`).join("") : `<div class="empty">Pulsa «Agregar carpeta» para elegir qué carpetas de música reproducir.</div>`}
   `;
-  document.getElementById("btn-pick-files").addEventListener("click", () =>
-    document.getElementById("local-file-input").click()
+  document.getElementById("btn-add-folder").addEventListener("click", addLocalFolder);
+  document.getElementById("btn-rescan-folders")?.addEventListener("click", async () => {
+    await refreshLocalFoldersAndTracks();
+    toast(`Escaneo listo: ${state.localTracks.length} canciones`);
+  });
+  el.querySelectorAll("[data-rfolder]").forEach((b) =>
+    b.addEventListener("click", () => removeLocalFolder(b.dataset.rfolder))
   );
   el.querySelectorAll("[data-lidx]").forEach((r) =>
     r.addEventListener("click", () => setQueueAndPlay(state.localTracks, Number(r.dataset.lidx)))
@@ -481,22 +687,29 @@ function renderLocal() {
 }
 
 document.getElementById("local-file-input").addEventListener("change", (ev) => {
-  const files = Array.from(ev.target.files || []);
+  const files = Array.from(ev.target.files || []).filter((f) => AUDIO_EXT_RE.test(f.name) || f.type.startsWith("audio/"));
+  if (!files.length) return;
+  const rel = files[0].webkitRelativePath || "Carpeta";
+  const folderName = rel.split("/")[0] || "Carpeta";
+  const folderId = `mem:${folderName}:${Date.now()}`;
   const added = files.map((f) => {
     const clean = f.name.replace(/\.[^.]+$/, "");
     const parts = clean.split(" - ");
     return {
       title: parts.length > 1 ? parts.slice(1).join(" - ").trim() : clean,
-      artist: parts.length > 1 ? parts[0].trim() : "Archivo local",
-      album: "Dispositivo",
+      artist: parts.length > 1 ? parts[0].trim() : folderName,
+      album: folderName,
       art: "",
       url: URL.createObjectURL(f),
+      folderUri: folderId,
       isLocal: true,
       isLive: false,
     };
   });
+  state.localFolders.push({ id: folderId, name: folderName, source: "mem" });
   state.localTracks = state.localTracks.concat(added);
-  if (added.length) toast(`${added.length} canciones cargadas`);
+  toast(`Carpeta «${folderName}»: ${added.length} canciones`);
+  ev.target.value = "";
   renderLocal();
 });
 
@@ -632,6 +845,7 @@ function renderQueue() {
   document.getElementById("btn-clear-q").addEventListener("click", () => {
     state.queue = [];
     state.queueIdx = -1;
+    saveSession();
     renderQueue();
   });
   el.querySelectorAll("[data-qidx]").forEach((r) =>
@@ -721,8 +935,12 @@ document.getElementById("btn-lyrics-shortcut").addEventListener("click", () => {
 document.getElementById("btn-play").addEventListener("click", () => {
   ensureAudioGraph();
   if (audio.paused) {
-    if (!audio.src && state.queue.length) playItem(state.queue[0]);
-    else audio.play().catch(() => {});
+    if (!audio.src) {
+      if (state.now?.url) playItem(state.now, state.pendingSeekSec || 0);
+      else if (state.queue.length) playItem(state.queue[0]);
+    } else {
+      audio.play().catch(() => {});
+    }
   } else audio.pause();
 });
 document.getElementById("btn-prev").addEventListener("click", prevTrack);
@@ -730,6 +948,7 @@ document.getElementById("btn-next").addEventListener("click", nextTrack);
 document.getElementById("btn-shuffle").addEventListener("click", (e) => {
   state.shuffle = !state.shuffle;
   e.currentTarget.classList.toggle("active", state.shuffle);
+  saveSession();
 });
 document.getElementById("btn-mute").addEventListener("click", () => {
   audio.muted = !audio.muted;
@@ -761,7 +980,10 @@ audio.addEventListener("play", () => {
 audio.addEventListener("pause", () => {
   document.getElementById("icon-play").classList.remove("hidden");
   document.getElementById("icon-pause").classList.add("hidden");
+  saveSession();
 });
+window.addEventListener("pagehide", saveSession);
+window.addEventListener("beforeunload", saveSession);
 audio.addEventListener("ended", () => {
   if (!state.now?.isLive) nextTrack();
 });
@@ -811,4 +1033,6 @@ if ("serviceWorker" in navigator && (location.protocol === "https:" || location.
 }
 
 // Carga inicial
+restoreSession();
+refreshLocalFoldersAndTracks();
 loadRadio();

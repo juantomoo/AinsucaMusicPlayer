@@ -8,9 +8,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use agent_cli::{
-    LyricsCmd, PlaylistCmd, QueueCmd, RadioCmd, StreamCmd, default_socket_path, handle_discover,
-    handle_info, handle_lyrics, handle_playlist, handle_queue, handle_radio, handle_stream,
-    ipc_call, parse_seek_arg, parse_toggle_arg, print_val,
+    FoldersCmd, LyricsCmd, PlaylistCmd, QueueCmd, RadioCmd, StreamCmd, default_socket_path,
+    handle_discover, handle_folders, handle_info, handle_lyrics, handle_playlist, handle_queue,
+    handle_radio, handle_stream, ipc_call, parse_seek_arg, parse_toggle_arg, print_val,
 };
 use ainsuca_audio::{
     EQ_BAND_COUNT, EngineCommand, EngineHandle, PlayItem, PlaybackState, measure_file_loudness,
@@ -183,6 +183,11 @@ enum Commands {
         cmd: String,
         #[arg(default_value = "{}")]
         args: String,
+    },
+    /// Gestiona las carpetas locales explícitas (agregar, quitar, listar, escanear).
+    Folders {
+        #[command(subcommand)]
+        sub: FoldersCmd,
     },
     /// Gestión remota de la cola en `ainsuca-desktop`.
     Queue {
@@ -872,6 +877,7 @@ fn main() -> Result<()> {
             let parsed: Value = serde_json::from_str(&args).context("args JSON inválido")?;
             print_val(&ipc_call(&socket, &cmd, parsed)?, as_json)?;
         }
+        Commands::Folders { sub } => handle_folders(&db_path, sub, as_json)?,
         Commands::Queue { sub } => handle_queue(&socket, sub, as_json)?,
         Commands::Playlist { sub } => handle_playlist(&db_path, &socket, sub, as_json)?,
         Commands::Radio { sub } => handle_radio(&socket, sub, as_json)?,

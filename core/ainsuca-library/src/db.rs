@@ -248,6 +248,45 @@ impl LibraryDb {
         Ok(deleted)
     }
 
+    pub fn list_all_paths(&self) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare("SELECT path FROM tracks")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Elimina de SQLite únicamente las referencias de pistas dentro de `root` (nunca borra archivos).
+    pub fn delete_tracks_under_root(&mut self, root: &Path) -> Result<usize> {
+        let all = self.list_all_paths()?;
+        let victims: Vec<String> = all
+            .into_iter()
+            .filter(|p| Path::new(p).starts_with(root))
+            .collect();
+        if victims.is_empty() {
+            return Ok(0);
+        }
+        self.delete_paths(&victims)
+    }
+
+    /// Elimina de SQLite referencias de pistas que no pertenezcan a ninguna carpeta en `roots`.
+    pub fn delete_tracks_outside_roots(&mut self, roots: &[std::path::PathBuf]) -> Result<usize> {
+        let all = self.list_all_paths()?;
+        let victims: Vec<String> = all
+            .into_iter()
+            .filter(|p| {
+                let path = Path::new(p);
+                !roots.iter().any(|r| path.starts_with(r))
+            })
+            .collect();
+        if victims.is_empty() {
+            return Ok(0);
+        }
+        self.delete_paths(&victims)
+    }
+
     pub fn get_track_by_path(&self, path: &str) -> Result<Option<Track>> {
         let sql = format!("SELECT {TRACK_COLUMNS} FROM tracks WHERE path = ?1");
         let mut stmt = self.conn.prepare(&sql)?;

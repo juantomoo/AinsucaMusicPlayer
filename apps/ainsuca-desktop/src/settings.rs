@@ -202,6 +202,7 @@ pub struct UiSettings {
     /// Intensidad de los halos de color del fondo Obsidian (0.0 = apagado).
     pub halo_intensity: f32,
     pub music_dir: String,
+    pub music_dirs: Vec<String>,
     pub downloads_dir: String,
 }
 
@@ -245,6 +246,12 @@ pub fn default_downloads_dir() -> String {
 
 impl Default for UiSettings {
     fn default() -> Self {
+        let def_dir = default_music_dir();
+        let music_dirs = if def_dir.is_empty() {
+            Vec::new()
+        } else {
+            vec![def_dir.clone()]
+        };
         Self {
             theme_preset: ThemePreset::ObsidianAmber,
             accent_preset: AccentPreset::Amber,
@@ -254,7 +261,8 @@ impl Default for UiSettings {
             backdrop_enabled: true,
             backdrop_darkness: 0.78,
             halo_intensity: 0.42,
-            music_dir: default_music_dir(),
+            music_dir: def_dir,
+            music_dirs,
             downloads_dir: default_downloads_dir(),
         }
     }
@@ -300,8 +308,18 @@ impl UiSettings {
         if let Some(v) = map.get("ui.halo_intensity").and_then(|x| x.parse::<f32>().ok()) {
             s.halo_intensity = v.clamp(0.0, 1.0);
         }
-        if let Some(v) = map.get("paths.music_dir").filter(|x| !x.trim().is_empty()) {
+        if let Some(raw_dirs) = map.get("paths.music_dirs")
+            && let Ok(parsed) = serde_json::from_str::<Vec<String>>(raw_dirs)
+        {
+            s.music_dirs = parsed
+                .into_iter()
+                .map(|d| d.trim().to_string())
+                .filter(|d| !d.is_empty())
+                .collect();
+            s.music_dir = s.music_dirs.first().cloned().unwrap_or_default();
+        } else if let Some(v) = map.get("paths.music_dir").filter(|x| !x.trim().is_empty()) {
             s.music_dir = v.clone();
+            s.music_dirs = vec![v.clone()];
         }
         if let Some(v) = map.get("paths.downloads_dir").filter(|x| !x.trim().is_empty()) {
             s.downloads_dir = v.clone();
@@ -310,6 +328,8 @@ impl UiSettings {
     }
 
     pub fn save_to_db(&self, db: &mut LibraryDb) {
+        let primary_dir = self.music_dirs.first().cloned().unwrap_or_default();
+        let dirs_json = serde_json::to_string(&self.music_dirs).unwrap_or_else(|_| "[]".into());
         let pairs: Vec<(&str, String)> = vec![
             ("ui.theme", self.theme_preset.key().to_string()),
             ("ui.accent", self.accent_preset.key().to_string()),
@@ -322,7 +342,8 @@ impl UiSettings {
             ),
             ("ui.backdrop_darkness", format!("{:.2}", self.backdrop_darkness)),
             ("ui.halo_intensity", format!("{:.2}", self.halo_intensity)),
-            ("paths.music_dir", self.music_dir.clone()),
+            ("paths.music_dir", primary_dir),
+            ("paths.music_dirs", dirs_json),
             ("paths.downloads_dir", self.downloads_dir.clone()),
         ];
         let _ = db.set_settings_batch(&pairs);
