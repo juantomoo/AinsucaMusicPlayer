@@ -22,7 +22,7 @@ const ACCENTS = {
 };
 
 const state = {
-  page: "radio",
+  page: "local",
   stage: "cover",
   radioCat: "colombia",
   streamSource: "audius",
@@ -35,6 +35,11 @@ const state = {
   queueIdx: -1,
   shuffle: false,
   now: null,
+  isPlaying: false,
+  nativeLoaded: false,
+  localScanning: false,
+  curSec: 0,
+  durSec: 0,
   pendingSeekSec: 0,
   lyrics: null,
   lyricsLoading: false,
@@ -45,6 +50,7 @@ const state = {
 
 const AUDIO_EXT_RE = /\.(mp3|flac|ogg|opus|m4a|aac|wav|alac|aiff)$/i;
 const hasAndroidBridge = () => typeof window.AinsucaAndroid === "object" && window.AinsucaAndroid !== null;
+const hasNativeAudio = () => hasAndroidBridge() && typeof window.AinsucaAndroid.hasNativeAudio === "function" && window.AinsucaAndroid.hasNativeAudio();
 
 function saveSession() {
   try {
@@ -159,34 +165,89 @@ function esc(str) {
 }
 
 function ensureAudioGraph() {
-  if (audioCtx) {
-    if (audioCtx.state === "suspended") audioCtx.resume().catch(() => {});
-    return;
+  // En Android APK usamos el Equalizer nativo vinculado a MediaPlayer (cero silencio CORS).
+  // En navegadores web NUNCA interceptamos <audio> con createMediaElementSource por defecto
+  // porque eso silencia permanentemente emisoras y streams sin cabeceras CORS.
+  return;
+}
+
+function syncPlayIcon(playing) {
+  state.isPlaying = playing;
+  document.getElementById("icon-play").classList.toggle("hidden", playing);
+  document.getElementById("icon-pause").classList.toggle("hidden", !playing);
+}
+
+function syncProgressUi(cur, dur) {
+  state.curSec = cur;
+  state.durSec = dur;
+  document.getElementById("time-cur").textContent = state.now?.isLive ? "LIVE" : fmtTime(cur);
+  document.getElementById("time-dur").textContent = state.now?.isLive ? "∞" : fmtTime(dur);
+  if (dur > 0) {
+    document.getElementById("seek-slider").value = String(Math.round((cur / dur) * 1000));
   }
-  try {
-    const Ctx = window.AudioContext || window.webkitAudioContext;
-    if (!Ctx) return;
-    audioCtx = new Ctx();
-    const src = audioCtx.createMediaElementSource(audio);
-    let prev = src;
-    eqNodes = EQ_FREQS.map((freq, i) => {
-      const f = audioCtx.createBiquadFilter();
-      f.type = i === 0 ? "lowshelf" : i === EQ_FREQS.length - 1 ? "highshelf" : "peaking";
-      f.frequency.value = freq;
-      f.Q.value = 1.4;
-      f.gain.value = state.eqGains[i] || 0;
-      prev.connect(f);
-      prev = f;
-      return f;
-    });
-    analyser = audioCtx.createAnalyser();
-    analyser.fftSize = 128;
-    prev.connect(analyser);
-    analyser.connect(audioCtx.destination);
-  } catch {
-    // Algunos streams sin CORS no permiten AudioContext; audio sigue sonando normal.
+  if (state.page === "now" && state.stage === "lyrics" && state.lyrics?.synced) {
+    const cues = state.lyrics.cues;
+    let activeIdx = 0;
+    for (let i = 0; i < cues.length; i++) {
+      if (cues[i].time <= cur) activeIdx = i;
+      else break;
+    }
+    const box = document.getElementById("lyrics-box");
+    if (box) {
+      box.querySelectorAll(".lyric-line").forEach((el, i) => {
+        el.classList.toggle("active", i === activeIdx);
+        el.classList.toggle("near", Math.abs(i - activeIdx) === 1);
+      });
+      const activeEl = box.querySelector(".lyric-line.active");
+      if (activeEl) activeEl.scrollIntoView({ block: "center", behavior: "smooth" });
+    }
   }
 }
+
+window.onAinsucaNativeState = (ev) => {
+  if (!ev) return;
+  if (ev.state === "playing") {
+    syncPlayIcon(true);
+    syncProgressUi(ev.currentTime || 0, ev.duration || 0);
+  } else if (ev.state === "buffering") {
+    syncPlayIcon(true);
+  } else if (ev.state === "paused") {
+    syncPlayIcon(false);
+    syncProgressUi(ev.currentTime || 0, ev.duration || 0);
+    saveSession();
+  } else if (ev.state === "ended") {
+    syncPlayIcon(false);
+    state.nativeLoaded = false;
+    if (!state.now?.isLive) nextTrack();
+  } else if (ev.state === "error") {
+    syncPlayIcon(false);
+    state.nativeLoaded = false;
+    toast(ev.error || "No se pudo reproducir el audio");
+  }
+};
+
+window.onAinsucaNativeMeta = (meta) => {
+  if (!meta) return;
+  state.now = {
+    title: meta.title || "Audio",
+    artist: meta.artist || "Ainsuca",
+    album: meta.album || "",
+    url: meta.url || "",
+    isLive: Boolean(meta.isLive),
+    art: "",
+  };
+  state.nativeLoaded = true;
+  updateMiniPlayer();
+  updateAmbientBg();
+  if (state.page === "now") renderNow();
+};
+
+window.onAinsucaNativeAction = (action) => {
+  if (action === "next") nextTrack();
+  else if (action === "prev") prevTrack();
+};
+
+window.ainsucaNavigate = (page) => navigate(page);
 
 function updateMediaSession() {
   if (!("mediaSession" in navigator) || !state.now) return;
@@ -211,25 +272,36 @@ function updateMediaSession() {
 function playItem(item, startAtSec = 0) {
   state.now = item;
   state.pendingSeekSec = 0;
-  audio.src = item.url;
-  audio.crossOrigin = item.isLocal ? null : "anonymous";
-  if (startAtSec > 0 && !item.isLive) {
-    const applySeek = () => {
-      try { audio.currentTime = startAtSec; } catch { /* ignore */ }
-      audio.removeEventListener("loadedmetadata", applySeek);
-    };
-    audio.addEventListener("loadedmetadata", applySeek);
-  }
-  audio.play().catch((err) => {
-    // Fallback sin CORS si un stream radio bloquea Web Audio
-    if (!item.isLocal && audio.crossOrigin) {
-      audio.removeAttribute("crossorigin");
-      audio.src = item.url;
-      audio.play().catch(() => toast(`No se pudo reproducir: ${err.message || item.title}`));
-    } else {
-      toast(`No se pudo reproducir: ${item.title}`);
+  state.curSec = startAtSec > 0 ? startAtSec : 0;
+  state.durSec = 0;
+  if (hasNativeAudio()) {
+    const targetSrc = item.docUri || item.url;
+    state.nativeLoaded = true;
+    window.AinsucaAndroid.setEqGains(JSON.stringify(state.eqGains));
+    window.AinsucaAndroid.playMedia(
+      targetSrc,
+      item.title || "Ainsuca",
+      item.artist || "",
+      item.album || "",
+      Boolean(item.isLive),
+      startAtSec > 0 ? startAtSec : 0
+    );
+    syncPlayIcon(true);
+  } else {
+    audio.removeAttribute("crossorigin");
+    audio.src = item.url;
+    if (startAtSec > 0 && !item.isLive) {
+      const applySeek = () => {
+        try { audio.currentTime = startAtSec; } catch { /* ignore */ }
+        audio.removeEventListener("loadedmetadata", applySeek);
+      };
+      audio.addEventListener("loadedmetadata", applySeek);
     }
-  });
+    audio.play().catch((err) => {
+      syncPlayIcon(false);
+      toast(`No se pudo reproducir: ${err.message || item.title}`);
+    });
+  }
   updateMiniPlayer();
   updateAmbientBg();
   updateMediaSession();
@@ -268,8 +340,9 @@ function updateAmbientBg() {
 }
 
 function prevTrack() {
-  if (audio.currentTime > 3 && !state.now?.isLive) {
-    audio.currentTime = 0;
+  if (state.curSec > 3 && !state.now?.isLive) {
+    if (hasNativeAudio()) window.AinsucaAndroid.seekMedia(0);
+    else audio.currentTime = 0;
     return;
   }
   if (state.queue.length === 0) return;
@@ -383,7 +456,7 @@ function bindRadioFilters() {
 function coverHtml(art, label) {
   const ch = esc((label || "A")[0].toUpperCase());
   if (!art) return `<div class="cover">${ch}</div>`;
-  return `<div class="cover-wrap"><img class="cover" src="${esc(art)}" alt="" loading="lazy" onerror="this.remove();this.nextElementSibling.style.display='grid'" /><div class="cover cover-fb" style="display:none">${ch}</div></div>`;
+  return `<div class="cover-wrap"><img class="cover" src="${esc(art)}" alt="" loading="lazy" onerror="const s=this.nextElementSibling;if(s)s.style.display='grid';this.remove()" /><div class="cover cover-fb" style="display:none">${ch}</div></div>`;
 }
 
 function renderRadio() {
@@ -583,18 +656,29 @@ async function walkDirHandle(dirHandle, folderId, label, out, depth = 0) {
   }
 }
 
-async function refreshLocalFoldersAndTracks() {
+async function refreshLocalFoldersAndTracks(forceScan = true) {
   if (hasAndroidBridge()) {
     try {
       const folders = JSON.parse(window.AinsucaAndroid.getFolders() || "[]");
       state.localFolders = folders.map((f) => ({ id: f.uri, name: f.name, source: "android" }));
-      const tracks = JSON.parse(window.AinsucaAndroid.scanFolders() || "[]");
-      state.localTracks = tracks;
+      if (typeof window.AinsucaAndroid.getCachedTracks === "function") {
+        const cached = JSON.parse(window.AinsucaAndroid.getCachedTracks() || "[]");
+        state.localTracks = Array.isArray(cached) ? cached : [];
+      } else {
+        state.localTracks = JSON.parse(window.AinsucaAndroid.scanFolders() || "[]");
+      }
+      if (state.page === "local") renderLocal();
+      if (forceScan && state.localFolders.length && typeof window.AinsucaAndroid.scanFoldersAsync === "function") {
+        state.localScanning = true;
+        if (state.page === "local") renderLocal();
+        window.AinsucaAndroid.scanFoldersAsync();
+      }
     } catch {
       state.localFolders = [];
       state.localTracks = [];
+      state.localScanning = false;
+      if (state.page === "local") renderLocal();
     }
-    if (state.page === "local") renderLocal();
     return;
   }
   const saved = await idbGetFolders();
@@ -612,10 +696,19 @@ async function refreshLocalFoldersAndTracks() {
   if (state.page === "local") renderLocal();
 }
 
+window.onAinsucaTracksReady = (tracks) => {
+  state.localScanning = false;
+  state.localTracks = Array.isArray(tracks) ? tracks : [];
+  if (state.page === "local") renderLocal();
+  if (window._ainsucaNotifyScan) {
+    window._ainsucaNotifyScan = false;
+    toast(`Escaneo listo: ${state.localTracks.length} canciones`);
+  }
+};
+
 window.onAinsucaFoldersChanged = () => {
-  refreshLocalFoldersAndTracks().then(() => {
-    toast(`Carpetas actualizadas: ${state.localTracks.length} canciones`);
-  });
+  window._ainsucaNotifyScan = true;
+  refreshLocalFoldersAndTracks(true);
 };
 
 async function addLocalFolder() {
@@ -677,10 +770,28 @@ function renderLocal() {
       <div class="list-row ${state.now?.url === t.url ? "active" : ""}" data-lidx="${i}">
         <span class="idx">${i + 1}</span>
         <div class="grow"><div class="card-title">${esc(t.title)}</div><div class="card-sub">${esc(t.artist)} · ${esc(t.album || "")}</div></div>
-      </div>`).join("") : `<div class="empty">Pulsa «Agregar carpeta» para elegir qué carpetas de música reproducir.</div>`}
+      </div>`).join("") : `
+      <div class="empty">
+        ${state.localScanning
+          ? "Indexando tus carpetas seleccionadas en segundo plano…"
+          : "Pulsa «Agregar carpeta» para elegir qué carpetas de música reproducir."}
+        <div style="display:flex;gap:8px;justify-content:center;margin-top:14px">
+          <button class="pill-btn accent" id="btn-go-stream">Explorar Stream</button>
+          <button class="pill-btn" id="btn-go-radio">Ir a Radio</button>
+        </div>
+      </div>`}
   `;
+  document.getElementById("btn-go-stream")?.addEventListener("click", () => navigate("streaming"));
+  document.getElementById("btn-go-radio")?.addEventListener("click", () => navigate("radio"));
   document.getElementById("btn-add-folder").addEventListener("click", addLocalFolder);
   document.getElementById("btn-rescan-folders")?.addEventListener("click", async () => {
+    if (hasAndroidBridge() && typeof window.AinsucaAndroid.scanFoldersAsync === "function") {
+      window._ainsucaNotifyScan = true;
+      state.localScanning = true;
+      renderLocal();
+      window.AinsucaAndroid.scanFoldersAsync();
+      return;
+    }
     await refreshLocalFoldersAndTracks();
     toast(`Escaneo listo: ${state.localTracks.length} canciones`);
   });
@@ -793,7 +904,10 @@ function renderNow() {
   bindStageBtns();
   el.querySelectorAll("[data-ltime]").forEach((b) =>
     b.addEventListener("click", () => {
-      if (!state.now?.isLive) audio.currentTime = Number(b.dataset.ltime);
+      if (!state.now?.isLive) {
+        if (hasNativeAudio()) window.AinsucaAndroid.seekMedia(Number(b.dataset.ltime));
+        else audio.currentTime = Number(b.dataset.ltime);
+      }
     })
   );
   if (state.stage === "visuals") startViz();
@@ -817,13 +931,14 @@ function startViz() {
   const bins = new Uint8Array(analyser ? analyser.frequencyBinCount : 48);
   const draw = () => {
     ctx.clearRect(0, 0, canvas.width, canvas.height);
-    if (analyser && !audio.paused) analyser.getByteFrequencyData(bins);
+    const playing = hasNativeAudio() ? state.isPlaying : !audio.paused;
+    if (analyser && playing) analyser.getByteFrequencyData(bins);
     const barW = canvas.width / 32;
     const t = performance.now() / 350;
     for (let i = 0; i < 32; i++) {
-      const val = analyser && !audio.paused && bins[i] > 0
+      const val = analyser && playing && bins[i] > 0
         ? bins[i] / 255
-        : (audio.paused ? 0.08 : 0.25 + 0.2 * Math.abs(Math.sin(t + i * 0.45)));
+        : (!playing ? 0.08 : 0.25 + 0.2 * Math.abs(Math.sin(t + i * 0.45)));
       const h = Math.max(8, val * (canvas.height - 24));
       ctx.fillStyle = state.accent;
       ctx.globalAlpha = 0.4 + val * 0.6;
@@ -879,7 +994,7 @@ function renderEq() {
   el.querySelectorAll("[data-eqp]").forEach((b) =>
     b.addEventListener("click", () => {
       state.eqGains = EQ_PRESETS[b.dataset.eqp].slice();
-      state.eqGains.forEach((g, i) => { if (eqNodes[i]) eqNodes[i].gain.value = g; });
+      if (hasNativeAudio()) window.AinsucaAndroid.setEqGains(JSON.stringify(state.eqGains));
       localStorage.setItem("ainsuca.eq", JSON.stringify(state.eqGains));
       renderEq();
     })
@@ -889,7 +1004,7 @@ function renderEq() {
       const i = Number(inp.dataset.eqi);
       const val = Number(inp.value);
       state.eqGains[i] = val;
-      if (eqNodes[i]) eqNodes[i].gain.value = val;
+      if (hasNativeAudio()) window.AinsucaAndroid.setEqGains(JSON.stringify(state.eqGains));
       document.getElementById(`eql-${i}`).textContent = `${val >= 0 ? "+" : ""}${val.toFixed(1)} dB`;
       localStorage.setItem("ainsuca.eq", JSON.stringify(state.eqGains));
     })
@@ -932,20 +1047,31 @@ function renderSettings() {
 document.querySelectorAll(".nav-btn").forEach((b) =>
   b.addEventListener("click", () => navigate(b.dataset.page))
 );
-document.getElementById("btn-brand").addEventListener("click", () => navigate("radio"));
+document.getElementById("btn-brand").addEventListener("click", () => navigate("local"));
 document.getElementById("btn-open-now").addEventListener("click", () => navigate("now"));
 document.getElementById("btn-lyrics-shortcut").addEventListener("click", () => {
   state.stage = "lyrics";
   navigate("now");
 });
 document.getElementById("btn-play").addEventListener("click", () => {
-  ensureAudioGraph();
+  if (hasNativeAudio()) {
+    if (state.isPlaying) {
+      window.AinsucaAndroid.pauseMedia();
+    } else if (state.nativeLoaded && !state.pendingSeekSec) {
+      window.AinsucaAndroid.resumeMedia();
+    } else if (state.now) {
+      playItem(state.now, state.pendingSeekSec || 0);
+    } else if (state.queue.length) {
+      playItem(state.queue[0]);
+    }
+    return;
+  }
   if (audio.paused) {
     if (!audio.src) {
       if (state.now?.url) playItem(state.now, state.pendingSeekSec || 0);
       else if (state.queue.length) playItem(state.queue[0]);
     } else {
-      audio.play().catch(() => {});
+      audio.play().catch((err) => toast(`No se pudo reproducir: ${err.message}`));
     }
   } else audio.pause();
 });
@@ -957,36 +1083,47 @@ document.getElementById("btn-shuffle").addEventListener("click", (e) => {
   saveSession();
 });
 document.getElementById("btn-mute").addEventListener("click", () => {
-  audio.muted = !audio.muted;
-  toast(audio.muted ? "Silenciado" : "Sonido activo");
+  const nextMuted = hasNativeAudio() ? !Boolean(window._ainsucaMuted) : !audio.muted;
+  window._ainsucaMuted = nextMuted;
+  if (hasNativeAudio()) window.AinsucaAndroid.setMuted(nextMuted);
+  else audio.muted = nextMuted;
+  toast(nextMuted ? "Silenciado" : "Sonido activo");
 });
 document.getElementById("vol-slider").addEventListener("input", (e) => {
-  audio.volume = Number(e.target.value) / 100;
+  const v = Number(e.target.value) / 100;
+  if (hasNativeAudio()) window.AinsucaAndroid.setVolume(v);
+  else audio.volume = v;
 });
 document.getElementById("seek-slider").addEventListener("input", (e) => {
-  if (!state.now?.isLive && Number.isFinite(audio.duration) && audio.duration > 0) {
-    audio.currentTime = (Number(e.target.value) / 1000) * audio.duration;
+  if (!state.now?.isLive && state.durSec > 0) {
+    const t = (Number(e.target.value) / 1000) * state.durSec;
+    if (hasNativeAudio()) window.AinsucaAndroid.seekMedia(t);
+    else audio.currentTime = t;
   }
 });
 document.getElementById("global-search").addEventListener("keydown", (e) => {
   if (e.key !== "Enter") return;
   const q = e.target.value.trim();
-  if (state.page === "streaming") loadStreaming(q);
-  else {
-    navigate("radio");
+  if (state.page === "radio") {
     loadRadio(q);
+  } else {
+    navigate("streaming");
+    loadStreaming(q);
   }
 });
 
 audio.addEventListener("play", () => {
-  ensureAudioGraph();
-  document.getElementById("icon-play").classList.add("hidden");
-  document.getElementById("icon-pause").classList.remove("hidden");
+  syncPlayIcon(true);
 });
 audio.addEventListener("pause", () => {
-  document.getElementById("icon-play").classList.remove("hidden");
-  document.getElementById("icon-pause").classList.add("hidden");
+  syncPlayIcon(false);
   saveSession();
+});
+audio.addEventListener("error", () => {
+  if (!hasNativeAudio() && state.now) {
+    syncPlayIcon(false);
+    toast(`Error reproduciendo: ${state.now.title}`);
+  }
 });
 window.addEventListener("pagehide", saveSession);
 window.addEventListener("beforeunload", saveSession);
@@ -994,29 +1131,8 @@ audio.addEventListener("ended", () => {
   if (!state.now?.isLive) nextTrack();
 });
 audio.addEventListener("timeupdate", () => {
-  const cur = audio.currentTime || 0;
-  const dur = state.now?.isLive ? 0 : (audio.duration || 0);
-  document.getElementById("time-cur").textContent = state.now?.isLive ? "LIVE" : fmtTime(cur);
-  document.getElementById("time-dur").textContent = state.now?.isLive ? "∞" : fmtTime(dur);
-  if (dur > 0) {
-    document.getElementById("seek-slider").value = String(Math.round((cur / dur) * 1000));
-  }
-  if (state.page === "now" && state.stage === "lyrics" && state.lyrics?.synced) {
-    const cues = state.lyrics.cues;
-    let activeIdx = 0;
-    for (let i = 0; i < cues.length; i++) {
-      if (cues[i].time <= cur) activeIdx = i;
-      else break;
-    }
-    const box = document.getElementById("lyrics-box");
-    if (box) {
-      box.querySelectorAll(".lyric-line").forEach((el, i) => {
-        el.classList.toggle("active", i === activeIdx);
-        el.classList.toggle("near", Math.abs(i - activeIdx) === 1);
-      });
-      const activeEl = box.querySelector(".lyric-line.active");
-      if (activeEl) activeEl.scrollIntoView({ block: "center", behavior: "smooth" });
-    }
+  if (!hasNativeAudio()) {
+    syncProgressUi(audio.currentTime || 0, state.now?.isLive ? 0 : (audio.duration || 0));
   }
 });
 
@@ -1038,7 +1154,7 @@ if ("serviceWorker" in navigator && (location.protocol === "https:" || location.
   navigator.serviceWorker.register("./sw.js").catch(() => {});
 }
 
-// Carga inicial
+// Carga inicial: Biblioteca local primero → Streaming → Radio
 restoreSession();
+renderLocal();
 refreshLocalFoldersAndTracks();
-loadRadio();

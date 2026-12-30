@@ -3,17 +3,31 @@ package org.ainsuca.player;
 import android.annotation.SuppressLint;
 import android.app.Activity;
 import android.content.ContentResolver;
+import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.database.Cursor;
 import android.graphics.Color;
+import android.media.AudioAttributes;
+import android.media.AudioFocusRequest;
+import android.media.AudioManager;
+import android.media.MediaMetadata;
+import android.media.MediaPlayer;
+import android.media.audiofx.Equalizer;
+import android.media.session.MediaSession;
+import android.media.session.PlaybackState;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.os.ParcelFileDescriptor;
+import android.os.PowerManager;
 import android.provider.DocumentsContract;
+import android.util.Log;
 import android.view.Window;
 import android.view.WindowManager;
+import android.webkit.ConsoleMessage;
 import android.webkit.JavascriptInterface;
 import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
@@ -26,27 +40,86 @@ import android.webkit.WebViewClient;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.io.ByteArrayOutputStream;
+import java.io.File;
 import java.io.FileInputStream;
+import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.net.URLEncoder;
+import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
 import java.util.Locale;
 import java.util.Map;
 
 public class MainActivity extends Activity {
+    private static final String TAG = "AinsucaAndroid";
     private static final int FILE_CHOOSER_REQUEST = 1001;
     private static final int FOLDER_PICKER_REQUEST = 1002;
     private static final String PREFS_NAME = "ainsuca_prefs";
     private static final String KEY_FOLDERS = "selected_folders_json";
+    private static final String CACHE_FILE = "tracks_cache.json";
     private static final String LOCAL_HOST = "ainsuca-local.invalid";
 
     private WebView webView;
     private ValueCallback<Uri[]> filePathCallback;
 
+    // Motor de audio nativo Android (elimina bug de silencio CORS/WebAudio en WebView)
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private AudioManager audioManager;
+    private AudioFocusRequest focusRequest;
+    private MediaPlayer mediaPlayer;
+    private Equalizer equalizer;
+    private MediaSession mediaSession;
+    private float currentVolume = 0.85f;
+    private boolean currentMuted = false;
+    private boolean currentIsLive = false;
+    private boolean isPrepared = false;
+    private int pendingSeekMs = 0;
+    private String currentTitle = "";
+    private String currentArtist = "";
+    private String currentAlbum = "";
+    private String currentSrc = "";
+    private final float[] eqGainsDb = new float[10];
+    private boolean webReady = false;
+    private volatile boolean isScanning = false;
+
+    private final Runnable progressTicker = new Runnable() {
+        @Override
+        public void run() {
+            if (mediaPlayer != null && isPrepared) {
+                emitNativeState(mediaPlayer.isPlaying() ? "playing" : "paused", null);
+                if (mediaPlayer.isPlaying()) {
+                    mainHandler.postDelayed(this, 450);
+                }
+            }
+        }
+    };
+
+    private final AudioManager.OnAudioFocusChangeListener focusListener = focusChange -> {
+        if (mediaPlayer == null || !isPrepared) return;
+        if (focusChange == AudioManager.AUDIOFOCUS_LOSS || focusChange == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) {
+            if (mediaPlayer.isPlaying()) {
+                mediaPlayer.pause();
+                applyMediaSessionState(PlaybackState.STATE_PAUSED);
+                emitNativeState("paused", null);
+            }
+        } else if (focusChange == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK) {
+            float v = currentMuted ? 0f : currentVolume * 0.25f;
+            mediaPlayer.setVolume(v, v);
+        } else if (focusChange == AudioManager.AUDIOFOCUS_GAIN) {
+            float v = currentMuted ? 0f : currentVolume;
+            mediaPlayer.setVolume(v, v);
+        }
+    };
+
     @SuppressLint("SetJavaScriptEnabled")
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+
+        setVolumeControlStream(AudioManager.STREAM_MUSIC);
+        audioManager = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
+        setupMediaSession();
 
         Window w = getWindow();
         w.setStatusBarColor(Color.parseColor("#0A0907"));
@@ -77,6 +150,13 @@ public class MainActivity extends Activity {
             }
 
             @Override
+            public void onPageFinished(WebView view, String url) {
+                super.onPageFinished(view, url);
+                webReady = true;
+                handleLaunchIntent(getIntent());
+            }
+
+            @Override
             public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
                 Uri uri = request.getUrl();
                 if (LOCAL_HOST.equals(uri.getHost()) && "/track".equals(uri.getPath())) {
@@ -87,6 +167,12 @@ public class MainActivity extends Activity {
         });
 
         webView.setWebChromeClient(new WebChromeClient() {
+            @Override
+            public boolean onConsoleMessage(ConsoleMessage cm) {
+                Log.d("AinsucaWeb", cm.messageLevel() + ": " + cm.message() + " (" + cm.sourceId() + ":" + cm.lineNumber() + ")");
+                return true;
+            }
+
             @Override
             public boolean onShowFileChooser(
                     WebView view,
@@ -113,22 +199,400 @@ public class MainActivity extends Activity {
         webView.loadUrl("file:///android_asset/www/index.html");
     }
 
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        if (webReady) {
+            handleLaunchIntent(intent);
+        }
+    }
+
+    private void handleLaunchIntent(Intent intent) {
+        if (intent == null) return;
+        String tab = intent.getStringExtra("open_tab");
+        if (tab != null && !tab.isEmpty()) {
+            String safeTab = tab.replaceAll("[^a-z]", "");
+            if (!safeTab.isEmpty() && webView != null) {
+                webView.evaluateJavascript("window.ainsucaNavigate && window.ainsucaNavigate('" + safeTab + "');", null);
+            }
+            intent.removeExtra("open_tab");
+        }
+        String action = intent.getAction();
+        Uri data = intent.getData();
+        if (Intent.ACTION_VIEW.equals(action) && data != null) {
+            String scheme = data.getScheme();
+            if ("http".equals(scheme) || "https".equals(scheme) || "content".equals(scheme)) {
+                String name = intent.getStringExtra("title");
+                if (name == null || name.isEmpty()) name = data.getLastPathSegment();
+                if (name == null) name = "Audio";
+                boolean isLive = intent.getBooleanExtra("is_live", false);
+                emitNativeMeta(name, "Ainsuca", "", isLive, data.toString());
+                startNativePlayback(data.toString(), name, "Ainsuca", "", isLive, 0);
+            }
+        }
+    }
+
+    private void emitNativeMeta(String title, String artist, String album, boolean isLive, String url) {
+        if (webView == null) return;
+        try {
+            JSONObject obj = new JSONObject();
+            obj.put("title", title);
+            obj.put("artist", artist);
+            obj.put("album", album);
+            obj.put("isLive", isLive);
+            obj.put("url", url);
+            String js = "window.onAinsucaNativeMeta && window.onAinsucaNativeMeta(" + obj.toString() + ");";
+            webView.post(() -> {
+                if (webView != null) webView.evaluateJavascript(js, null);
+            });
+        } catch (Exception ignored) { }
+    }
+
+    private void setupMediaSession() {
+        try {
+            mediaSession = new MediaSession(this, "Ainsuca");
+            mediaSession.setCallback(new MediaSession.Callback() {
+                @Override
+                public void onPlay() {
+                    resumeNative();
+                }
+
+                @Override
+                public void onPause() {
+                    pauseNative();
+                }
+
+                @Override
+                public void onStop() {
+                    stopNative();
+                }
+
+                @Override
+                public void onSeekTo(long posMs) {
+                    seekNative(posMs);
+                }
+
+                @Override
+                public void onSkipToNext() {
+                    sendJsEvent("next");
+                }
+
+                @Override
+                public void onSkipToPrevious() {
+                    sendJsEvent("prev");
+                }
+            });
+            mediaSession.setActive(true);
+        } catch (Exception e) {
+            Log.w(TAG, "No se pudo iniciar MediaSession: " + e.getMessage());
+        }
+    }
+
+    private void updateMediaSessionMetadata(long durationMs) {
+        if (mediaSession == null) return;
+        try {
+            MediaMetadata.Builder b = new MediaMetadata.Builder()
+                    .putString(MediaMetadata.METADATA_KEY_TITLE, currentTitle)
+                    .putString(MediaMetadata.METADATA_KEY_ARTIST, currentArtist)
+                    .putString(MediaMetadata.METADATA_KEY_ALBUM, currentAlbum);
+            if (!currentIsLive && durationMs > 0) {
+                b.putLong(MediaMetadata.METADATA_KEY_DURATION, durationMs);
+            }
+            mediaSession.setMetadata(b.build());
+        } catch (Exception ignored) { }
+    }
+
+    private void applyMediaSessionState(int state) {
+        if (mediaSession == null) return;
+        try {
+            long pos = (mediaPlayer != null && isPrepared && !currentIsLive) ? mediaPlayer.getCurrentPosition() : 0L;
+            long actions = PlaybackState.ACTION_PLAY
+                    | PlaybackState.ACTION_PAUSE
+                    | PlaybackState.ACTION_PLAY_PAUSE
+                    | PlaybackState.ACTION_STOP
+                    | PlaybackState.ACTION_SKIP_TO_NEXT
+                    | PlaybackState.ACTION_SKIP_TO_PREVIOUS
+                    | (currentIsLive ? 0L : PlaybackState.ACTION_SEEK_TO);
+            PlaybackState ps = new PlaybackState.Builder()
+                    .setActions(actions)
+                    .setState(state, pos, state == PlaybackState.STATE_PLAYING ? 1.0f : 0.0f)
+                    .build();
+            mediaSession.setPlaybackState(ps);
+        } catch (Exception ignored) { }
+    }
+
+    private boolean requestFocus() {
+        if (audioManager == null) return true;
+        AudioAttributes attrs = new AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_MEDIA)
+                .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                .build();
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            if (focusRequest == null) {
+                focusRequest = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+                        .setAudioAttributes(attrs)
+                        .setAcceptsDelayedFocusGain(false)
+                        .setOnAudioFocusChangeListener(focusListener)
+                        .build();
+            }
+            int res = audioManager.requestAudioFocus(focusRequest);
+            return res == AudioManager.AUDIOFOCUS_REQUEST_GRANTED;
+        }
+        return audioManager.requestAudioFocus(focusListener, AudioManager.STREAM_MUSIC, AudioManager.AUDIOFOCUS_GAIN)
+                == AudioManager.AUDIOFOCUS_REQUEST_GRANTED;
+    }
+
+    private void releasePlayer() {
+        mainHandler.removeCallbacks(progressTicker);
+        if (equalizer != null) {
+            try { equalizer.release(); } catch (Exception ignored) { }
+            equalizer = null;
+        }
+        if (mediaPlayer != null) {
+            try {
+                if (mediaPlayer.isPlaying()) mediaPlayer.stop();
+            } catch (Exception ignored) { }
+            try {
+                mediaPlayer.reset();
+                mediaPlayer.release();
+            } catch (Exception ignored) { }
+            mediaPlayer = null;
+        }
+        isPrepared = false;
+    }
+
+    private void attachEqualizer(int sessionId) {
+        try {
+            if (equalizer != null) {
+                equalizer.release();
+                equalizer = null;
+            }
+            equalizer = new Equalizer(0, sessionId);
+            equalizer.setEnabled(true);
+            applyEqGains();
+        } catch (Exception e) {
+            Log.w(TAG, "Equalizer nativo no disponible: " + e.getMessage());
+        }
+    }
+
+    private void applyEqGains() {
+        if (equalizer == null) return;
+        try {
+            short bands = equalizer.getNumberOfBands();
+            short[] range = equalizer.getBandLevelRange();
+            short minMb = range[0];
+            short maxMb = range[1];
+            float[] uiFreqs = new float[]{31f, 62f, 125f, 250f, 500f, 1000f, 2000f, 4000f, 8000f, 16000f};
+            for (short b = 0; b < bands; b++) {
+                float centerHz = equalizer.getCenterFreq(b) / 1000f;
+                int nearest = 0;
+                float bestDiff = Float.MAX_VALUE;
+                for (int i = 0; i < uiFreqs.length; i++) {
+                    float diff = Math.abs((float) (Math.log(Math.max(centerHz, 1f)) - Math.log(uiFreqs[i])));
+                    if (diff < bestDiff) {
+                        bestDiff = diff;
+                        nearest = i;
+                    }
+                }
+                int mb = Math.round(eqGainsDb[nearest] * 100f);
+                short clamped = (short) Math.max(minMb, Math.min(maxMb, mb));
+                equalizer.setBandLevel(b, clamped);
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "Error aplicando EQ: " + e.getMessage());
+        }
+    }
+
+    private void startNativePlayback(String src, String title, String artist, String album, boolean isLive, double startSec) {
+        mainHandler.post(() -> {
+            Log.i(TAG, "playNative src=" + src + " live=" + isLive + " start=" + startSec);
+            releasePlayer();
+            currentSrc = src == null ? "" : src;
+            currentTitle = title == null ? "" : title;
+            currentArtist = artist == null ? "" : artist;
+            currentAlbum = album == null ? "" : album;
+            currentIsLive = isLive;
+            pendingSeekMs = (!isLive && startSec > 0) ? (int) Math.round(startSec * 1000.0) : 0;
+
+            if (currentSrc.isEmpty()) {
+                emitNativeState("error", "URL o archivo vacío");
+                return;
+            }
+            if (currentSrc.startsWith("https://" + LOCAL_HOST + "/track")) {
+                try {
+                    String inner = Uri.parse(currentSrc).getQueryParameter("uri");
+                    if (inner != null && !inner.isEmpty()) {
+                        currentSrc = inner;
+                    }
+                } catch (Exception ignored) { }
+            }
+            requestFocus();
+            try {
+                MediaPlayer mp = new MediaPlayer();
+                mp.setWakeMode(getApplicationContext(), PowerManager.PARTIAL_WAKE_LOCK);
+                mp.setAudioAttributes(new AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                        .build());
+                float v = currentMuted ? 0f : currentVolume;
+                mp.setVolume(v, v);
+
+                mp.setOnPreparedListener(player -> {
+                    if (player != mediaPlayer) return;
+                    isPrepared = true;
+                    attachEqualizer(player.getAudioSessionId());
+                    if (pendingSeekMs > 0 && !currentIsLive) {
+                        try { player.seekTo(pendingSeekMs); } catch (Exception ignored) { }
+                        pendingSeekMs = 0;
+                    }
+                    player.start();
+                    long dur = currentIsLive ? 0L : Math.max(0L, player.getDuration());
+                    updateMediaSessionMetadata(dur);
+                    applyMediaSessionState(PlaybackState.STATE_PLAYING);
+                    emitNativeState("playing", null);
+                    mainHandler.removeCallbacks(progressTicker);
+                    mainHandler.postDelayed(progressTicker, 300);
+                    Log.i(TAG, "MediaPlayer started! dur=" + dur + "ms session=" + player.getAudioSessionId());
+                });
+
+                mp.setOnCompletionListener(player -> {
+                    if (player != mediaPlayer) return;
+                    mainHandler.removeCallbacks(progressTicker);
+                    applyMediaSessionState(PlaybackState.STATE_PAUSED);
+                    emitNativeState("ended", null);
+                });
+
+                mp.setOnErrorListener((player, what, extra) -> {
+                    Log.e(TAG, "MediaPlayer error what=" + what + " extra=" + extra + " src=" + currentSrc);
+                    if (player != mediaPlayer) return true;
+                    mainHandler.removeCallbacks(progressTicker);
+                    isPrepared = false;
+                    applyMediaSessionState(PlaybackState.STATE_ERROR);
+                    emitNativeState("error", "Error de audio (" + what + "/" + extra + ")");
+                    return true;
+                });
+
+                if (currentSrc.startsWith("content://")) {
+                    Uri contentUri = Uri.parse(currentSrc);
+                    try (ParcelFileDescriptor pfd = getContentResolver().openFileDescriptor(contentUri, "r")) {
+                        if (pfd != null) {
+                            mp.setDataSource(pfd.getFileDescriptor());
+                        } else {
+                            mp.setDataSource(getApplicationContext(), contentUri);
+                        }
+                    } catch (Exception fdErr) {
+                        Log.w(TAG, "Fallback setDataSource(ctx, uri): " + fdErr.getMessage());
+                        mp.setDataSource(getApplicationContext(), contentUri);
+                    }
+                } else {
+                    mp.setDataSource(currentSrc);
+                }
+                mediaPlayer = mp;
+                emitNativeState("buffering", null);
+                mp.prepareAsync();
+            } catch (Exception e) {
+                Log.e(TAG, "Exception preparando MediaPlayer: " + e.getMessage(), e);
+                emitNativeState("error", "No se pudo abrir: " + e.getMessage());
+            }
+        });
+    }
+
+    private void pauseNative() {
+        mainHandler.post(() -> {
+            if (mediaPlayer != null && isPrepared && mediaPlayer.isPlaying()) {
+                mediaPlayer.pause();
+                mainHandler.removeCallbacks(progressTicker);
+                applyMediaSessionState(PlaybackState.STATE_PAUSED);
+                emitNativeState("paused", null);
+            }
+        });
+    }
+
+    private void resumeNative() {
+        mainHandler.post(() -> {
+            if (mediaPlayer != null && isPrepared && !mediaPlayer.isPlaying()) {
+                if (currentSrc.startsWith("https://" + LOCAL_HOST + "/track")) {
+                try {
+                    String inner = Uri.parse(currentSrc).getQueryParameter("uri");
+                    if (inner != null && !inner.isEmpty()) {
+                        currentSrc = inner;
+                    }
+                } catch (Exception ignored) { }
+            }
+            requestFocus();
+                mediaPlayer.start();
+                applyMediaSessionState(PlaybackState.STATE_PLAYING);
+                emitNativeState("playing", null);
+                mainHandler.removeCallbacks(progressTicker);
+                mainHandler.postDelayed(progressTicker, 300);
+            }
+        });
+    }
+
+    private void stopNative() {
+        mainHandler.post(() -> {
+            releasePlayer();
+            applyMediaSessionState(PlaybackState.STATE_STOPPED);
+            emitNativeState("paused", null);
+        });
+    }
+
+    private void seekNative(long posMs) {
+        mainHandler.post(() -> {
+            if (mediaPlayer != null && isPrepared && !currentIsLive) {
+                try {
+                    mediaPlayer.seekTo((int) Math.max(0L, posMs));
+                    applyMediaSessionState(mediaPlayer.isPlaying() ? PlaybackState.STATE_PLAYING : PlaybackState.STATE_PAUSED);
+                    emitNativeState(mediaPlayer.isPlaying() ? "playing" : "paused", null);
+                } catch (Exception ignored) { }
+            }
+        });
+    }
+
+    private void emitNativeState(String state, String error) {
+        if (webView == null) return;
+        try {
+            JSONObject obj = new JSONObject();
+            obj.put("state", state);
+            double curSec = 0.0;
+            double durSec = 0.0;
+            if (mediaPlayer != null && isPrepared) {
+                curSec = Math.max(0, mediaPlayer.getCurrentPosition()) / 1000.0;
+                if (!currentIsLive) {
+                    int d = mediaPlayer.getDuration();
+                    if (d > 0) durSec = d / 1000.0;
+                }
+            }
+            obj.put("currentTime", curSec);
+            obj.put("duration", durSec);
+            obj.put("isLive", currentIsLive);
+            if (error != null) obj.put("error", error);
+            String js = "window.onAinsucaNativeState && window.onAinsucaNativeState(" + obj.toString() + ");";
+            webView.post(() -> {
+                if (webView != null) webView.evaluateJavascript(js, null);
+            });
+        } catch (Exception ignored) { }
+    }
+
+    private void sendJsEvent(String ev) {
+        if (webView == null) return;
+        String js = "window.onAinsucaNativeAction && window.onAinsucaNativeAction('" + ev + "');";
+        webView.post(() -> {
+            if (webView != null) webView.evaluateJavascript(js, null);
+        });
+    }
+
     private WebResourceResponse serveLocalDocumentAudio(Uri reqUri, Map<String, String> reqHeaders) {
         try {
             String docUriStr = reqUri.getQueryParameter("uri");
-            if (docUriStr == null || docUriStr.isEmpty()) {
-                return null;
-            }
+            if (docUriStr == null || docUriStr.isEmpty()) return null;
             Uri docUri = Uri.parse(docUriStr);
             ContentResolver cr = getContentResolver();
             String mime = cr.getType(docUri);
-            if (mime == null || mime.isEmpty()) {
-                mime = guessAudioMime(docUriStr);
-            }
+            if (mime == null || mime.isEmpty()) mime = guessAudioMime(docUriStr);
             ParcelFileDescriptor pfd = cr.openFileDescriptor(docUri, "r");
-            if (pfd == null) {
-                return null;
-            }
+            if (pfd == null) return null;
             long totalLen = pfd.getStatSize();
             String range = null;
             if (reqHeaders != null) {
@@ -158,7 +622,6 @@ public class MainActivity extends Activity {
                 }
                 long skip = fis.skip(start);
                 if (skip < start) {
-                    // Fallback si skip parcial
                     long rem = start - skip;
                     byte[] buf = new byte[4096];
                     while (rem > 0) {
@@ -170,14 +633,10 @@ public class MainActivity extends Activity {
                 long contentLen = (end - start) + 1;
                 headers.put("Content-Range", "bytes " + start + "-" + end + "/" + totalLen);
                 headers.put("Content-Length", String.valueOf(contentLen));
-                InputStream wrapped = new BoundedInputStream(fis, pfd, contentLen);
-                return new WebResourceResponse(mime, null, 206, "Partial Content", headers, wrapped);
+                return new WebResourceResponse(mime, null, 206, "Partial Content", headers, new BoundedInputStream(fis, pfd, contentLen));
             }
-            if (totalLen > 0) {
-                headers.put("Content-Length", String.valueOf(totalLen));
-            }
-            InputStream wrapped = new BoundedInputStream(fis, pfd, totalLen > 0 ? totalLen : Long.MAX_VALUE);
-            return new WebResourceResponse(mime, null, 200, "OK", headers, wrapped);
+            if (totalLen > 0) headers.put("Content-Length", String.valueOf(totalLen));
+            return new WebResourceResponse(mime, null, 200, "OK", headers, new BoundedInputStream(fis, pfd, totalLen > 0 ? totalLen : Long.MAX_VALUE));
         } catch (Exception e) {
             return null;
         }
@@ -212,12 +671,73 @@ public class MainActivity extends Activity {
 
         @Override
         public void close() throws java.io.IOException {
-            try {
-                inner.close();
-            } finally {
-                pfd.close();
-            }
+            try { inner.close(); } finally { pfd.close(); }
         }
+    }
+
+    private File tracksCacheFile() {
+        return new File(getFilesDir(), CACHE_FILE);
+    }
+
+    private String loadTracksCacheJson() {
+        File f = tracksCacheFile();
+        if (!f.exists()) return "[]";
+        try (FileInputStream fis = new FileInputStream(f);
+             ByteArrayOutputStream bos = new ByteArrayOutputStream()) {
+            byte[] buf = new byte[8192];
+            int n;
+            while ((n = fis.read(buf)) > 0) bos.write(buf, 0, n);
+            String s = bos.toString(StandardCharsets.UTF_8.name());
+            return s.isEmpty() ? "[]" : s;
+        } catch (Exception e) {
+            return "[]";
+        }
+    }
+
+    private void saveTracksCacheJson(String json) {
+        try (FileOutputStream fos = new FileOutputStream(tracksCacheFile())) {
+            fos.write(json.getBytes(StandardCharsets.UTF_8));
+        } catch (Exception ignored) { }
+    }
+
+    private String performFolderScan() {
+        JSONArray folders = loadFoldersArray();
+        JSONArray tracks = new JSONArray();
+        for (int i = 0; i < folders.length(); i++) {
+            JSONObject f = folders.optJSONObject(i);
+            if (f == null) continue;
+            String uriStr = f.optString("uri");
+            String label = f.optString("name", "Carpeta");
+            try {
+                Uri treeUri = Uri.parse(uriStr);
+                String rootDocId = DocumentsContract.getTreeDocumentId(treeUri);
+                scanTreeRecursive(treeUri, rootDocId, label, tracks, 0);
+            } catch (Exception ignored) { }
+        }
+        String json = tracks.toString();
+        saveTracksCacheJson(json);
+        return json;
+    }
+
+    private void startAsyncFolderScan() {
+        if (isScanning) return;
+        isScanning = true;
+        new Thread(() -> {
+            String json = "[]";
+            try {
+                json = performFolderScan();
+            } finally {
+                isScanning = false;
+            }
+            String payload = json;
+            if (webView != null) {
+                webView.post(() -> {
+                    if (webView != null) {
+                        webView.evaluateJavascript("window.onAinsucaTracksReady && window.onAinsucaTracksReady(" + payload + ");", null);
+                    }
+                });
+            }
+        }, "ainsuca-saf-scan").start();
     }
 
     private SharedPreferences prefs() {
@@ -226,11 +746,7 @@ public class MainActivity extends Activity {
 
     private JSONArray loadFoldersArray() {
         String raw = prefs().getString(KEY_FOLDERS, "[]");
-        try {
-            return new JSONArray(raw);
-        } catch (Exception e) {
-            return new JSONArray();
-        }
+        try { return new JSONArray(raw); } catch (Exception e) { return new JSONArray(); }
     }
 
     private void saveFoldersArray(JSONArray arr) {
@@ -250,9 +766,7 @@ public class MainActivity extends Activity {
     }
 
     private static boolean isAudioFile(String name, String mime) {
-        if (mime != null && mime.toLowerCase(Locale.ROOT).startsWith("audio/")) {
-            return true;
-        }
+        if (mime != null && mime.toLowerCase(Locale.ROOT).startsWith("audio/")) return true;
         String low = name == null ? "" : name.toLowerCase(Locale.ROOT);
         return low.endsWith(".mp3") || low.endsWith(".flac") || low.endsWith(".ogg")
                 || low.endsWith(".opus") || low.endsWith(".m4a") || low.endsWith(".aac")
@@ -298,12 +812,14 @@ public class MainActivity extends Activity {
                         artist = base.substring(0, dash).trim();
                         title = base.substring(dash + 3).trim();
                     }
-                    String proxyUrl = "https://" + LOCAL_HOST + "/track?uri=" + URLEncoder.encode(docUri.toString(), "UTF-8");
+                    String docUriStr = docUri.toString();
+                    String proxyUrl = "https://" + LOCAL_HOST + "/track?uri=" + URLEncoder.encode(docUriStr, "UTF-8");
                     JSONObject item = new JSONObject();
                     item.put("title", title);
                     item.put("artist", artist);
                     item.put("album", folderLabel);
                     item.put("url", proxyUrl);
+                    item.put("docUri", docUriStr);
                     item.put("folderUri", treeUri.toString());
                     item.put("isLocal", true);
                     item.put("isLive", false);
@@ -317,6 +833,69 @@ public class MainActivity extends Activity {
     }
 
     private class AndroidBridge {
+        @JavascriptInterface
+        public boolean hasNativeAudio() {
+            return true;
+        }
+
+        @JavascriptInterface
+        public void playMedia(String src, String title, String artist, String album, boolean isLive, double startSec) {
+            startNativePlayback(src, title, artist, album, isLive, startSec);
+        }
+
+        @JavascriptInterface
+        public void pauseMedia() {
+            pauseNative();
+        }
+
+        @JavascriptInterface
+        public void resumeMedia() {
+            resumeNative();
+        }
+
+        @JavascriptInterface
+        public void stopMedia() {
+            stopNative();
+        }
+
+        @JavascriptInterface
+        public void seekMedia(double sec) {
+            seekNative(Math.round(sec * 1000.0));
+        }
+
+        @JavascriptInterface
+        public void setVolume(double vol) {
+            currentVolume = (float) Math.max(0.0, Math.min(1.0, vol));
+            mainHandler.post(() -> {
+                if (mediaPlayer != null) {
+                    float v = currentMuted ? 0f : currentVolume;
+                    mediaPlayer.setVolume(v, v);
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public void setMuted(boolean muted) {
+            currentMuted = muted;
+            mainHandler.post(() -> {
+                if (mediaPlayer != null) {
+                    float v = currentMuted ? 0f : currentVolume;
+                    mediaPlayer.setVolume(v, v);
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public void setEqGains(String gainsJson) {
+            try {
+                JSONArray arr = new JSONArray(gainsJson);
+                for (int i = 0; i < Math.min(10, arr.length()); i++) {
+                    eqGainsDb[i] = (float) Math.max(-12.0, Math.min(12.0, arr.optDouble(i, 0.0)));
+                }
+                mainHandler.post(() -> applyEqGains());
+            } catch (Exception ignored) { }
+        }
+
         @JavascriptInterface
         public void pickFolder() {
             runOnUiThread(() -> {
@@ -345,6 +924,17 @@ public class MainActivity extends Activity {
             }
             saveFoldersArray(next);
             try {
+                JSONArray cached = new JSONArray(loadTracksCacheJson());
+                JSONArray filtered = new JSONArray();
+                for (int i = 0; i < cached.length(); i++) {
+                    JSONObject t = cached.optJSONObject(i);
+                    if (t != null && !uriStr.equals(t.optString("folderUri"))) {
+                        filtered.put(t);
+                    }
+                }
+                saveTracksCacheJson(filtered.toString());
+            } catch (Exception ignored) { }
+            try {
                 getContentResolver().releasePersistableUriPermission(
                         Uri.parse(uriStr),
                         Intent.FLAG_GRANT_READ_URI_PERMISSION
@@ -354,21 +944,18 @@ public class MainActivity extends Activity {
         }
 
         @JavascriptInterface
+        public String getCachedTracks() {
+            return loadTracksCacheJson();
+        }
+
+        @JavascriptInterface
+        public void scanFoldersAsync() {
+            startAsyncFolderScan();
+        }
+
+        @JavascriptInterface
         public String scanFolders() {
-            JSONArray folders = loadFoldersArray();
-            JSONArray tracks = new JSONArray();
-            for (int i = 0; i < folders.length(); i++) {
-                JSONObject f = folders.optJSONObject(i);
-                if (f == null) continue;
-                String uriStr = f.optString("uri");
-                String label = f.optString("name", "Carpeta");
-                try {
-                    Uri treeUri = Uri.parse(uriStr);
-                    String rootDocId = DocumentsContract.getTreeDocumentId(treeUri);
-                    scanTreeRecursive(treeUri, rootDocId, label, tracks, 0);
-                } catch (Exception ignored) { }
-            }
-            return tracks.toString();
+            return performFolderScan();
         }
     }
 
@@ -433,6 +1020,23 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        releasePlayer();
+        if (audioManager != null) {
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && focusRequest != null) {
+                    audioManager.abandonAudioFocusRequest(focusRequest);
+                } else {
+                    audioManager.abandonAudioFocus(focusListener);
+                }
+            } catch (Exception ignored) { }
+        }
+        if (mediaSession != null) {
+            try {
+                mediaSession.setActive(false);
+                mediaSession.release();
+            } catch (Exception ignored) { }
+            mediaSession = null;
+        }
         if (webView != null) {
             webView.destroy();
             webView = null;

@@ -67,11 +67,13 @@ ainsuca --json open lyrics
 ## 3. PWA (`apps/ainsuca-web/`) y Android APK (`packaging/android/`)
 
 - **PWA (GitHub Pages):** https://juantomoo.github.io/AinsucaMusicPlayer/
-  - Radio Browser, SomaFM, Audius, HearThis.at, Archive.org, **carpetas locales explícitas** (`showDirectoryPicker` + persistencia en **IndexedDB** o `webkitdirectory` en navegadores sin esa API), **cola persistente** en `localStorage`, letras sincronizadas `LRCLIB`, EQ Web Audio de 10 bandas, visualizador y **Media Session API**.
+  - Orden priorizado **Biblioteca → Stream → Radio** (tanto en PWA/APK como en el dock/barra móvil de `ainsuca-desktop`).
+  - **Carpetas locales explícitas** (`showDirectoryPicker` + persistencia en **IndexedDB** o `webkitdirectory`), **cola persistente** en `localStorage`, Radio Browser, SomaFM, Audius, HearThis.at, Archive.org, letras sincronizadas `LRCLIB`, visualizador y **Media Session API**. Sin interceptación `createMediaElementSource` sobre `<audio>` para evitar silencio por CORS en emisoras y streams.
   - *Nota CORS:* `MusicMP3` requiere cabeceras HTTP (`Referer`) bloqueadas por navegadores; permanece exclusiva de `ainsuca-desktop` y `ainsuca` CLI.
 - **Android APK (`org.ainsuca.player`, sin Gradle):**
   - No solicita `READ_MEDIA_AUDIO` ni `READ_EXTERNAL_STORAGE` y **no escanea todo el teléfono**.
-  - Usa **Storage Access Framework (`ACTION_OPEN_DOCUMENT_TREE`)** con permisos persistentes para agregar/quitar carpetas específicas y reproduce los audios mediante un proxy interno `shouldInterceptRequest` con soporte `HTTP 206` (*seek* real).
+  - Usa **Storage Access Framework (`ACTION_OPEN_DOCUMENT_TREE`)** con permisos persistentes y escaneo asíncrono cacheado (`tracks_cache.json`) para abrir al instante sin bloquear la UI.
+  - Motor de **audio nativo Android** (`MediaPlayer` + `AudioFocusRequest` + `MediaSession` + `Equalizer` de hardware/NXP) reproduciendo `content://` y streams HTTPS directamente (cero silencio por CORS en WebView), con fallback proxy `HTTP 206` y soporte para intents `open_tab` y `ACTION_VIEW`.
   - Compilar APK firmado:
     ```bash
     python3 scripts/build-android-apk.py

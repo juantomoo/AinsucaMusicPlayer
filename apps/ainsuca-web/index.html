@@ -23,17 +23,17 @@
         <span class="brand-name">Ainsuca</span>
       </div>
       <div class="nav-items" id="nav-items">
-        <button class="nav-btn active" data-page="radio">
-          <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="2"/><path d="M16.24 7.76a6 6 0 0 1 0 8.49m-8.48-.01a6 6 0 0 1 0-8.49m11.31-2.82a10 10 0 0 1 0 14.14m-14.14 0a10 10 0 0 1 0-14.14"/></svg>
-          <span>Radio</span>
+        <button class="nav-btn active" data-page="local">
+          <svg viewBox="0 0 24 24"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>
+          <span>Biblioteca</span>
         </button>
         <button class="nav-btn" data-page="streaming">
           <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M2 12h20M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>
           <span>Stream</span>
         </button>
-        <button class="nav-btn" data-page="local">
-          <svg viewBox="0 0 24 24"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>
-          <span>Canciones</span>
+        <button class="nav-btn" data-page="radio">
+          <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="2"/><path d="M16.24 7.76a6 6 0 0 1 0 8.49m-8.48-.01a6 6 0 0 1 0-8.49m11.31-2.82a10 10 0 0 1 0 14.14m-14.14 0a10 10 0 0 1 0-14.14"/></svg>
+          <span>Radio</span>
         </button>
         <button class="nav-btn" data-page="now">
           <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><circle cx="12" cy="12" r="3"/></svg>
@@ -64,9 +64,9 @@
         <button id="btn-install" class="pill-btn hidden">Instalar app</button>
       </header>
 
-      <section id="view-radio" class="view active"></section>
+      <section id="view-local" class="view active"></section>
       <section id="view-streaming" class="view"></section>
-      <section id="view-local" class="view"></section>
+      <section id="view-radio" class="view"></section>
       <section id="view-now" class="view"></section>
       <section id="view-queue" class="view"></section>
       <section id="view-eq" class="view"></section>
@@ -120,7 +120,7 @@
 
   <div id="toast" class="toast hidden" role="status"></div>
   <input id="local-file-input" type="file" webkitdirectory directory multiple class="hidden" />
-  <audio id="audio-el" preload="none" crossorigin="anonymous"></audio>
+  <audio id="audio-el" preload="none"></audio>
   <script type="module" src="./app.js"></script>
 </body>
 </html>
