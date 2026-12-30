@@ -9,6 +9,14 @@ import {
   mergeTasteJson,
   normKey,
 } from "./taste.js";
+import {
+  t,
+  LANG_PREFS,
+  getLangPref,
+  setLangPref,
+  getEffectiveLang,
+  applyStaticI18n,
+} from "./i18n.js";
 
 const RADIO_MIRRORS = [
   "https://de1.api.radio-browser.info",
@@ -366,17 +374,17 @@ function syncRepeatUi() {
   icAll.classList.toggle("hidden", state.repeat === "one");
   icOne.classList.toggle("hidden", state.repeat !== "one");
   btn.title = state.repeat === "one"
-    ? "Repetición: Una canción"
+    ? t("player.repeat_one")
     : state.repeat === "all"
-      ? "Repetición: Lista"
-      : "Repetición: Desactivada";
+      ? t("player.repeat_all")
+      : t("player.repeat_off");
 }
 
 function cycleRepeat() {
   state.repeat = state.repeat === "off" ? "all" : state.repeat === "all" ? "one" : "off";
   syncRepeatUi();
   saveSession();
-  toast(state.repeat === "one" ? "Repetir canción" : state.repeat === "all" ? "Repetir lista" : "Repetición desactivada");
+  toast(state.repeat === "one" ? t("player.repeat_one") : state.repeat === "all" ? t("player.repeat_all") : t("player.repeat_off"));
 }
 
 function restoreSession() {
@@ -986,7 +994,7 @@ function navigate(page) {
 // --- Radio Browser + SomaFM ---
 async function loadRadio(query = "") {
   const el = document.getElementById("view-radio");
-  el.innerHTML = radioHeaderHtml() + `<div class="empty">Sintonizando emisoras…</div>`;
+  el.innerHTML = radioHeaderHtml() + `<div class="empty">${esc(t("radio.tuning"))}</div>`;
   bindRadioFilters();
   try {
     let items = [];
@@ -1031,7 +1039,7 @@ async function loadRadio(query = "") {
     state.radioItems = items;
     renderRadio();
   } catch (e) {
-    el.innerHTML = radioHeaderHtml() + `<div class="error-txt">Error cargando emisoras: ${esc(e.message)}</div>`;
+    el.innerHTML = radioHeaderHtml() + `<div class="error-txt">${esc(t("radio.error", { msg: e.message }))}</div>`;
     bindRadioFilters();
   }
 }
@@ -1044,9 +1052,9 @@ function radioHeaderHtml() {
   ];
   return `
     <div class="view-header">
-      <div><h1>Radio en vivo</h1><div class="subtitle">Radio Browser API & SomaFM</div></div>
+      <div><h1>${esc(t("radio.title"))}</h1><div class="subtitle">Radio Browser API & SomaFM</div></div>
     </div>
-    <div class="pills">${cats.map(([k, l]) => `<button class="pill-btn ${state.radioCat === k ? "active" : ""}" data-rcat="${k}">${l}</button>`).join("")}</div>
+    <div class="pills">${cats.map(([k, l]) => `<button class="pill-btn ${state.radioCat === k ? "active" : ""}" data-rcat="${k}" title="${esc(t("tip.radio_cat"))}">${l}</button>`).join("")}</div>
   `;
 }
 function bindRadioFilters() {
@@ -1066,7 +1074,7 @@ function coverHtml(art, label) {
 function renderRadio() {
   const el = document.getElementById("view-radio");
   if (!state.radioItems.length) {
-    el.innerHTML = radioHeaderHtml() + `<div class="empty">No se encontraron emisoras.</div>`;
+    el.innerHTML = radioHeaderHtml() + `<div class="empty">${esc(t("radio.empty"))}</div>`;
     bindRadioFilters();
     return;
   }
@@ -2003,15 +2011,17 @@ async function refreshLocalFoldersAndTracks(forceScan = true) {
   }
   if (collected.length || saved.length) state.localTracks = collected;
   if (state.page === "local") renderLocal();
+  if (state.page === "settings") renderSettings();
 }
 
 window.onAinsucaTracksReady = (tracks) => {
   state.localScanning = false;
   state.localTracks = Array.isArray(tracks) ? tracks : [];
   if (state.page === "local") renderLocal();
+  if (state.page === "settings") renderSettings();
   if (window._ainsucaNotifyScan) {
     window._ainsucaNotifyScan = false;
-    toast(`Escaneo listo: ${state.localTracks.length} canciones`);
+    toast(t("local.tracks_count", { n: state.localTracks.length }));
   }
 };
 
@@ -2061,32 +2071,30 @@ function renderLocal() {
   const folderHtml = state.localFolders.length
     ? state.localFolders.map((f) => `
       <div class="list-row" style="background:rgba(255,255,255,0.03)">
-        <div class="grow"><div class="card-title">${esc(f.name)}</div><div class="card-sub">${f.source === "android" ? "Carpeta del teléfono (SAF)" : "Carpeta seleccionada"}</div></div>
-        <button class="pill-btn" data-rfolder="${esc(f.id)}">Quitar</button>
+        <div class="grow"><div class="card-title">${esc(f.name)}</div><div class="card-sub">${esc(f.source === "android" ? t("local.folder_saf") : t("local.folder_sel"))}</div></div>
+        <button class="pill-btn" data-rfolder="${esc(f.id)}" title="${esc(t("tip.remove_folder"))}">${esc(t("local.remove"))}</button>
       </div>`).join("")
-    : `<div class="subtitle">Ninguna carpeta agregada todavía. Solo se indexará lo que tú selecciones (no se escanea todo el dispositivo).</div>`;
+    : `<div class="subtitle">${esc(t("local.empty_folders"))}</div>`;
 
   el.innerHTML = `
     <div class="view-header">
-      <div><h1>Carpetas locales</h1><div class="subtitle">Agrega una o varias carpetas; Ainsuca nunca escanea todo tu dispositivo</div></div>
-      <div style="display:flex;gap:6px">
-        <button class="pill-btn primary" id="btn-add-folder">Agregar carpeta</button>
-        ${state.localFolders.length ? `<button class="pill-btn" id="btn-rescan-folders">Reescanear</button>` : ""}
+      <div><h1>${esc(t("local.title"))}</h1><div class="subtitle">${esc(t("local.subtitle"))}</div></div>
+      <div style="display:flex;gap:6px;flex-wrap:wrap">
+        <button class="pill-btn primary" id="btn-add-folder" title="${esc(t("tip.add_folder"))}">${esc(t("local.add"))}</button>
+        ${state.localFolders.length ? `<button class="pill-btn" id="btn-rescan-folders" title="${esc(t("tip.rescan_folders"))}">${esc(t("local.rescan"))}</button>` : ""}
       </div>
     </div>
     <div class="settings-card">${folderHtml}</div>
-    ${state.localTracks.length ? state.localTracks.map((t, i) => `
-      <div class="list-row ${state.now?.url === t.url ? "active" : ""}" data-lidx="${i}">
+    ${state.localTracks.length ? state.localTracks.map((tItem, i) => `
+      <div class="list-row ${state.now?.url === tItem.url ? "active" : ""}" data-lidx="${i}">
         <span class="idx">${i + 1}</span>
-        <div class="grow"><div class="card-title">${esc(t.title)}</div><div class="card-sub">${esc(t.artist)} · ${esc(t.album || "")}</div></div>
+        <div class="grow"><div class="card-title">${esc(tItem.title)}</div><div class="card-sub">${esc(tItem.artist)} · ${esc(tItem.album || "")}</div></div>
       </div>`).join("") : `
       <div class="empty">
-        ${state.localScanning
-          ? "Indexando tus carpetas seleccionadas en segundo plano…"
-          : "Pulsa «Agregar carpeta» para elegir qué carpetas de música reproducir."}
+        ${esc(state.localScanning ? t("local.scanning") : t("local.empty_tracks"))}
         <div style="display:flex;gap:8px;justify-content:center;margin-top:14px">
-          <button class="pill-btn accent" id="btn-go-stream">Explorar Stream</button>
-          <button class="pill-btn" id="btn-go-radio">Ir a Radio</button>
+          <button class="pill-btn accent" id="btn-go-stream" title="${esc(t("tip.go_stream"))}">${esc(t("local.go_stream"))}</button>
+          <button class="pill-btn" id="btn-go-radio" title="${esc(t("tip.go_radio"))}">${esc(t("local.go_radio"))}</button>
         </div>
       </div>`}
   `;
@@ -2102,7 +2110,7 @@ function renderLocal() {
       return;
     }
     await refreshLocalFoldersAndTracks();
-    toast(`Escaneo listo: ${state.localTracks.length} canciones`);
+    toast(t("local.tracks_count", { n: state.localTracks.length }));
   });
   el.querySelectorAll("[data-rfolder]").forEach((b) =>
     b.addEventListener("click", () => removeLocalFolder(b.dataset.rfolder))
@@ -2173,8 +2181,8 @@ function renderNow() {
   const el = document.getElementById("view-now");
   const modeBtns = `
     <div class="pills" style="justify-content:center">
-      ${[["cover", "Portada"], ["visuals", "Visuales"], ["lyrics", "Letras"]].map(([k, l]) =>
-        `<button class="pill-btn ${state.stage === k ? "active" : ""}" data-stage="${k}">${l}</button>`
+      ${[["cover", t("now.cover"), t("tip.open_now")], ["visuals", t("now.visuals"), t("now.visuals")], ["lyrics", t("now.lyrics"), t("tip.lyrics")]].map(([k, l, tip]) =>
+        `<button class="pill-btn ${state.stage === k ? "active" : ""}" data-stage="${k}" title="${esc(tip)}">${esc(l)}</button>`
       ).join("")}
     </div>`;
   if (!state.now) {
@@ -2511,14 +2519,14 @@ function renderQueue() {
 function renderEq() {
   const el = document.getElementById("view-eq");
   el.innerHTML = `
-    <div class="view-header"><h1>Ecualizador de 10 bandas</h1></div>
+    <div class="view-header"><h1>${esc(t("eq.title"))}</h1></div>
     <div class="pills">${Object.keys(EQ_PRESETS).map((name) =>
-      `<button class="pill-btn" data-eqp="${name}">${name}</button>`
+      `<button class="pill-btn" data-eqp="${name}" title="${esc(t("tip.eq_preset"))}">${name}</button>`
     ).join("")}</div>
     <div class="eq-grid">${EQ_LABELS.map((lbl, i) => `
       <div class="eq-band">
         <header><span>${lbl} Hz</span><span id="eql-${i}">${(state.eqGains[i] >= 0 ? "+" : "") + state.eqGains[i].toFixed(1)} dB</span></header>
-        <input type="range" min="-12" max="12" step="0.5" value="${state.eqGains[i]}" data-eqi="${i}" />
+        <input type="range" min="-12" max="12" step="0.5" value="${state.eqGains[i]}" data-eqi="${i}" title="${esc(t("tip.eq_band"))}" />
       </div>`).join("")}</div>
   `;
   el.querySelectorAll("[data-eqp]").forEach((b) =>
@@ -2543,96 +2551,149 @@ function renderEq() {
 
 function renderSettings() {
   const el = document.getElementById("view-settings");
+  const curLangPref = getLangPref();
+  const s = summarizeTaste(state.tasteData);
+  const folderRowsHtml = state.localFolders.length
+    ? state.localFolders.map((f) => `
+      <div class="list-row" style="background:rgba(255,255,255,0.03)">
+        <div class="grow"><div class="card-title">${esc(f.name)}</div><div class="card-sub">${esc(f.source === "android" ? t("local.folder_saf") : t("local.folder_sel"))}</div></div>
+        <button class="pill-btn" data-s-rfolder="${esc(f.id)}" title="${esc(t("tip.remove_folder"))}">${esc(t("local.remove"))}</button>
+      </div>`).join("")
+    : `<div class="subtitle">${esc(t("local.empty_folders"))}</div>`;
+
   el.innerHTML = `
-    <div class="view-header"><h1>Ajustes y apariencia</h1></div>
+    <div class="view-header"><h1>${esc(t("settings.title"))}</h1></div>
+
     <div class="settings-card">
-      <div class="settings-label">Tema Obsidian</div>
-      <div class="pills">${Object.entries(THEMES).map(([k, l]) =>
-        `<button class="pill-btn ${state.themePreset === k ? "active" : "tonal"}" data-theme-p="${k}">${l}</button>`
-      ).join("")}</div>
-      <div class="settings-label">Color de acento</div>
-      <div class="pills">${Object.entries(ACCENTS).map(([k, v]) =>
-        `<button class="pill-btn tonal ${state.accentKey === k ? "accent" : ""}" data-acc-k="${k}">${v.label}</button>`
-      ).join("")}</div>
-      <div class="settings-label">Estilo de superficies</div>
-      <div class="pills">${Object.entries(CARD_STYLES).map(([k, l]) =>
-        `<button class="pill-btn tonal ${state.cardStyle === k ? "accent" : ""}" data-card-s="${k}">${l}</button>`
-      ).join("")}</div>
-      <div class="settings-label">Esquinas</div>
-      <div class="pills">${Object.entries(RADIUS_PRESETS).map(([k, l]) =>
-        `<button class="pill-btn tonal ${state.radiusPreset === k ? "accent" : ""}" data-rad-p="${k}">${l}</button>`
-      ).join("")}</div>
-      <div class="settings-label">Fondo ambiental (<span id="dark-pct">${Math.round(state.darkness * 100)}</span>%)</div>
-      <div style="display:flex;align-items:center;gap:10px">
-        <input id="dark-slider" type="range" min="0.35" max="0.96" step="0.02" value="${state.darkness}" style="flex:1" />
-        <button class="pill-btn tonal ${state.backdropEnabled ? "accent" : ""}" id="btn-bg-toggle">${state.backdropEnabled ? "Fondo: Sí" : "Fondo: No"}</button>
+      <div class="settings-label">${esc(t("settings.folders_title"))}</div>
+      <div class="subtitle" style="margin-bottom:8px">${esc(t("settings.folders_desc"))}</div>
+      <div class="pills" style="margin-bottom:8px">
+        <button class="pill-btn primary" id="btn-s-add-folder" title="${esc(t("tip.add_folder"))}">${esc(t("local.add"))}</button>
+        ${state.localFolders.length ? `<button class="pill-btn tonal" id="btn-s-rescan-folders" title="${esc(t("tip.rescan_folders"))}">${esc(t("local.rescan"))}</button>` : ""}
+        <span class="pill-btn tonal" style="cursor:default">${esc(t("local.tracks_count", { n: state.localTracks.length }))}</span>
       </div>
-      <div class="settings-label">Intensidad de halos Obsidian (<span id="halo-pct">${Math.round(state.haloIntensity * 100)}</span>%)</div>
-      <input id="halo-slider" type="range" min="0" max="1" step="0.05" value="${state.haloIntensity}" />
+      ${folderRowsHtml}
     </div>
+
     <div class="settings-card">
-      <div class="settings-label">Tu perfil de escucha</div>
-      ${(() => {
-        const s = summarizeTaste(state.tasteData);
-        return `
-          <div class="subtitle" style="margin-bottom:8px">
-            ${s.favorites.length} favoritas · ${s.liked.length} me gusta · ${s.disliked.length} no me gusta · ${s.eventsCount} eventos
-          </div>
-          ${s.topArtists.length ? `<div class="pills" style="margin-bottom:8px">${s.topArtists.map((a) => `<span class="pill-btn tonal">${esc(a)}</span>`).join("")}</div>` : ""}
-        `;
-      })()}
+      <div class="settings-label">${esc(t("settings.appearance_title"))}</div>
+      <div class="settings-label" style="margin-top:8px">${esc(t("settings.language"))}</div>
+      <div class="pills">${LANG_PREFS.map(([code, key]) =>
+        `<button class="pill-btn ${curLangPref === code ? "active" : "tonal"}" data-lang-p="${code}" title="${esc(t("tip.lang"))}">${esc(t(key))}</button>`
+      ).join("")}</div>
+      <div class="settings-label">${esc(t("settings.theme"))}</div>
+      <div class="pills">${Object.keys(THEMES).map((k) =>
+        `<button class="pill-btn ${state.themePreset === k ? "active" : "tonal"}" data-theme-p="${k}" title="${esc(t("tip.theme"))}">${esc(t("theme." + k))}</button>`
+      ).join("")}</div>
+      <div class="settings-label">${esc(t("settings.accent"))}</div>
+      <div class="pills">${Object.keys(ACCENTS).map((k) =>
+        `<button class="pill-btn tonal ${state.accentKey === k ? "accent" : ""}" data-acc-k="${k}" title="${esc(t("tip.accent"))}">${esc(t("accent." + k))}</button>`
+      ).join("")}</div>
+      <div class="settings-label">${esc(t("settings.card_style"))}</div>
+      <div class="pills">${Object.keys(CARD_STYLES).map((k) =>
+        `<button class="pill-btn tonal ${state.cardStyle === k ? "accent" : ""}" data-card-s="${k}" title="${esc(t("tip.card_style"))}">${esc(t("card." + k))}</button>`
+      ).join("")}</div>
+      <div class="settings-label">${esc(t("settings.radius"))}</div>
+      <div class="pills">${Object.keys(RADIUS_PRESETS).map((k) =>
+        `<button class="pill-btn tonal ${state.radiusPreset === k ? "accent" : ""}" data-rad-p="${k}" title="${esc(t("tip.radius"))}">${esc(t("radius." + k))}</button>`
+      ).join("")}</div>
+      <div class="settings-label" id="dark-label">${esc(t("settings.backdrop", { pct: Math.round(state.darkness * 100) }))}</div>
+      <div style="display:flex;align-items:center;gap:10px">
+        <input id="dark-slider" type="range" min="0.35" max="0.96" step="0.02" value="${state.darkness}" style="flex:1" title="${esc(t("tip.darkness"))}" />
+        <button class="pill-btn tonal ${state.backdropEnabled ? "accent" : ""}" id="btn-bg-toggle" title="${esc(t("tip.bg_toggle"))}">${esc(state.backdropEnabled ? t("settings.bg_on") : t("settings.bg_off"))}</button>
+      </div>
+      <div class="settings-label" id="halo-label">${esc(t("settings.halo", { pct: Math.round(state.haloIntensity * 100) }))}</div>
+      <input id="halo-slider" type="range" min="0" max="1" step="0.05" value="${state.haloIntensity}" title="${esc(t("tip.halo"))}" />
+    </div>
+
+    <div class="settings-card">
+      <div class="settings-label">${esc(t("settings.taste_title"))}</div>
+      <div class="subtitle" style="margin-bottom:8px">
+        ${esc(t("settings.taste_summary", { fav: s.favorites.length, liked: s.liked.length, dis: s.disliked.length, ev: s.eventsCount }))}
+      </div>
+      ${s.topArtists.length ? `<div class="pills" style="margin-bottom:8px">${s.topArtists.map((a) => `<span class="pill-btn tonal">${esc(a)}</span>`).join("")}</div>` : ""}
       <div class="pills">
-        <button class="pill-btn tonal ${state.skipOnDislike ? "accent" : ""}" id="btn-skip-dislike">${state.skipOnDislike ? "Saltar «No me gusta»: Sí" : "Saltar «No me gusta»: No"}</button>
-        <button class="pill-btn tonal ${state.partyMode ? "accent" : ""}" id="btn-settings-party">${state.partyMode ? "Modo fiesta: Sí" : "Modo fiesta: No"}</button>
+        <button class="pill-btn tonal ${state.skipOnDislike ? "accent" : ""}" id="btn-skip-dislike" title="${esc(t("tip.skip_dislike"))}">${esc(state.skipOnDislike ? t("settings.skip_dislike_on") : t("settings.skip_dislike_off"))}</button>
+        <button class="pill-btn tonal ${state.partyMode ? "accent" : ""}" id="btn-settings-party" title="${esc(t("tip.party_mix"))}">${esc(state.partyMode ? t("settings.party_on") : t("settings.party_off"))}</button>
       </div>
       <div class="pills" style="margin-top:8px">
-        <button class="pill-btn tonal" id="btn-export-taste">Exportar JSON</button>
-        <button class="pill-btn tonal" id="btn-import-taste">Importar JSON</button>
+        <button class="pill-btn tonal" id="btn-export-taste" title="${esc(t("tip.export_taste"))}">${esc(t("settings.export_json"))}</button>
+        <button class="pill-btn tonal" id="btn-import-taste" title="${esc(t("tip.import_taste"))}">${esc(t("settings.import_json"))}</button>
         <input id="taste-file-input" type="file" accept=".json,application/json" class="hidden" />
       </div>
     </div>
+
     <div class="settings-card">
-      <div class="settings-label">Plugins y fuentes modulares</div>
-      <div class="plugin-row"><div><div class="card-title">Catálogo Deezer</div><div class="card-sub">Listas, artistas, discografías y playlists públicas</div></div><span class="badge">${hasNativeSources() ? "Activo" : "Solo APK/Linux"}</span></div>
-      <div class="plugin-row"><div><div class="card-title">SoundCloud APIv2</div><div class="card-sub">Búsqueda y audio directo</div></div><span class="badge">${hasNativeSources() ? "Activo" : "Solo APK/Linux"}</span></div>
-      <div class="plugin-row"><div><div class="card-title">MusicBrainz / Cover Art</div><div class="card-sub">Metadatos y portadas HD (1 req/s)</div></div><span class="badge">CLI / Linux</span></div>
-      <div class="plugin-row"><div><div class="card-title">YouTube Music (yt-dlp)</div><div class="card-sub">Opcional · no se empaqueta en Android para mantener la APK ligera</div></div><span class="badge">Solo Linux</span></div>
+      <div class="settings-label">${esc(t("settings.plugins_title"))}</div>
+      <div class="plugin-row"><div><div class="card-title">Catálogo Deezer</div><div class="card-sub">${esc(t("settings.plugin_deezer_sub"))}</div></div><span class="badge">${esc(hasNativeSources() ? t("settings.plugin_active") : t("settings.plugin_native_only"))}</span></div>
+      <div class="plugin-row"><div><div class="card-title">SoundCloud APIv2</div><div class="card-sub">${esc(t("settings.plugin_sc_sub"))}</div></div><span class="badge">${esc(hasNativeSources() ? t("settings.plugin_active") : t("settings.plugin_native_only"))}</span></div>
+      <div class="plugin-row"><div><div class="card-title">MusicBrainz / Cover Art</div><div class="card-sub">${esc(t("settings.plugin_mb_sub"))}</div></div><span class="badge">CLI / Linux</span></div>
+      <div class="plugin-row"><div><div class="card-title">YouTube Music (yt-dlp)</div><div class="card-sub">${esc(t("settings.plugin_yt_sub"))}</div></div><span class="badge">${esc(t("settings.plugin_linux_only"))}</span></div>
     </div>
+
     <div class="settings-card">
-      <div class="settings-label">Actualización remota</div>
+      <div class="settings-label">${esc(t("settings.updater_title"))}</div>
       <div class="subtitle" style="margin-bottom:8px">
-        Versión actual: v${esc((hasAndroidBridge() && typeof window.AinsucaAndroid.getAppVersion === "function") ? window.AinsucaAndroid.getAppVersion() : "0.2.0-beta.2")}${state.updateStatus ? " · " + esc(state.updateStatus) : ""}
+        ${esc(t("settings.current_version", { ver: (hasAndroidBridge() && typeof window.AinsucaAndroid.getAppVersion === "function") ? window.AinsucaAndroid.getAppVersion() : "0.2.0-beta.3" }))}${state.updateStatus ? " · " + esc(state.updateStatus) : ""}
       </div>
       <div class="pills">
-        <button class="pill-btn tonal" id="btn-check-update">${state.updateChecking ? "Buscando…" : "Buscar actualización"}</button>
+        <button class="pill-btn tonal" id="btn-check-update" title="${esc(t("tip.check_update"))}">${esc(state.updateChecking ? t("settings.checking_update") : t("settings.check_update"))}</button>
         ${(state.updateInfo?.updateAvailable && state.updateInfo?.apkUrl && hasAndroidBridge() && typeof window.AinsucaAndroid.downloadAndInstallUpdate === "function")
-          ? `<button class="pill-btn primary" id="btn-install-update">Instalar ${esc(state.updateInfo.tag || "")}</button>`
+          ? `<button class="pill-btn primary" id="btn-install-update" title="${esc(t("tip.install_update"))}">${esc(t("settings.install_update", { tag: state.updateInfo.tag || "" }))}</button>`
           : ""}
-        ${state.swWaiting ? `<button class="pill-btn primary" id="btn-sw-reload">Aplicar nueva versión PWA</button>` : ""}
+        ${state.swWaiting ? `<button class="pill-btn primary" id="btn-sw-reload" title="${esc(t("tip.sw_reload"))}">${esc(t("settings.sw_reload"))}</button>` : ""}
       </div>
     </div>
+
     <div class="settings-card">
-      <strong>Ainsuca v0.2.0-beta.2</strong>
-      <span class="subtitle">Licencia MIT · Diseño unificado Obsidian Glass para Linux, Android APK y PWA.</span>
+      <div class="settings-label">${esc(t("settings.about_title"))}</div>
+      <strong>Ainsuca v0.2.0-beta.3</strong>
+      <div class="subtitle">${esc(t("settings.about_desc"))}</div>
     </div>
   `;
+  document.getElementById("btn-s-add-folder")?.addEventListener("click", addLocalFolder);
+  document.getElementById("btn-s-rescan-folders")?.addEventListener("click", async () => {
+    if (hasAndroidBridge() && typeof window.AinsucaAndroid.scanFoldersAsync === "function") {
+      window._ainsucaNotifyScan = true;
+      state.localScanning = true;
+      renderSettings();
+      window.AinsucaAndroid.scanFoldersAsync();
+      return;
+    }
+    await refreshLocalFoldersAndTracks();
+    toast(t("local.tracks_count", { n: state.localTracks.length }));
+    renderSettings();
+  });
+  el.querySelectorAll("[data-s-rfolder]").forEach((b) =>
+    b.addEventListener("click", async () => {
+      await removeLocalFolder(b.dataset.sRfolder);
+      renderSettings();
+    })
+  );
+  el.querySelectorAll("[data-lang-p]").forEach((b) =>
+    b.addEventListener("click", () => {
+      setLangPref(b.dataset.langP);
+      syncRepeatUi();
+      renderSettings();
+    })
+  );
   document.getElementById("btn-sw-reload")?.addEventListener("click", () => {
     if (state.swWaiting) state.swWaiting.postMessage("SKIP_WAITING");
   });
   document.getElementById("btn-check-update")?.addEventListener("click", () => {
     if (hasAndroidBridge() && typeof window.AinsucaAndroid.checkForUpdates === "function") {
       state.updateChecking = true;
-      state.updateStatus = "Consultando GitHub Releases…";
+      state.updateStatus = t("settings.checking_github");
       renderSettings();
       window.AinsucaAndroid.checkForUpdates(Date.now() & 0x7fffffff);
     } else if ("serviceWorker" in navigator) {
       state.updateChecking = true;
-      state.updateStatus = "Buscando nueva versión web…";
+      state.updateStatus = t("settings.checking_pwa");
       renderSettings();
       navigator.serviceWorker.getRegistration().then(async (reg) => {
         if (reg) await reg.update();
         state.updateChecking = false;
-        state.updateStatus = state.swWaiting ? "Nueva versión PWA lista para aplicar." : "PWA al día.";
+        state.updateStatus = state.swWaiting ? t("settings.pwa_ready") : t("settings.pwa_uptodate");
         renderSettings();
       }).catch((e) => {
         state.updateChecking = false;
@@ -2640,13 +2701,13 @@ function renderSettings() {
         renderSettings();
       });
     } else {
-      state.updateStatus = "Sin conexión al verificador remoto.";
+      state.updateStatus = t("settings.update_no_checker");
       renderSettings();
     }
   });
   document.getElementById("btn-install-update")?.addEventListener("click", () => {
     if (state.updateInfo?.apkUrl && typeof window.AinsucaAndroid.downloadAndInstallUpdate === "function") {
-      state.updateStatus = "Descargando APK de actualización…";
+      state.updateStatus = t("settings.update_downloading");
       renderSettings();
       window.AinsucaAndroid.downloadAndInstallUpdate(Date.now() & 0x7fffffff, state.updateInfo.apkUrl);
     }
@@ -2720,13 +2781,15 @@ function renderSettings() {
   });
   document.getElementById("dark-slider").addEventListener("input", (e) => {
     state.darkness = Number(e.target.value);
-    document.getElementById("dark-pct").textContent = String(Math.round(state.darkness * 100));
+    const lbl = document.getElementById("dark-label");
+    if (lbl) lbl.textContent = t("settings.backdrop", { pct: Math.round(state.darkness * 100) });
     localStorage.setItem("ainsuca.darkness", String(state.darkness));
     applyPrefs();
   });
   document.getElementById("halo-slider").addEventListener("input", (e) => {
     state.haloIntensity = Number(e.target.value);
-    document.getElementById("halo-pct").textContent = String(Math.round(state.haloIntensity * 100));
+    const lbl = document.getElementById("halo-label");
+    if (lbl) lbl.textContent = t("settings.halo", { pct: Math.round(state.haloIntensity * 100) });
     localStorage.setItem("ainsuca.halo", String(state.haloIntensity));
     applyPrefs();
   });
@@ -2779,7 +2842,7 @@ document.getElementById("btn-mute").addEventListener("click", () => {
   window._ainsucaMuted = nextMuted;
   if (hasNativeAudio()) window.AinsucaAndroid.setMuted(nextMuted);
   else audio.muted = nextMuted;
-  toast(nextMuted ? "Silenciado" : "Sonido activo");
+  toast(nextMuted ? t("player.muted") : t("player.unmuted"));
 });
 document.getElementById("vol-slider").addEventListener("input", (e) => {
   const pct = Number(e.target.value);
@@ -2879,6 +2942,8 @@ window.ainsucaGetDebugState = () => ({
   downloadsLen: (state.downloads || []).length,
   theme: state.themePreset,
   accent: state.accentKey,
+  lang: getEffectiveLang(),
+  langPref: getLangPref(),
   playing: !!state.isPlaying,
   updateStatus: state.updateStatus || "",
   swWaiting: !!state.swWaiting,
@@ -2920,8 +2985,10 @@ if ("serviceWorker" in navigator && (location.protocol === "https:" || location.
   });
 }
 
-// Carga inicial: Biblioteca local primero → Streaming → Radio
+// Carga inicial: i18n del dispositivo → Biblioteca local → Streaming → Radio
+applyStaticI18n();
 restoreSession();
+syncRepeatUi();
 renderLocal();
 refreshLocalFoldersAndTracks();
 setTimeout(() => {

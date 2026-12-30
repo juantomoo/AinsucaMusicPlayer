@@ -2,6 +2,26 @@
 
 Todos los cambios relevantes de **Ainsuca** se documentan en este archivo.
 
+## [0.2.0-beta.3] — 2026-12-30
+
+### Cambiado / Añadido
+- **Licencia MIT + No Capture (`MITNC-1.1`):** sustituida la licencia MIT por el texto oficial de `MIT + No Capture License (MITNC-1.1)` (`SPDX-License-Identifier: LicenseRef-MITNC-1.1`, *source-available*), permitiendo uso comercial/personal y modificación a partes no excluidas y restringiendo entidades de IA con bloqueos asimétricos de investigación o acceso VIP. Actualizados `Cargo.toml` y los 6 manifiestos de crates con `license-file`.
+- **Internacionalización nativa (`es` / `en` / `pt`):**
+  - Escritorio (`apps/ainsuca-desktop/src/i18n.rs` + `locales/{es,en,pt}.json` con test de paridad de claves y ausencia de `"temas"` en ES): detección automática de `LC_ALL`/`LC_MESSAGES`/`LANG`/`LANGUAGE`, persistencia en `ui.lang` y selector `Auto / Español / English / Português` en Ajustes.
+  - PWA / Android (`apps/ainsuca-web/i18n.js`, `ainsuca-pwa-v14`): detección automática de `navigator.languages`/`navigator.language`, atributos `data-i18n*` en `index.html`, persistencia en `localStorage` y exposición de `lang`/`langPref` en `ainsucaGetDebugState()`.
+  - CLI DevTools: soporte `--lang` en `ainsuca ui theme` y reporte `lang` / `lang_effective` en `ainsuca ui snapshot`.
+- **Ajustes reorganizados en orden lógico (Escritorio, PWA y APK):**
+  1. Biblioteca y carpetas locales (+ carpeta predeterminada de descargas y KPIs)
+  2. Idioma y personalización visual
+  3. Análisis de sonoridad (EBU R128 / ReplayGain 2.0) *(Escritorio)*
+  4. Preferencias de escucha y gustos (100% local)
+  5. Plugins opcionales (modular)
+  6. Actualización remota
+  7. Acerca de y licencia (`MITNC-1.1`)
+- **Tooltips explicativos en todos los controles:** helper nativo `tip(...)` en Escritorio (`widgets.rs` + `tooltip_box_style` en `theme.rs`) y atributos `title` localizados en toda la PWA/APK.
+- **Barras verticales ampliadas (+35%):** en pantallas estrechas (`< 700 px` Escritorio, `≤ 720 px` PWA/APK), la navegación superior y el reproductor inferior son ~35% más grandes y espaciados, con distribución en **3 filas** (`Moodbar` `20 px` / metadatos a ancho completo / transporte centrado `Play 46×46 px`).
+- **Documentación enriquecida:** `README.md` renovado con banner y galería de marca SVG, badges, matriz multiplataforma y guía de licencia `MITNC-1.1`; nuevo `docs/I18N.md`; actualizados `docs/ARCHITECTURE.md`, `docs/DEVTOOLS.md` y `docs/TOOLCHAIN_SETUP.md`. Android `versionCode=5`.
+
 ## [0.2.0-beta.2] — 2026-12-30
 
 ### Cambiado / Añadido

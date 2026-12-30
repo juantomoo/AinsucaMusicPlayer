@@ -25,10 +25,10 @@ El script [scripts/build-android-apk.py](../scripts/build-android-apk.py) compil
 
 ```bash
 python3 scripts/build-android-apk.py
-adb install -r dist/Ainsuca-android-v0.2.0-beta.2.apk
+adb install -r dist/Ainsuca-android-v0.2.0-beta.3.apk
 ```
 
-> **Nota para teléfonos Xiaomi / Redmi (MIUI / HyperOS):** para instalar por `adb install`, activa **Depuración USB** y **Instalar vía USB** en *Opciones de desarrollador* con la pantalla desbloqueada. Si MIUI bloquea `INSTALL_FAILED_USER_RESTRICTED`, abre el archivo `Ainsuca-android-v0.2.0-beta.2.apk` desde la carpeta *Descargas* del teléfono.
+> **Nota para teléfonos Xiaomi / Redmi (MIUI / HyperOS):** para instalar por `adb install`, activa **Depuración USB** y **Instalar vía USB** en *Opciones de desarrollador* con la pantalla desbloqueada. Si MIUI bloquea `INSTALL_FAILED_USER_RESTRICTED`, abre el archivo `Ainsuca-android-v0.2.0-beta.3.apk` desde la carpeta *Descargas* del teléfono.
 
 ## 3. PWA (GitHub Pages)
 
@@ -39,8 +39,10 @@ No requiere bundler: `apps/ainsuca-web/` es HTML/CSS/ES modules puros con `manif
 Validación local de sintaxis:
 
 ```bash
+node --check apps/ainsuca-web/i18n.js
 node --check apps/ainsuca-web/app.js
 node --check apps/ainsuca-web/sw.js
+node --check apps/ainsuca-web/taste.js
 python3 -m py_compile scripts/build-android-apk.py
 ```
 

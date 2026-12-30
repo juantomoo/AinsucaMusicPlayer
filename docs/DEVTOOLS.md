@@ -7,7 +7,7 @@ Así como Chrome DevTools permite inspeccionar y controlar un navegador, Ainsuca
 Con `ainsuca-desktop` abierto (se conecta vía `$XDG_RUNTIME_DIR/ainsuca.sock`, modo `0600`):
 
 ```bash
-# Estado completo de la GUI (ventana, página, tema, biblioteca, stream, radio, descargas, letras, actualizador)
+# Estado completo de la GUI (ventana, página, tema, idioma, biblioteca, stream, radio, descargas, letras, actualizador)
 ainsuca --json ui snapshot
 
 # Captura PNG real de la ventana (nativa de Iced; funciona en Wayland y X11 sin diálogos)
@@ -18,8 +18,8 @@ ainsuca --json ui screenshot /tmp/ainsuca.png
 ainsuca --json ui resize 390 844
 ainsuca --json ui resize 1280 800
 
-# Cambiar apariencia en vivo (6 temas, 6 acentos, tarjetas, esquinas, tipografía, halos)
-ainsuca --json ui theme --theme oled --accent violet --card-style open --font-scale 1.05
+# Cambiar apariencia e idioma en vivo (6 temas, 6 acentos, tarjetas, esquinas, tipografía, halos, lang)
+ainsuca --json ui theme --theme oled --accent violet --card-style open --font-scale 1.05 --lang en
 
 # Disparar acciones de interfaz
 ainsuca --json ui action check_update

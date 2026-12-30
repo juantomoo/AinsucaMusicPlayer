@@ -2,6 +2,7 @@ mod covers;
 mod devtools;
 mod downloads;
 mod explore;
+mod i18n;
 mod icons;
 mod ipc;
 mod lyrics_layout;
@@ -69,8 +70,10 @@ use ui_types::{
 };
 use widgets::{
     AudioVisualizer, MoodbarSeekBar, ObsidianBackdrop, PlaceholderCover, ainsuca_logo_svg,
-    ainsuca_mark_svg, ainsuca_wordmark_svg,
+    ainsuca_mark_svg, ainsuca_wordmark_svg, tip,
 };
+use iced::widget::tooltip::Position as TipPos;
+use i18n::{LangPref, t};
 
 const EQ_LABELS: [&str; EQ_BAND_COUNT] = [
     "31", "62", "125", "250", "500", "1k", "2k", "4k", "8k", "16k",
@@ -362,7 +365,8 @@ enum Message {
     RetryRichInfo,
     WindowResized(Size),
     LyricsScrolled(scrollable::Viewport),
-    // Apariencia y rutas
+    // Apariencia, idioma y rutas
+    SetLanguage(LangPref),
     SetThemePreset(ThemePreset),
     SetAccentPreset(AccentPreset),
     SetCardStyle(CardStyle),
@@ -777,6 +781,7 @@ impl AinsucaApp {
         let db_path = default_db_path();
         let db = LibraryDb::open(&db_path).expect("no se pudo abrir la base de datos de Ainsuca");
         let ui_settings = UiSettings::load_from_db(&db);
+        i18n::set_lang_pref(ui_settings.language);
         theme::apply_settings(&ui_settings);
         let engine = EngineHandle::spawn_pipewire();
 
@@ -1025,7 +1030,7 @@ impl AinsucaApp {
             update_status_msg: String::new(),
             splash_ticks: 18,
             devtools: devtools::DevToolsState::default(),
-            toast: "Listo para reproducir".into(),
+            toast: String::new(),
         };
 
         app.reload_library_views(true);
@@ -3579,6 +3584,11 @@ impl AinsucaApp {
                     self.lyrics_manual_hold_ticks = 60; // ~4 s respetando scroll manual
                 }
             }
+            Message::SetLanguage(lang) => {
+                self.ui_settings.language = lang;
+                i18n::set_lang_pref(lang);
+                self.schedule_settings_save();
+            }
             Message::SetThemePreset(p) => {
                 self.ui_settings.theme_preset = p;
                 theme::apply_settings(&self.ui_settings);
@@ -5894,46 +5904,57 @@ impl AinsucaApp {
     }
 
     fn view_floating_dock(&self) -> Element<'_, Message> {
-        let dock_btn = |kind: Icon, label: &'static str, target: Page| {
+        let dock_btn = |kind: Icon, label: &'static str, tooltip_lbl: &'static str, target: Page| {
             let active = self.page == target;
             let ic_color = if active {
                 theme::accent_light()
             } else {
                 theme::TEXT_SECONDARY
             };
-            button(
-                column![
-                    icon(kind, 20.0, ic_color),
-                    text(label).size(9.5).color(if active {
-                        theme::TEXT_PRIMARY
-                    } else {
-                        theme::TEXT_SECONDARY
-                    }),
-                ]
-                .spacing(4)
-                .align_x(Alignment::Center)
-                .width(Length::Fill),
+            tip(
+                button(
+                    column![
+                        icon(kind, 20.0, ic_color),
+                        text(label).size(9.5).color(if active {
+                            theme::TEXT_PRIMARY
+                        } else {
+                            theme::TEXT_SECONDARY
+                        }),
+                    ]
+                    .spacing(4)
+                    .align_x(Alignment::Center)
+                    .width(Length::Fill),
+                )
+                .padding([8, 2])
+                .width(68)
+                .style(theme::dock_button_style(active))
+                .on_press(Message::Navigate(target)),
+                tooltip_lbl,
+                TipPos::Right,
             )
-            .padding([8, 2])
-            .width(68)
-            .style(theme::dock_button_style(active))
-            .on_press(Message::Navigate(target))
         };
 
         container(
             column![
-                ainsuca_logo_svg(42.0),
+                tip(
+                    button(ainsuca_logo_svg(42.0))
+                        .padding(0)
+                        .style(theme::ghost_icon_button_style)
+                        .on_press(Message::Navigate(Page::Home)),
+                    t("tip.logo"),
+                    TipPos::Right,
+                ),
                 space::vertical().height(4),
-                dock_btn(Icon::Home, "Inicio", Page::Home),
-                dock_btn(Icon::Albums, "Álbumes", Page::Albums),
-                dock_btn(Icon::Tracks, "Canciones", Page::Tracks),
-                dock_btn(Icon::Artists, "Artistas", Page::Artists),
-                dock_btn(Icon::Stream, "Stream", Page::Streaming),
-                dock_btn(Icon::Radio, "Radio", Page::Radio),
+                dock_btn(Icon::Home, t("nav.home"), t("tip.nav_home"), Page::Home),
+                dock_btn(Icon::Albums, t("nav.albums"), t("tip.nav_albums"), Page::Albums),
+                dock_btn(Icon::Tracks, t("nav.tracks"), t("tip.nav_tracks"), Page::Tracks),
+                dock_btn(Icon::Artists, t("nav.artists"), t("tip.nav_artists"), Page::Artists),
+                dock_btn(Icon::Stream, t("nav.stream"), t("tip.nav_stream"), Page::Streaming),
+                dock_btn(Icon::Radio, t("nav.radio"), t("tip.nav_radio"), Page::Radio),
                 space::vertical().height(Length::Fill),
-                dock_btn(Icon::Queue, "Cola", Page::Queue),
-                dock_btn(Icon::Eq, "EQ", Page::Eq),
-                dock_btn(Icon::Settings, "Ajustes", Page::Settings),
+                dock_btn(Icon::Queue, t("nav.queue"), t("tip.nav_queue"), Page::Queue),
+                dock_btn(Icon::Eq, t("nav.eq"), t("tip.nav_eq"), Page::Eq),
+                dock_btn(Icon::Settings, t("nav.settings"), t("tip.nav_settings"), Page::Settings),
             ]
             .spacing(4)
             .align_x(Alignment::Center),
@@ -5946,48 +5967,59 @@ impl AinsucaApp {
     }
 
     fn view_mobile_nav(&self) -> Element<'_, Message> {
-        let nav = |kind: Icon, label: &'static str, target: Page| {
+        let nav = |kind: Icon, label: &'static str, tooltip_lbl: &'static str, target: Page| {
             let active = self.page == target;
-            button(
-                column![
-                    icon(
-                        kind,
-                        16.0,
-                        if active {
-                            theme::accent_light()
+            tip(
+                button(
+                    column![
+                        icon(
+                            kind,
+                            22.0,
+                            if active {
+                                theme::accent_light()
+                            } else {
+                                theme::TEXT_SECONDARY
+                            }
+                        ),
+                        text(label).size(12.0).color(if active {
+                            theme::TEXT_PRIMARY
                         } else {
-                            theme::TEXT_SECONDARY
-                        }
-                    ),
-                    text(label).size(9.0).color(if active {
-                        theme::TEXT_PRIMARY
-                    } else {
-                        theme::TEXT_MUTED
-                    }),
-                ]
-                .spacing(2)
-                .align_x(Alignment::Center),
+                            theme::TEXT_MUTED
+                        }),
+                    ]
+                    .spacing(3)
+                    .align_x(Alignment::Center),
+                )
+                .padding([9, 14])
+                .style(theme::dock_button_style(active))
+                .on_press(Message::Navigate(target)),
+                tooltip_lbl,
+                TipPos::Bottom,
             )
-            .padding([6, 10])
-            .style(theme::dock_button_style(active))
-            .on_press(Message::Navigate(target))
         };
 
         container(
             scrollable(
                 row![
-                    ainsuca_logo_svg(26.0),
-                    nav(Icon::Home, "Inicio", Page::Home),
-                    nav(Icon::Albums, "Álbumes", Page::Albums),
-                    nav(Icon::Tracks, "Canciones", Page::Tracks),
-                    nav(Icon::Artists, "Artistas", Page::Artists),
-                    nav(Icon::Stream, "Stream", Page::Streaming),
-                    nav(Icon::Radio, "Radio", Page::Radio),
-                    nav(Icon::Queue, "Cola", Page::Queue),
-                    nav(Icon::Eq, "EQ", Page::Eq),
-                    nav(Icon::Settings, "Ajustes", Page::Settings),
+                    tip(
+                        button(ainsuca_logo_svg(36.0))
+                            .padding(0)
+                            .style(theme::ghost_icon_button_style)
+                            .on_press(Message::Navigate(Page::Home)),
+                        t("tip.logo"),
+                        TipPos::Bottom,
+                    ),
+                    nav(Icon::Home, t("nav.home"), t("tip.nav_home"), Page::Home),
+                    nav(Icon::Albums, t("nav.albums"), t("tip.nav_albums"), Page::Albums),
+                    nav(Icon::Tracks, t("nav.tracks"), t("tip.nav_tracks"), Page::Tracks),
+                    nav(Icon::Artists, t("nav.artists"), t("tip.nav_artists"), Page::Artists),
+                    nav(Icon::Stream, t("nav.stream"), t("tip.nav_stream"), Page::Streaming),
+                    nav(Icon::Radio, t("nav.radio"), t("tip.nav_radio"), Page::Radio),
+                    nav(Icon::Queue, t("nav.queue"), t("tip.nav_queue"), Page::Queue),
+                    nav(Icon::Eq, t("nav.eq"), t("tip.nav_eq"), Page::Eq),
+                    nav(Icon::Settings, t("nav.settings"), t("tip.nav_settings"), Page::Settings),
                 ]
-                .spacing(4)
+                .spacing(8)
                 .align_y(Alignment::Center),
             )
             .direction(scrollable::Direction::Horizontal(
@@ -5995,7 +6027,7 @@ impl AinsucaApp {
             )),
         )
         .width(Length::Fill)
-        .padding([5, 6])
+        .padding([8, 10])
         .style(theme::floating_dock_style)
         .into()
     }
@@ -6003,203 +6035,259 @@ impl AinsucaApp {
     fn view_top_pills(&self, is_mobile: bool, width: f32) -> Element<'_, Message> {
         let is_compact = width < 960.0;
         let (search_val, search_placeholder) = match self.page {
-            Page::Radio => (&self.radio_query, "Buscar emisora (Enter)…"),
-            Page::Streaming => (&self.streaming_query, "Buscar música o álbum (Enter)…"),
-            _ => (&self.search_query, "Buscar en biblioteca…"),
+            Page::Radio => (&self.radio_query, t("search.radio")),
+            Page::Streaming => (&self.streaming_query, t("search.stream")),
+            _ => (&self.search_query, t("search.library")),
         };
 
-        let search = container(
-            row![
-                icon(Icon::Search, 15.0, theme::TEXT_MUTED),
-                text_input(search_placeholder, search_val)
-                    .id(self.search_id.clone())
-                    .on_input(Message::SearchChanged)
-                    .on_submit(Message::SubmitSearch)
-                    .padding([7, 4])
-                    .size(13)
-                    .width(Length::Fill)
-                    .style(theme::search_inner_input_style),
-            ]
-            .spacing(6)
-            .align_y(Alignment::Center),
-        )
-        .padding([0, 10])
-        .width(if is_mobile {
-            Length::Fill
-        } else if is_compact {
-            Length::Fixed(190.0)
-        } else {
-            Length::Fixed(264.0)
-        })
-        .style(theme::glass_chip_style);
+        let search = tip(
+            container(
+                row![
+                    icon(Icon::Search, 15.0, theme::TEXT_MUTED),
+                    text_input(search_placeholder, search_val)
+                        .id(self.search_id.clone())
+                        .on_input(Message::SearchChanged)
+                        .on_submit(Message::SubmitSearch)
+                        .padding([7, 4])
+                        .size(13)
+                        .width(Length::Fill)
+                        .style(theme::search_inner_input_style),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+            )
+            .padding([0, 10])
+            .width(if is_mobile {
+                Length::Fill
+            } else if is_compact {
+                Length::Fixed(190.0)
+            } else {
+                Length::Fixed(264.0)
+            })
+            .style(theme::glass_chip_style),
+            t("tip.search"),
+            TipPos::Bottom,
+        );
 
         if is_mobile {
             return container(search).padding([4, 8]).into();
         }
 
-        let pill = |label: &'static str, target: Page| {
-            button(text(label).size(13))
-                .padding([8, 16])
-                .style(theme::filter_pill_style(self.page == target))
-                .on_press(Message::Navigate(target))
+        let pill = |label: &'static str, tooltip_lbl: &'static str, target: Page| {
+            tip(
+                button(text(label).size(13))
+                    .padding([8, 16])
+                    .style(theme::filter_pill_style(self.page == target))
+                    .on_press(Message::Navigate(target)),
+                tooltip_lbl,
+                TipPos::Bottom,
+            )
         };
 
         let left_pills: Element<'_, Message> = match self.page {
             Page::Radio => {
                 let mut r = row![].spacing(6);
                 for &(cat, label) in RADIO_CATEGORIES.iter().take(6) {
-                    r = r.push(
+                    r = r.push(tip(
                         button(text(label).size(12))
                             .padding([7, 13])
                             .style(theme::filter_pill_style(self.radio_category == cat))
                             .on_press(Message::SelectRadioCategory(cat)),
-                    );
+                        t("tip.radio_cat"),
+                        TipPos::Bottom,
+                    ));
                 }
                 r.into()
             }
             Page::Streaming => {
                 let mut r = row![
-                    button(text("Explorar").size(12))
-                        .padding([7, 13])
-                        .style(theme::filter_pill_style(self.extra_stream_mode == 1))
-                        .on_press(Message::OpenCatalogExplore),
-                    button(text("MusicMP3").size(12))
-                        .padding([7, 13])
-                        .style(theme::filter_pill_style(
-                            self.extra_stream_mode == 0 && self.streaming_source == StreamingSource::MusicMp3
-                        ))
-                        .on_press(Message::SelectStreamingSource(StreamingSource::MusicMp3)),
-                    button(text("SoundCloud").size(12))
-                        .padding([7, 13])
-                        .style(theme::filter_pill_style(self.extra_stream_mode == 2))
-                        .on_press(Message::OpenSoundCloudMode),
-                    button(text("Audius").size(12))
-                        .padding([7, 13])
-                        .style(theme::filter_pill_style(
-                            self.extra_stream_mode == 0 && self.streaming_source == StreamingSource::Audius
-                        ))
-                        .on_press(Message::SelectStreamingSource(StreamingSource::Audius)),
-                    button(text("HearThis").size(12))
-                        .padding([7, 13])
-                        .style(theme::filter_pill_style(
-                            self.extra_stream_mode == 0 && self.streaming_source == StreamingSource::HearThis
-                        ))
-                        .on_press(Message::SelectStreamingSource(StreamingSource::HearThis)),
-                    button(text("Archive.org").size(12))
-                        .padding([7, 13])
-                        .style(theme::filter_pill_style(
-                            self.extra_stream_mode == 0 && self.streaming_source == StreamingSource::Archive
-                        ))
-                        .on_press(Message::SelectStreamingSource(StreamingSource::Archive)),
+                    tip(
+                        button(text(t("nav.explore")).size(12))
+                            .padding([7, 13])
+                            .style(theme::filter_pill_style(self.extra_stream_mode == 1))
+                            .on_press(Message::OpenCatalogExplore),
+                        t("tip.stream_explore"),
+                        TipPos::Bottom,
+                    ),
+                    tip(
+                        button(text("MusicMP3").size(12))
+                            .padding([7, 13])
+                            .style(theme::filter_pill_style(
+                                self.extra_stream_mode == 0 && self.streaming_source == StreamingSource::MusicMp3
+                            ))
+                            .on_press(Message::SelectStreamingSource(StreamingSource::MusicMp3)),
+                        t("tip.stream_musicmp3"),
+                        TipPos::Bottom,
+                    ),
+                    tip(
+                        button(text("SoundCloud").size(12))
+                            .padding([7, 13])
+                            .style(theme::filter_pill_style(self.extra_stream_mode == 2))
+                            .on_press(Message::OpenSoundCloudMode),
+                        t("tip.stream_soundcloud"),
+                        TipPos::Bottom,
+                    ),
+                    tip(
+                        button(text("Audius").size(12))
+                            .padding([7, 13])
+                            .style(theme::filter_pill_style(
+                                self.extra_stream_mode == 0 && self.streaming_source == StreamingSource::Audius
+                            ))
+                            .on_press(Message::SelectStreamingSource(StreamingSource::Audius)),
+                        t("tip.stream_audius"),
+                        TipPos::Bottom,
+                    ),
+                    tip(
+                        button(text("HearThis").size(12))
+                            .padding([7, 13])
+                            .style(theme::filter_pill_style(
+                                self.extra_stream_mode == 0 && self.streaming_source == StreamingSource::HearThis
+                            ))
+                            .on_press(Message::SelectStreamingSource(StreamingSource::HearThis)),
+                        t("tip.stream_hearthis"),
+                        TipPos::Bottom,
+                    ),
+                    tip(
+                        button(text("Archive.org").size(12))
+                            .padding([7, 13])
+                            .style(theme::filter_pill_style(
+                                self.extra_stream_mode == 0 && self.streaming_source == StreamingSource::Archive
+                            ))
+                            .on_press(Message::SelectStreamingSource(StreamingSource::Archive)),
+                        t("tip.stream_archive"),
+                        TipPos::Bottom,
+                    ),
                 ]
                 .spacing(6);
                 if is_plugin_active("yt-dlp") {
-                    r = r.push(
+                    r = r.push(tip(
                         button(text("YT Music").size(12))
                             .padding([7, 13])
                             .style(theme::filter_pill_style(self.extra_stream_mode == 3))
                             .on_press(Message::OpenYtMusicMode),
-                    );
+                        t("tip.stream_ytmusic"),
+                        TipPos::Bottom,
+                    ));
                 }
                 r.into()
             }
             Page::NowPlaying => row![
-                button(
-                    row![
-                        icon(Icon::ArrowLeft, 14.0, theme::TEXT_PRIMARY),
-                        text("Volver").size(12),
-                    ]
-                    .spacing(6)
-                    .align_y(Alignment::Center)
-                )
-                .padding([7, 14])
-                .style(theme::toggle_pill_style(false))
-                .on_press(Message::Navigate(self.prev_page)),
-                button(
-                    row![
-                        icon(
-                            Icon::Disc,
-                            14.0,
-                            if self.stage_mode == StageMode::Cover {
-                                theme::INK_ON_LIGHT
-                            } else {
-                                theme::TEXT_PRIMARY
-                            }
-                        ),
-                        text("Portada").size(12),
-                    ]
-                    .spacing(6)
-                    .align_y(Alignment::Center)
-                )
-                .padding([7, 14])
-                .style(theme::filter_pill_style(self.stage_mode == StageMode::Cover))
-                .on_press(Message::SetStageMode(StageMode::Cover)),
-                button(
-                    row![
-                        icon(
-                            Icon::Visuals,
-                            14.0,
-                            if self.stage_mode == StageMode::Visuals {
-                                theme::INK_ON_LIGHT
-                            } else {
-                                theme::TEXT_PRIMARY
-                            }
-                        ),
-                        text("Visuales").size(12),
-                    ]
-                    .spacing(6)
-                    .align_y(Alignment::Center)
-                )
-                .padding([7, 14])
-                .style(theme::filter_pill_style(self.stage_mode == StageMode::Visuals))
-                .on_press(Message::SetStageMode(StageMode::Visuals)),
-                button(
-                    row![
-                        icon(
-                            Icon::Lyrics,
-                            14.0,
-                            if self.stage_mode == StageMode::Lyrics {
-                                theme::INK_ON_LIGHT
-                            } else {
-                                theme::TEXT_PRIMARY
-                            }
-                        ),
-                        text("Letras").size(12),
-                    ]
-                    .spacing(6)
-                    .align_y(Alignment::Center)
-                )
-                .padding([7, 14])
-                .style(theme::filter_pill_style(self.stage_mode == StageMode::Lyrics))
-                .on_press(Message::SetStageMode(StageMode::Lyrics)),
-                button(
-                    row![
-                        icon(
-                            Icon::Info,
-                            14.0,
-                            if self.show_info_drawer {
-                                theme::accent_light()
-                            } else {
-                                theme::TEXT_SECONDARY
-                            }
-                        ),
-                        text("Info").size(12),
-                    ]
-                    .spacing(6)
-                    .align_y(Alignment::Center)
-                )
-                .padding([7, 14])
-                .style(theme::toggle_pill_style(self.show_info_drawer))
-                .on_press(Message::ToggleInfoDrawer),
+                tip(
+                    button(
+                        row![
+                            icon(Icon::ArrowLeft, 14.0, theme::TEXT_PRIMARY),
+                            text(t("nav.back")).size(12),
+                        ]
+                        .spacing(6)
+                        .align_y(Alignment::Center)
+                    )
+                    .padding([7, 14])
+                    .style(theme::toggle_pill_style(false))
+                    .on_press(Message::Navigate(self.prev_page)),
+                    t("tip.back"),
+                    TipPos::Bottom,
+                ),
+                tip(
+                    button(
+                        row![
+                            icon(
+                                Icon::Disc,
+                                14.0,
+                                if self.stage_mode == StageMode::Cover {
+                                    theme::INK_ON_LIGHT
+                                } else {
+                                    theme::TEXT_PRIMARY
+                                }
+                            ),
+                            text(t("nav.cover")).size(12),
+                        ]
+                        .spacing(6)
+                        .align_y(Alignment::Center)
+                    )
+                    .padding([7, 14])
+                    .style(theme::filter_pill_style(self.stage_mode == StageMode::Cover))
+                    .on_press(Message::SetStageMode(StageMode::Cover)),
+                    t("tip.stage_cover"),
+                    TipPos::Bottom,
+                ),
+                tip(
+                    button(
+                        row![
+                            icon(
+                                Icon::Visuals,
+                                14.0,
+                                if self.stage_mode == StageMode::Visuals {
+                                    theme::INK_ON_LIGHT
+                                } else {
+                                    theme::TEXT_PRIMARY
+                                }
+                            ),
+                            text(t("nav.visuals")).size(12),
+                        ]
+                        .spacing(6)
+                        .align_y(Alignment::Center)
+                    )
+                    .padding([7, 14])
+                    .style(theme::filter_pill_style(self.stage_mode == StageMode::Visuals))
+                    .on_press(Message::SetStageMode(StageMode::Visuals)),
+                    t("tip.stage_visuals"),
+                    TipPos::Bottom,
+                ),
+                tip(
+                    button(
+                        row![
+                            icon(
+                                Icon::Lyrics,
+                                14.0,
+                                if self.stage_mode == StageMode::Lyrics {
+                                    theme::INK_ON_LIGHT
+                                } else {
+                                    theme::TEXT_PRIMARY
+                                }
+                            ),
+                            text(t("nav.lyrics")).size(12),
+                        ]
+                        .spacing(6)
+                        .align_y(Alignment::Center)
+                    )
+                    .padding([7, 14])
+                    .style(theme::filter_pill_style(self.stage_mode == StageMode::Lyrics))
+                    .on_press(Message::SetStageMode(StageMode::Lyrics)),
+                    t("tip.stage_lyrics"),
+                    TipPos::Bottom,
+                ),
+                tip(
+                    button(
+                        row![
+                            icon(
+                                Icon::Info,
+                                14.0,
+                                if self.show_info_drawer {
+                                    theme::accent_light()
+                                } else {
+                                    theme::TEXT_SECONDARY
+                                }
+                            ),
+                            text("Info").size(12),
+                        ]
+                        .spacing(6)
+                        .align_y(Alignment::Center)
+                    )
+                    .padding([7, 14])
+                    .style(theme::toggle_pill_style(self.show_info_drawer))
+                    .on_press(Message::ToggleInfoDrawer),
+                    t("tip.info"),
+                    TipPos::Bottom,
+                ),
             ]
             .spacing(6)
             .into(),
             _ => row![
-                pill("Inicio", Page::Home),
-                pill("Álbumes", Page::Albums),
-                pill("Canciones", Page::Tracks),
-                pill("Artistas", Page::Artists),
-                pill("Duplicados", Page::Duplicates),
+                pill(t("nav.home"), t("tip.nav_home"), Page::Home),
+                pill(t("nav.albums"), t("tip.nav_albums"), Page::Albums),
+                pill(t("nav.tracks"), t("tip.nav_tracks"), Page::Tracks),
+                pill(t("nav.artists"), t("tip.nav_artists"), Page::Artists),
+                pill(t("nav.duplicates"), t("tip.nav_duplicates"), Page::Duplicates),
             ]
             .spacing(6)
             .into(),
@@ -6208,8 +6296,9 @@ impl AinsucaApp {
         let gb = self.stats.total_size_bytes as f64 / 1_073_741_824.0;
         let status_chip = container(
             text(format!(
-                "Ainsuca · {} canciones · {gb:.1} GiB",
-                self.stats.total_tracks
+                "Ainsuca · {} {} · {gb:.1} GiB",
+                self.stats.total_tracks,
+                t("settings.kpi_tracks").to_lowercase()
             ))
             .size(12)
             .color(theme::TEXT_SECONDARY),
@@ -8966,13 +9055,13 @@ impl AinsucaApp {
         let kpis: Element<'_, Message> = if is_mobile {
             column![
                 row![
-                    stat_card("Canciones", self.stats.total_tracks.to_string(), theme::TEXT_PRIMARY),
-                    stat_card("Álbumes", self.stats.total_albums.to_string(), theme::accent_light()),
+                    stat_card(t("settings.kpi_tracks"), self.stats.total_tracks.to_string(), theme::TEXT_PRIMARY),
+                    stat_card(t("settings.kpi_albums"), self.stats.total_albums.to_string(), theme::accent_light()),
                 ]
                 .spacing(10),
                 row![
-                    stat_card("Tamaño", format!("{gb:.2} GiB"), theme::TEXT_PRIMARY),
-                    stat_card("ReplayGain", format!("{}/{}", self.stats.with_replaygain, self.stats.total_tracks), theme::ACCENT_EMERALD),
+                    stat_card(t("settings.kpi_size"), format!("{gb:.2} GiB"), theme::TEXT_PRIMARY),
+                    stat_card(t("settings.kpi_rg"), format!("{}/{}", self.stats.with_replaygain, self.stats.total_tracks), theme::ACCENT_EMERALD),
                 ]
                 .spacing(10),
             ]
@@ -8980,12 +9069,12 @@ impl AinsucaApp {
             .into()
         } else {
             row![
-                stat_card("Canciones", self.stats.total_tracks.to_string(), theme::TEXT_PRIMARY),
-                stat_card("Álbumes", self.stats.total_albums.to_string(), theme::accent_light()),
-                stat_card("Tamaño", format!("{gb:.2} GiB"), theme::TEXT_PRIMARY),
-                stat_card("Moodbars", self.stats.with_moodbar.to_string(), theme::ACCENT_EMERALD),
+                stat_card(t("settings.kpi_tracks"), self.stats.total_tracks.to_string(), theme::TEXT_PRIMARY),
+                stat_card(t("settings.kpi_albums"), self.stats.total_albums.to_string(), theme::accent_light()),
+                stat_card(t("settings.kpi_size"), format!("{gb:.2} GiB"), theme::TEXT_PRIMARY),
+                stat_card(t("settings.kpi_moodbars"), self.stats.with_moodbar.to_string(), theme::ACCENT_EMERALD),
                 stat_card(
-                    "ReplayGain",
+                    t("settings.kpi_rg"),
                     format!("{}/{}", self.stats.with_replaygain, self.stats.total_tracks),
                     theme::accent(),
                 ),
@@ -8997,7 +9086,7 @@ impl AinsucaApp {
         let mut folder_rows = column![].spacing(6);
         if self.ui_settings.music_dirs.is_empty() {
             folder_rows = folder_rows.push(
-                text("No hay carpetas seleccionadas. Ainsuca solo escaneará las carpetas que agregues aquí.")
+                text(t("settings.folders_empty"))
                     .size(theme::fs(12.0))
                     .color(theme::TEXT_MUTED),
             );
@@ -9009,10 +9098,14 @@ impl AinsucaApp {
                             .size(theme::fs(12.5))
                             .color(theme::TEXT_SECONDARY)
                             .width(Length::Fill),
-                        button(icon(Icon::Close, 13.0, theme::ACCENT_CORAL))
-                            .padding(5)
-                            .style(theme::ghost_icon_button_style)
-                            .on_press(Message::RemoveMusicDir(i)),
+                        tip(
+                            button(icon(Icon::Close, 14.0, theme::ACCENT_CORAL))
+                                .padding(6)
+                                .style(theme::ghost_icon_button_style)
+                                .on_press(Message::RemoveMusicDir(i)),
+                            t("tip.folder_remove"),
+                            TipPos::Left,
+                        ),
                     ]
                     .spacing(6)
                     .align_y(Alignment::Center),
@@ -9020,28 +9113,40 @@ impl AinsucaApp {
             }
         }
 
-        let add_input = text_input("/ruta/a/carpeta/de/musica", &self.scan_path_input)
-            .on_input(Message::ScanPathChanged)
-            .on_submit(Message::AddMusicDir)
-            .padding([10, 14])
-            .size(13)
-            .width(Length::Fill)
-            .style(theme::search_input_style);
-        let add_btn = button(text("Agregar").size(12.5))
-            .padding([10, 14])
-            .style(theme::toggle_pill_style(true))
-            .on_press(Message::AddMusicDir);
-        let scan_btn = button(
-            text(if self.scanning {
-                "Escaneando…"
-            } else {
-                "Escanear"
-            })
-            .size(12.5),
-        )
-        .padding([10, 16])
-        .style(theme::hero_cta_button_style)
-        .on_press(Message::StartScan);
+        let add_input = tip(
+            text_input(t("settings.folders_placeholder"), &self.scan_path_input)
+                .on_input(Message::ScanPathChanged)
+                .on_submit(Message::AddMusicDir)
+                .padding([10, 14])
+                .size(13)
+                .width(Length::Fill)
+                .style(theme::search_input_style),
+            t("tip.folder_input"),
+            TipPos::Top,
+        );
+        let add_btn = tip(
+            button(text(t("settings.folders_add")).size(12.5))
+                .padding([10, 14])
+                .style(theme::toggle_pill_style(true))
+                .on_press(Message::AddMusicDir),
+            t("tip.folder_add"),
+            TipPos::Top,
+        );
+        let scan_btn = tip(
+            button(
+                text(if self.scanning {
+                    t("settings.folders_scanning")
+                } else {
+                    t("settings.folders_scan")
+                })
+                .size(12.5),
+            )
+            .padding([10, 16])
+            .style(theme::hero_cta_button_style)
+            .on_press(Message::StartScan),
+            t("tip.folder_scan"),
+            TipPos::Top,
+        );
         let folder_controls: Element<'_, Message> = if is_mobile {
             column![
                 add_input,
@@ -9053,16 +9158,32 @@ impl AinsucaApp {
             row![add_input, add_btn, scan_btn].spacing(8).into()
         };
 
+        let downloads_input = tip(
+            text_input(t("settings.downloads_placeholder"), &self.ui_settings.downloads_dir)
+                .on_input(Message::DownloadsPathChanged)
+                .padding([8, 12])
+                .size(theme::fs(12.5))
+                .width(Length::Fill)
+                .style(theme::search_input_style),
+            t("tip.downloads_dir"),
+            TipPos::Top,
+        );
+
         let scan_card = container(
             column![
-                text("Carpetas de música local")
+                text(t("settings.folders_title"))
                     .size(15)
                     .color(theme::TEXT_PRIMARY),
-                text("Solo se indexa y reproduce el contenido de las carpetas agregadas (no se escanea todo el equipo).")
+                text(t("settings.folders_desc"))
                     .size(theme::fs(11.0))
                     .color(theme::TEXT_MUTED),
                 folder_rows,
                 folder_controls,
+                space::vertical().height(4),
+                text(t("settings.downloads_label"))
+                    .size(theme::fs(12.0))
+                    .color(theme::TEXT_SECONDARY),
+                downloads_input,
                 text(format!("SQLite: {}", self.db_path.display()))
                     .size(11)
                     .color(theme::TEXT_MUTED),
@@ -9085,35 +9206,39 @@ impl AinsucaApp {
             column![
                 row![
                     column![
-                        text("Análisis masivo EBU R128 / ReplayGain 2.0")
+                        text(t("settings.rg_title"))
                             .size(14)
                             .color(theme::TEXT_PRIMARY),
-                        text("Guarda cada 25 canciones en SQLite (puedes pausar sin perder progreso).")
+                        text(t("settings.rg_desc"))
                             .size(11)
                             .color(theme::TEXT_SECONDARY),
                     ]
                     .spacing(3)
                     .width(Length::Fill),
-                    if self.rg_running {
-                        button(text("Pausar").size(12))
-                            .padding([8, 16])
-                            .style(theme::toggle_pill_style(true))
-                            .on_press(Message::CancelReplayGain)
-                    } else {
-                        button(text("Analizar").size(12))
-                            .padding([8, 16])
-                            .style(theme::hero_cta_button_style)
-                            .on_press(Message::StartReplayGain)
-                    },
+                    tip(
+                        if self.rg_running {
+                            button(text(t("settings.rg_pause")).size(12))
+                                .padding([8, 16])
+                                .style(theme::toggle_pill_style(true))
+                                .on_press(Message::CancelReplayGain)
+                        } else {
+                            button(text(t("settings.rg_analyze")).size(12))
+                                .padding([8, 16])
+                                .style(theme::hero_cta_button_style)
+                                .on_press(Message::StartReplayGain)
+                        },
+                        t("tip.rg_action"),
+                        TipPos::Left,
+                    ),
                 ]
                 .align_y(Alignment::Center)
                 .spacing(12),
                 iced::widget::progress_bar(0.0..=1.0, rg_progress_ratio),
                 text(if self.rg_running {
-                    format!("Procesando {}/{} — guardadas: {}", self.rg_done, self.rg_total, self.rg_saved)
+                    format!("{}/{} — +{}", self.rg_done, self.rg_total, self.rg_saved)
                 } else {
                     format!(
-                        "Completado: {}/{} canciones ({:.1}%)",
+                        "{}/{} ({:.1}%)",
                         self.stats.with_replaygain,
                         self.stats.total_tracks,
                         rg_progress_ratio * 100.0
@@ -9128,21 +9253,37 @@ impl AinsucaApp {
         .width(Length::Fill)
         .style(theme::bento_card_style);
 
+        let about_card = container(
+            column![
+                text(format!("{} — Ainsuca v{}", t("settings.about_title"), ainsuca_online::CURRENT_VERSION))
+                    .size(theme::fs(14.0))
+                    .color(theme::TEXT_PRIMARY),
+                text(t("settings.about_desc"))
+                    .size(theme::fs(11.5))
+                    .color(theme::TEXT_SECONDARY),
+                text(format!("{}: {}", t("settings.status_label"), self.toast))
+                    .size(theme::fs(11.5))
+                    .color(theme::TEXT_MUTED),
+            ]
+            .spacing(6),
+        )
+        .padding(16)
+        .width(Length::Fill)
+        .style(theme::bento_card_style);
+
         scrollable(
             column![
-                text("Biblioteca y ajustes")
+                text(t("settings.title"))
                     .size(theme::fs(22.0))
                     .color(theme::TEXT_PRIMARY),
+                scan_card,
                 kpis,
                 self.view_appearance_settings(is_mobile),
+                rg_card,
                 self.view_taste_settings_card(is_mobile),
                 self.view_plugins_settings_card(),
                 self.view_updater_settings_card(),
-                scan_card,
-                rg_card,
-                text(format!("Estado: {}", self.toast))
-                    .size(theme::fs(12.0))
-                    .color(theme::TEXT_SECONDARY),
+                about_card,
             ]
             .spacing(14),
         )
@@ -9161,13 +9302,18 @@ impl AinsucaApp {
         };
         let (title, sub, cover_key, fallback) = if let Some(meta) = &self.now_playing {
             (
-                truncate(&meta.title, 18),
-                truncate(&meta.artist, 20),
+                truncate(&meta.title, 34),
+                truncate(&meta.artist, 36),
                 meta.cover_key.as_deref(),
                 meta.cover_fallback.clone(),
             )
         } else {
-            ("Ainsuca listo".into(), "Toca para explorar".into(), None, "A".into())
+            (
+                t("player.ready").into(),
+                t("player.ready_sub").into(),
+                None,
+                "A".into(),
+            )
         };
 
         let dur_ms = self.snap.duration_ms.unwrap_or(0);
@@ -9176,87 +9322,121 @@ impl AinsucaApp {
         } else {
             0.0
         };
-        let seek_bar = canvas(MoodbarSeekBar {
-            mood: self.current_mood.as_ref(),
-            progress,
-            is_live: self.snap.is_live,
-            pulse_phase: self.pulse_phase,
-            playing: is_playing,
-            on_seek: Box::new(Message::SeekRatio),
-        })
-        .width(Length::Fill)
-        .height(14);
+        let seek_bar = tip(
+            canvas(MoodbarSeekBar {
+                mood: self.current_mood.as_ref(),
+                progress,
+                is_live: self.snap.is_live,
+                pulse_phase: self.pulse_phase,
+                playing: is_playing,
+                on_seek: Box::new(Message::SeekRatio),
+            })
+            .width(Length::Fill)
+            .height(20),
+            t("tip.seek"),
+            TipPos::Top,
+        );
 
-        let left_btn = button(
-            row![
-                self.cover_element(cover_key, &fallback, 38.0, 9.0),
-                column![
-                    text(title).size(theme::fs(12.0)).color(theme::TEXT_PRIMARY),
-                    text(sub).size(theme::fs(10.0)).color(theme::TEXT_SECONDARY),
+        let meta_row = tip(
+            button(
+                row![
+                    self.cover_element(cover_key, &fallback, 44.0, 10.0),
+                    column![
+                        text(title).size(theme::fs(14.5)).color(theme::TEXT_PRIMARY),
+                        text(sub).size(theme::fs(12.0)).color(theme::TEXT_SECONDARY),
+                    ]
+                    .spacing(2)
+                    .width(Length::Fill),
                 ]
-                .spacing(1)
-                .width(Length::Fill),
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center),
-        )
-        .padding(2)
-        .width(Length::Fill)
-        .style(theme::ghost_icon_button_style)
-        .on_press(Message::OpenNowPlaying);
+                .spacing(10)
+                .align_y(Alignment::Center),
+            )
+            .padding(2)
+            .width(Length::Fill)
+            .style(theme::ghost_icon_button_style)
+            .on_press(Message::OpenNowPlaying),
+            t("tip.now_playing"),
+            TipPos::Top,
+        );
 
-        let controls = row![
-            left_btn,
-            button(icon(
-                Icon::Shuffle,
-                14.0,
-                if shuffle_active {
-                    theme::accent_light()
-                } else {
-                    theme::TEXT_SECONDARY
-                }
-            ))
-            .padding(5)
-            .style(theme::ghost_icon_button_style)
-            .on_press(Message::ToggleShuffle),
-            button(icon(Icon::Prev, 15.0, theme::TEXT_PRIMARY))
-                .padding(5)
+        let transport_row = row![
+            tip(
+                button(icon(
+                    Icon::Shuffle,
+                    19.0,
+                    if shuffle_active {
+                        theme::accent_light()
+                    } else {
+                        theme::TEXT_SECONDARY
+                    }
+                ))
+                .padding(8)
                 .style(theme::ghost_icon_button_style)
-                .on_press(Message::PrevTrack),
-            button(icon(
-                if is_playing { Icon::Pause } else { Icon::Play },
-                15.0,
-                theme::INK_ON_LIGHT
-            ))
-            .width(34)
-            .height(34)
-            .style(theme::play_circle_style)
-            .on_press(Message::TogglePlayPause),
-            button(icon(Icon::Next, 15.0, theme::TEXT_PRIMARY))
-                .padding(5)
+                .on_press(Message::ToggleShuffle),
+                t("tip.shuffle"),
+                TipPos::Top,
+            ),
+            tip(
+                button(icon(Icon::Prev, 21.0, theme::TEXT_PRIMARY))
+                    .padding(8)
+                    .style(theme::ghost_icon_button_style)
+                    .on_press(Message::PrevTrack),
+                t("tip.prev"),
+                TipPos::Top,
+            ),
+            tip(
+                button(icon(
+                    if is_playing { Icon::Pause } else { Icon::Play },
+                    21.0,
+                    theme::INK_ON_LIGHT
+                ))
+                .width(46)
+                .height(46)
+                .style(theme::play_circle_style)
+                .on_press(Message::TogglePlayPause),
+                t("tip.play_pause"),
+                TipPos::Top,
+            ),
+            tip(
+                button(icon(Icon::Next, 21.0, theme::TEXT_PRIMARY))
+                    .padding(8)
+                    .style(theme::ghost_icon_button_style)
+                    .on_press(Message::NextTrack),
+                t("tip.next"),
+                TipPos::Top,
+            ),
+            tip(
+                button(icon(
+                    repeat_icon,
+                    19.0,
+                    if repeat_active {
+                        theme::accent_light()
+                    } else {
+                        theme::TEXT_SECONDARY
+                    }
+                ))
+                .padding(8)
                 .style(theme::ghost_icon_button_style)
-                .on_press(Message::NextTrack),
-            button(icon(
-                repeat_icon,
-                14.0,
-                if repeat_active {
-                    theme::accent_light()
-                } else {
-                    theme::TEXT_SECONDARY
-                }
-            ))
-            .padding(5)
-            .style(theme::ghost_icon_button_style)
-            .on_press(Message::CycleRepeat),
+                .on_press(Message::CycleRepeat),
+                t("tip.repeat"),
+                TipPos::Top,
+            ),
         ]
-        .spacing(2)
+        .spacing(12)
         .align_y(Alignment::Center);
 
-        container(column![seek_bar, controls].spacing(4))
-            .width(Length::Fill)
-            .padding([5, 8])
-            .style(theme::floating_player_style)
-            .into()
+        container(
+            column![
+                seek_bar,
+                meta_row,
+                container(transport_row).width(Length::Fill).center_x(Length::Fill),
+            ]
+            .spacing(6),
+        )
+        .width(Length::Fill)
+        .padding([9, 12])
+        .style(theme::floating_player_style)
+        .into()
     }
 
     fn view_floating_player(&self, compact: bool) -> Element<'_, Message> {
@@ -9292,12 +9472,19 @@ impl AinsucaApp {
                     .width(58)
                     .height(58),
                 column![
-                    text("Ainsuca listo")
+                    text(t("player.ready"))
                         .size(14)
                         .color(theme::TEXT_SECONDARY),
-                    text(truncate(&self.toast, 28))
-                        .size(11)
-                        .color(theme::TEXT_MUTED),
+                    text(truncate(
+                        if self.toast.is_empty() {
+                            t("player.ready_sub")
+                        } else {
+                            &self.toast
+                        },
+                        28
+                    ))
+                    .size(11)
+                    .color(theme::TEXT_MUTED),
                 ]
                 .spacing(2),
             ]
@@ -9319,11 +9506,15 @@ impl AinsucaApp {
         };
 
         let left = row![
-            button(left_inner)
-                .padding(2)
-                .width(Length::Fill)
-                .style(theme::ghost_icon_button_style)
-                .on_press(Message::OpenNowPlaying),
+            tip(
+                button(left_inner)
+                    .padding(2)
+                    .width(Length::Fill)
+                    .style(theme::ghost_icon_button_style)
+                    .on_press(Message::OpenNowPlaying),
+                t("tip.now_playing"),
+                TipPos::Top,
+            ),
             left_rx,
         ]
         .spacing(4)
@@ -9339,47 +9530,67 @@ impl AinsucaApp {
         let repeat_active = self.queue.repeat_mode() != RepeatMode::Off;
 
         let controls = row![
-            button(icon(
-                Icon::Shuffle,
-                16.0,
-                if shuffle_active {
-                    theme::accent_light()
-                } else {
-                    theme::TEXT_SECONDARY
-                }
-            ))
-            .padding(8)
-            .style(theme::ghost_icon_button_style)
-            .on_press(Message::ToggleShuffle),
-            button(icon(Icon::Prev, 18.0, theme::TEXT_PRIMARY))
+            tip(
+                button(icon(
+                    Icon::Shuffle,
+                    16.0,
+                    if shuffle_active {
+                        theme::accent_light()
+                    } else {
+                        theme::TEXT_SECONDARY
+                    }
+                ))
                 .padding(8)
                 .style(theme::ghost_icon_button_style)
-                .on_press(Message::PrevTrack),
-            button(icon(
-                if is_playing { Icon::Pause } else { Icon::Play },
-                18.0,
-                theme::INK_ON_LIGHT
-            ))
-            .width(42)
-            .height(42)
-            .style(theme::play_circle_style)
-            .on_press(Message::TogglePlayPause),
-            button(icon(Icon::Next, 18.0, theme::TEXT_PRIMARY))
+                .on_press(Message::ToggleShuffle),
+                t("tip.shuffle"),
+                TipPos::Top,
+            ),
+            tip(
+                button(icon(Icon::Prev, 18.0, theme::TEXT_PRIMARY))
+                    .padding(8)
+                    .style(theme::ghost_icon_button_style)
+                    .on_press(Message::PrevTrack),
+                t("tip.prev"),
+                TipPos::Top,
+            ),
+            tip(
+                button(icon(
+                    if is_playing { Icon::Pause } else { Icon::Play },
+                    18.0,
+                    theme::INK_ON_LIGHT
+                ))
+                .width(42)
+                .height(42)
+                .style(theme::play_circle_style)
+                .on_press(Message::TogglePlayPause),
+                t("tip.play_pause"),
+                TipPos::Top,
+            ),
+            tip(
+                button(icon(Icon::Next, 18.0, theme::TEXT_PRIMARY))
+                    .padding(8)
+                    .style(theme::ghost_icon_button_style)
+                    .on_press(Message::NextTrack),
+                t("tip.next"),
+                TipPos::Top,
+            ),
+            tip(
+                button(icon(
+                    repeat_icon,
+                    16.0,
+                    if repeat_active {
+                        theme::accent_light()
+                    } else {
+                        theme::TEXT_SECONDARY
+                    }
+                ))
                 .padding(8)
                 .style(theme::ghost_icon_button_style)
-                .on_press(Message::NextTrack),
-            button(icon(
-                repeat_icon,
-                16.0,
-                if repeat_active {
-                    theme::accent_light()
-                } else {
-                    theme::TEXT_SECONDARY
-                }
-            ))
-            .padding(8)
-            .style(theme::ghost_icon_button_style)
-            .on_press(Message::CycleRepeat),
+                .on_press(Message::CycleRepeat),
+                t("tip.repeat"),
+                TipPos::Top,
+            ),
         ]
         .spacing(10)
         .align_y(Alignment::Center);
@@ -9390,16 +9601,20 @@ impl AinsucaApp {
         } else {
             0.0
         };
-        let mood_bar = canvas(MoodbarSeekBar {
-            mood: self.current_mood.as_ref(),
-            progress,
-            is_live: self.snap.is_live,
-            pulse_phase: self.pulse_phase,
-            playing: is_playing,
-            on_seek: Box::new(Message::SeekRatio),
-        })
-        .width(Length::Fill)
-        .height(24);
+        let mood_bar = tip(
+            canvas(MoodbarSeekBar {
+                mood: self.current_mood.as_ref(),
+                progress,
+                is_live: self.snap.is_live,
+                pulse_phase: self.pulse_phase,
+                playing: is_playing,
+                on_seek: Box::new(Message::SeekRatio),
+            })
+            .width(Length::Fill)
+            .height(24),
+            t("tip.seek"),
+            TipPos::Top,
+        );
 
         let seek_row = row![
             text(if self.snap.is_live {
@@ -9434,58 +9649,78 @@ impl AinsucaApp {
             .width(Length::FillPortion(6));
 
         let right = row![
-            button(icon(
-                Icon::Lyrics,
-                16.0,
-                if self.page == Page::NowPlaying && self.stage_mode == StageMode::Lyrics {
-                    theme::accent_light()
-                } else {
-                    theme::TEXT_SECONDARY
-                }
-            ))
-            .padding(if compact { 5 } else { 7 })
-            .style(theme::ghost_icon_button_style)
-            .on_press(Message::OpenLyrics),
-            button(icon(
-                Icon::Expand,
-                16.0,
-                if self.page == Page::NowPlaying {
-                    theme::accent_light()
-                } else {
-                    theme::TEXT_SECONDARY
-                }
-            ))
-            .padding(if compact { 5 } else { 7 })
-            .style(theme::ghost_icon_button_style)
-            .on_press(Message::OpenNowPlaying),
-            button(icon(
-                Icon::Eq,
-                16.0,
-                if self.page == Page::Eq {
-                    theme::accent_light()
-                } else {
-                    theme::TEXT_SECONDARY
-                }
-            ))
-            .padding(if compact { 5 } else { 7 })
-            .style(theme::ghost_icon_button_style)
-            .on_press(Message::Navigate(Page::Eq)),
-            button(icon(
-                if self.muted {
-                    Icon::VolumeMute
-                } else {
-                    Icon::VolumeHigh
-                },
-                17.0,
-                theme::TEXT_PRIMARY
-            ))
-            .padding(if compact { 5 } else { 7 })
-            .style(theme::ghost_icon_button_style)
-            .on_press(Message::ToggleMute),
-            slider(0.0..=1.5, self.volume, Message::VolumeChanged)
-                .step(0.02_f32)
-                .width(if compact { 60 } else { 92 })
-                .style(theme::amber_slider_style),
+            tip(
+                button(icon(
+                    Icon::Lyrics,
+                    16.0,
+                    if self.page == Page::NowPlaying && self.stage_mode == StageMode::Lyrics {
+                        theme::accent_light()
+                    } else {
+                        theme::TEXT_SECONDARY
+                    }
+                ))
+                .padding(if compact { 5 } else { 7 })
+                .style(theme::ghost_icon_button_style)
+                .on_press(Message::OpenLyrics),
+                t("tip.lyrics"),
+                TipPos::Top,
+            ),
+            tip(
+                button(icon(
+                    Icon::Expand,
+                    16.0,
+                    if self.page == Page::NowPlaying {
+                        theme::accent_light()
+                    } else {
+                        theme::TEXT_SECONDARY
+                    }
+                ))
+                .padding(if compact { 5 } else { 7 })
+                .style(theme::ghost_icon_button_style)
+                .on_press(Message::OpenNowPlaying),
+                t("tip.expand"),
+                TipPos::Top,
+            ),
+            tip(
+                button(icon(
+                    Icon::Eq,
+                    16.0,
+                    if self.page == Page::Eq {
+                        theme::accent_light()
+                    } else {
+                        theme::TEXT_SECONDARY
+                    }
+                ))
+                .padding(if compact { 5 } else { 7 })
+                .style(theme::ghost_icon_button_style)
+                .on_press(Message::Navigate(Page::Eq)),
+                t("tip.eq"),
+                TipPos::Top,
+            ),
+            tip(
+                button(icon(
+                    if self.muted {
+                        Icon::VolumeMute
+                    } else {
+                        Icon::VolumeHigh
+                    },
+                    17.0,
+                    theme::TEXT_PRIMARY
+                ))
+                .padding(if compact { 5 } else { 7 })
+                .style(theme::ghost_icon_button_style)
+                .on_press(Message::ToggleMute),
+                t("tip.mute"),
+                TipPos::Top,
+            ),
+            tip(
+                slider(0.0..=1.5, self.volume, Message::VolumeChanged)
+                    .step(0.02_f32)
+                    .width(if compact { 60 } else { 92 })
+                    .style(theme::amber_slider_style),
+                t("tip.volume"),
+                TipPos::Top,
+            ),
             text(format!("{:>3}%", (self.volume * 100.0).round() as i32))
                 .size(11)
                 .color(theme::TEXT_SECONDARY)

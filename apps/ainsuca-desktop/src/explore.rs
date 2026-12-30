@@ -23,44 +23,54 @@ impl AinsucaApp {
         let pad = if compact { 5 } else { 7 };
 
         row![
-            button(icon(
-                if is_fav { Icon::HeartFilled } else { Icon::Heart },
-                sz,
-                if is_fav {
-                    theme::ACCENT_CORAL
-                } else {
-                    theme::TEXT_SECONDARY
-                }
-            ))
-            .padding(pad)
-            .style(theme::ghost_icon_button_style)
-            .on_press(on_fav),
-            button(icon(
-                Icon::ThumbsUp,
-                sz,
-                if vote > 0 && !is_fav {
-                    theme::ACCENT_EMERALD
-                } else if vote > 0 {
-                    theme::ACCENT_EMERALD
-                } else {
-                    theme::TEXT_SECONDARY
-                }
-            ))
-            .padding(pad)
-            .style(theme::ghost_icon_button_style)
-            .on_press(on_like),
-            button(icon(
-                Icon::ThumbsDown,
-                sz,
-                if vote < 0 {
-                    theme::ACCENT_CORAL
-                } else {
-                    theme::TEXT_SECONDARY
-                }
-            ))
-            .padding(pad)
-            .style(theme::ghost_icon_button_style)
-            .on_press(on_dislike),
+            crate::widgets::tip(
+                button(icon(
+                    if is_fav { Icon::HeartFilled } else { Icon::Heart },
+                    sz,
+                    if is_fav {
+                        theme::ACCENT_CORAL
+                    } else {
+                        theme::TEXT_SECONDARY
+                    }
+                ))
+                .padding(pad)
+                .style(theme::ghost_icon_button_style)
+                .on_press(on_fav),
+                crate::i18n::t("tip.fav"),
+                iced::widget::tooltip::Position::Top,
+            ),
+            crate::widgets::tip(
+                button(icon(
+                    Icon::ThumbsUp,
+                    sz,
+                    if vote > 0 {
+                        theme::ACCENT_EMERALD
+                    } else {
+                        theme::TEXT_SECONDARY
+                    }
+                ))
+                .padding(pad)
+                .style(theme::ghost_icon_button_style)
+                .on_press(on_like),
+                crate::i18n::t("tip.like"),
+                iced::widget::tooltip::Position::Top,
+            ),
+            crate::widgets::tip(
+                button(icon(
+                    Icon::ThumbsDown,
+                    sz,
+                    if vote < 0 {
+                        theme::ACCENT_CORAL
+                    } else {
+                        theme::TEXT_SECONDARY
+                    }
+                ))
+                .padding(pad)
+                .style(theme::ghost_icon_button_style)
+                .on_press(on_dislike),
+                crate::i18n::t("tip.dislike"),
+                iced::widget::tooltip::Position::Top,
+            ),
         ]
         .spacing(if compact { 2 } else { 6 })
         .align_y(Alignment::Center)
@@ -92,54 +102,70 @@ impl AinsucaApp {
         };
 
         let toggles = row![
-            button(
-                text(if self.ui_settings.skip_on_dislike {
-                    "Saltar al marcar 👎: Sí"
-                } else {
-                    "Saltar al marcar 👎: No"
-                })
-                .size(theme::fs(11.5))
-            )
-            .padding([6, 12])
-            .style(theme::toggle_pill_style(self.ui_settings.skip_on_dislike))
-            .on_press(Message::ToggleSkipOnDislike),
-            button(
-                text(if self.ui_settings.party_mode_mix {
-                    "Modo fiesta en mixes: Sí"
-                } else {
-                    "Modo fiesta en mixes: No"
-                })
-                .size(theme::fs(11.5))
-            )
-            .padding([6, 12])
-            .style(theme::toggle_pill_style(self.ui_settings.party_mode_mix))
-            .on_press(Message::TogglePartyModeMix),
+            crate::widgets::tip(
+                button(
+                    text(if self.ui_settings.skip_on_dislike {
+                        crate::i18n::t("settings.skip_dislike_on")
+                    } else {
+                        crate::i18n::t("settings.skip_dislike_off")
+                    })
+                    .size(theme::fs(11.5))
+                )
+                .padding([6, 12])
+                .style(theme::toggle_pill_style(self.ui_settings.skip_on_dislike))
+                .on_press(Message::ToggleSkipOnDislike),
+                crate::i18n::t("tip.skip_dislike"),
+                iced::widget::tooltip::Position::Top,
+            ),
+            crate::widgets::tip(
+                button(
+                    text(if self.ui_settings.party_mode_mix {
+                        crate::i18n::t("settings.party_mix_on")
+                    } else {
+                        crate::i18n::t("settings.party_mix_off")
+                    })
+                    .size(theme::fs(11.5))
+                )
+                .padding([6, 12])
+                .style(theme::toggle_pill_style(self.ui_settings.party_mode_mix))
+                .on_press(Message::TogglePartyModeMix),
+                crate::i18n::t("tip.party_mix"),
+                iced::widget::tooltip::Position::Top,
+            ),
         ]
         .spacing(8);
 
         let export_row = row![
-            button(
-                row![
-                    icon(Icon::Export, 13.0, theme::TEXT_PRIMARY),
-                    text("Exportar perfil").size(theme::fs(11.5)),
-                ]
-                .spacing(5)
-                .align_y(Alignment::Center)
-            )
-            .padding([6, 12])
-            .style(theme::toggle_pill_style(false))
-            .on_press(Message::ExportTasteProfile),
-            button(
-                row![
-                    icon(Icon::Refresh, 13.0, theme::TEXT_PRIMARY),
-                    text("Recalcular").size(theme::fs(11.5)),
-                ]
-                .spacing(5)
-                .align_y(Alignment::Center)
-            )
-            .padding([6, 12])
-            .style(theme::toggle_pill_style(false))
-            .on_press(Message::RefreshTaste),
+            crate::widgets::tip(
+                button(
+                    row![
+                        icon(Icon::Export, 13.0, theme::TEXT_PRIMARY),
+                        text(crate::i18n::t("settings.export_taste")).size(theme::fs(11.5)),
+                    ]
+                    .spacing(5)
+                    .align_y(Alignment::Center)
+                )
+                .padding([6, 12])
+                .style(theme::toggle_pill_style(false))
+                .on_press(Message::ExportTasteProfile),
+                crate::i18n::t("tip.export_taste"),
+                iced::widget::tooltip::Position::Top,
+            ),
+            crate::widgets::tip(
+                button(
+                    row![
+                        icon(Icon::Refresh, 13.0, theme::TEXT_PRIMARY),
+                        text(crate::i18n::t("settings.recalc_taste")).size(theme::fs(11.5)),
+                    ]
+                    .spacing(5)
+                    .align_y(Alignment::Center)
+                )
+                .padding([6, 12])
+                .style(theme::toggle_pill_style(false))
+                .on_press(Message::RefreshTaste),
+                crate::i18n::t("tip.recalc_taste"),
+                iced::widget::tooltip::Position::Top,
+            ),
         ]
         .spacing(8);
 
@@ -160,7 +186,7 @@ impl AinsucaApp {
 
         container(
             column![
-                text("Tu perfil de escucha y gustos (100% local)")
+                text(crate::i18n::t("settings.taste_title"))
                     .size(theme::fs(15.0))
                     .color(theme::TEXT_PRIMARY),
                 text(format!(
@@ -239,13 +265,17 @@ impl AinsucaApp {
                         ]
                         .spacing(3)
                         .width(Length::Fill),
-                        button(text(toggle_label).size(theme::fs(11.5)))
-                            .padding([6, 12])
-                            .style(theme::toggle_pill_style(pl.enabled))
-                            .on_press(Message::TogglePlugin {
-                                id: pl.manifest.id.clone(),
-                                enabled: !pl.enabled,
-                            }),
+                        crate::widgets::tip(
+                            button(text(toggle_label).size(theme::fs(11.5)))
+                                .padding([6, 12])
+                                .style(theme::toggle_pill_style(pl.enabled))
+                                .on_press(Message::TogglePlugin {
+                                    id: pl.manifest.id.clone(),
+                                    enabled: !pl.enabled,
+                                }),
+                            crate::i18n::t("tip.plugin_toggle"),
+                            iced::widget::tooltip::Position::Left,
+                        ),
                     ]
                     .spacing(10)
                     .align_y(Alignment::Center),
@@ -259,7 +289,7 @@ impl AinsucaApp {
             column![
                 row![
                     icon(Icon::Plug, 16.0, theme::accent_light()),
-                    text("Plugins opcionales (modular)")
+                    text(crate::i18n::t("settings.plugins_title"))
                         .size(theme::fs(15.0))
                         .color(theme::TEXT_PRIMARY),
                 ]
@@ -952,29 +982,31 @@ impl AinsucaApp {
     /// Tarjeta de actualización remota (GitHub Releases con verificación SHA-256).
     pub(crate) fn view_updater_settings_card(&self) -> Element<'_, Message> {
         let mut actions = row![].spacing(8).align_y(Alignment::Center);
-        actions = actions.push(
+        actions = actions.push(crate::widgets::tip(
             button(
                 text(if self.update_checking {
-                    "Buscando…"
+                    crate::i18n::t("settings.checking_update")
                 } else {
-                    "Buscar actualización"
+                    crate::i18n::t("settings.check_update")
                 })
                 .size(theme::fs(11.5)),
             )
             .padding([6, 12])
             .style(theme::toggle_pill_style(false))
             .on_press(Message::CheckForUpdates),
-        );
+            crate::i18n::t("tip.check_update"),
+            iced::widget::tooltip::Position::Top,
+        ));
         if let Some(ref info) = self.update_info
             && info.update_available
             && info.linux_asset_url.is_some()
         {
-            actions = actions.push(
+            actions = actions.push(crate::widgets::tip(
                 button(
                     text(if self.update_installing {
-                        "Instalando…"
+                        crate::i18n::t("settings.installing_update")
                     } else {
-                        "Instalar ahora"
+                        crate::i18n::t("settings.install_update")
                     })
                     .size(theme::fs(11.5))
                     .color(theme::INK_ON_LIGHT),
@@ -982,14 +1014,16 @@ impl AinsucaApp {
                 .padding([6, 12])
                 .style(theme::hero_cta_button_style)
                 .on_press(Message::InstallUpdate),
-            );
+                crate::i18n::t("tip.install_update"),
+                iced::widget::tooltip::Position::Top,
+            ));
         }
 
         container(
             column![
                 row![
                     icon(Icon::Refresh, 15.0, theme::accent_light()),
-                    text("Actualización remota")
+                    text(crate::i18n::t("settings.updater_title"))
                         .size(theme::fs(15.0))
                         .color(theme::TEXT_PRIMARY),
                     space::horizontal().width(Length::Fill),

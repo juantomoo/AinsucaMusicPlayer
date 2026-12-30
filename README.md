@@ -1,135 +1,202 @@
-# Ainsuca
+<p align="center">
+  <img src="assets/brand/ainsuca-splash-desktop.svg" alt="Ainsuca — Music Player" width="680" />
+</p>
 
-> *Ainsuca* — «el canto del ave» en muyscubum (lengua muisca).
+<h1 align="center">Ainsuca</h1>
 
-Reproductor abierto de música local, radio en vivo y streaming **100% Rust puro**, con aplicación de escritorio nativa (**`ainsuca-desktop`**), CLI/TUI completo para humanos, scripts y **agentes de IA** (**`ainsuca`**), **PWA instalable** (**`apps/ainsuca-web/`**) y **APK Android** (**`packaging/android/`**).
+<p align="center">
+  <em>«el canto del ave» en muyscubum (lengua muisca)</em><br/>
+  Reproductor multiplataforma de música local, streaming, radio en vivo y letras sincronizadas en <strong>Rust puro</strong>.
+</p>
 
-- **Versión:** `v0.2.0-beta.2`
-- **Licencia:** MIT ([LICENSE](LICENSE)) — sin dependencias GPL obligatorias (`Symphonia` MPL-2.0, `Lofty`/`ebur128`/`rusqlite`/`zbus` MIT/Apache-2.0). `Cargo.lock` versionado.
-- **PWA en línea:** https://juantomoo.github.io/AinsucaMusicPlayer/
-- **Privacidad local estricta:** en **todos** los reproductores (Escritorio, CLI, PWA y Android APK), Ainsuca **nunca escanea todo el dispositivo** buscando audio. Solo indexa y reproduce las **carpetas explícitas** que tú agregues (puedes añadir varias o quitar cualquiera sin borrar archivos).
+<p align="center">
+  <a href="https://github.com/juantomoo/AinsucaMusicPlayer/releases/tag/v0.2.0-beta.3"><img src="https://img.shields.io/badge/version-v0.2.0--beta.3-f59e0b?style=flat-square" alt="Versión v0.2.0-beta.3" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MITNC--1.1-f7f4ef?style=flat-square&labelColor=1c1a16" alt="Licencia MITNC-1.1" /></a>
+  <img src="https://img.shields.io/badge/Rust-1.89%2B-dea584?style=flat-square&logo=rust&logoColor=white" alt="Rust 1.89+" />
+  <img src="https://img.shields.io/badge/i18n-ES%20%7C%20EN%20%7C%20PT-25c78b?style=flat-square" alt="Idiomas ES EN PT" />
+  <a href="https://github.com/juantomoo/AinsucaMusicPlayer/actions/workflows/ci.yml"><img src="https://github.com/juantomoo/AinsucaMusicPlayer/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+  <a href="https://juantomoo.github.io/AinsucaMusicPlayer/"><img src="https://img.shields.io/badge/PWA-online-26bee4?style=flat-square" alt="PWA en línea" /></a>
+</p>
+
+<p align="center">
+  <a href="https://juantomoo.github.io/AinsucaMusicPlayer/"><strong>Abrir PWA</strong></a> ·
+  <a href="https://github.com/juantomoo/AinsucaMusicPlayer/releases/latest"><strong>Descargar Linux / APK</strong></a> ·
+  <a href="docs/ARCHITECTURE.md"><strong>Arquitectura</strong></a> ·
+  <a href="docs/I18N.md"><strong>Idiomas (i18n)</strong></a> ·
+  <a href="docs/DEVTOOLS.md"><strong>DevTools / MCP</strong></a> ·
+  <a href="docs/TOOLCHAIN_SETUP.md"><strong>Compilación</strong></a>
+</p>
+
+---
+
+## Principios del proyecto
+
+- **Un solo cerebro en Rust (`core/`), clientes ligeros por plataforma:** Escritorio nativo (**`ainsuca-desktop`** — Iced 0.14), CLI/TUI/MCP (**`ainsuca`**), **PWA instalable** (**`apps/ainsuca-web/`**) y **APK Android** (**`packaging/android/`**, sin Gradle).
+- **Privacidad local estricta:** en **todos** los clientes, Ainsuca **nunca escanea todo el dispositivo** buscando audio. Solo indexa y reproduce las **carpetas explícitas** que tú agregas (puedes añadir varias o quitar cualquiera sin borrar tus archivos).
+- **Identidad visual unificada *Ainsuca Obsidian*:** negro cálido `#0A0907`, elevación tonal sin bordes duros, halos radiales regulables, botones crema `#F7F4EF`, logotipo de loro vectorial que adopta el color de acento elegido, tooltips explicativos en cada control y diseño adaptable tanto en escritorio como en móvil vertical.
+- **Internacionalización nativa (`es` / `en` / `pt`):** se adapta automáticamente al idioma del sistema o navegador (`Auto`), con selector manual en Ajustes. Consulta [docs/I18N.md](docs/I18N.md).
+
+---
+
+## Identidad visual
+
+| Icono oficial | Logotipo tipográfico | Splash móvil |
+|:---:|:---:|:---:|
+| <img src="assets/brand/ainsuca-icon.svg" alt="Icono Ainsuca" width="110" /> | <img src="assets/brand/ainsuca-wordmark.svg" alt="Logotipo Ainsuca" width="240" /> | <img src="assets/brand/ainsuca-splash-mobile.svg" alt="Splash móvil" width="90" /> |
+
+Los SVG maestros viven en [`assets/brand/`](assets/brand/) (`mark`, `icon`, `round`, `maskable`, `monochrome`, `wordmark`, `splash-desktop`, `splash-mobile`). En tiempo de ejecución, el fondo adopta `--bg`, el plumaje y `MUSIC PLAYER` adoptan `--accent`, y el pico/ojo/`AINSUCA` adoptan `--text`.
+
+---
+
+## Matriz de funciones por plataforma
+
+| Capacidad | Escritorio (`ainsuca-desktop`) | CLI / MCP (`ainsuca`) | Android APK (`org.ainsuca.player`) | PWA (`ainsuca-web`) |
+|---|:---:|:---:|:---:|:---:|
+| Carpetas locales explícitas (cero escaneo global) | ✅ SQLite + FTS5 | ✅ `folders` | ✅ SAF (`ACTION_OPEN_DOCUMENT_TREE`) | ✅ `showDirectoryPicker` / IndexedDB |
+| Audio nativo + EQ de 10 bandas | ✅ Symphonia + PipeWire | ✅ `play` / `eq` | ✅ `MediaPlayer` + `Equalizer` | ✅ `<audio>` + Media Session |
+| Reproducción en segundo plano + controles del SO | ✅ MPRIS2 / KDE Plasma | ✅ IPC | ✅ `AinsucaPlaybackService` (`MediaStyle`) | ✅ Media Session API |
+| Orden priorizado **Biblioteca → Stream → Radio** | ✅ | ✅ | ✅ | ✅ |
+| **Explorar (Deezer)** personalizado + **MusicMP3 ★** + **SoundCloud APIv2** | ✅ | ✅ | ✅ (puente nativo sin CORS) | ⚠️ CORS del navegador |
+| **Audius**, **HearThis.at**, **Archive.org**, **Radio Browser**, **SomaFM** | ✅ | ✅ | ✅ | ✅ |
+| Plugin opcional **YouTube Music (`yt-dlp`)** | ✅ Opcional | ✅ Opcional | — *(no se empaqueta)* | — |
+| Letras sincronizadas (`LRCLIB`) + editor + guardado offline | ✅ | ✅ `lyrics` | ✅ | ✅ |
+| Reacciones (`Favorito`, `Me gusta`, `No me gusta`) + `Modo fiesta` | ✅ | ✅ `taste` | ✅ | ✅ |
+| Cola de descargas en vivo + descarga de álbum/lote | ✅ | ✅ `--import` | ✅ Pool 2 hilos + SAF | ✅ Descarga directa |
+| Actualización remota verificada (GitHub Releases) | ✅ SHA-256 `.bak` | ✅ `update` | ✅ `ApkFileProvider` | ✅ SW `network-first` |
+| Ajustes ordenados (1. Carpetas → 2. Idioma/Apariencia → …) | ✅ | — | ✅ | ✅ |
+| Tooltips explicativos en todos los controles | ✅ `Tooltip` nativo | ✅ `--help` | ✅ `title` | ✅ `title` |
+| i18n automático (`es` / `en` / `pt`) | ✅ `locales/*.json` | — | ✅ `i18n.js` | ✅ `i18n.js` |
+| Barras verticales ampliadas (+35%) en pantallas estrechas | ✅ `< 700 px` | — | ✅ `≤ 720 px` (3 filas) | ✅ `≤ 720 px` (3 filas) |
+| Control autónomo DevTools / MCP | ✅ `ainsuca.sock` | ✅ `ui` + `mcp` | ⚠️ Debug builds | ✅ Chrome DevTools MCP |
 
 ---
 
 ## 1. Aplicación de escritorio (`ainsuca-desktop` — Iced 0.14)
 
-Estética editorial **Ainsuca Obsidian** (negro cálido `#0A0907`, elevación tonal sin bordes duros, halos difuminados regulables, botones crema `#F7F4EF`, íconos vectoriales SVG cacheados con `OnceLock`).
-
-- **Integración Linux / KDE Plasma (`MPRIS2` D-Bus):** expone `org.mpris.MediaPlayer2.ainsuca` (`/org/mpris/MediaPlayer2`) con `Identity = "Ainsuca"`, `DesktopEntry = "ainsuca"`, `PlaybackStatus`, `LoopStatus`, `Shuffle`, `Volume`, `Position`, señal `Seeked` y **`Metadata` con carátula (`mpris:artUrl`)**. Compatible con teclas multimedia globales, el widget de **KDE Plasma Media Player**, **Plasma Flex Hub** y `mpris-scrobbler`.
-- **Persistencia completa de sesión y cola:** al cerrar y reabrir restaura volumen, mute, ReplayGain, preamp, EQ de 10 bandas, shuffle (semilla aleatoria por sesión), repeat, **la cola completa ordenada y la última pista/posición** lista para reanudar sin reproducir de golpe.
-- **Carpetas múltiples locales (Ajustes):** agrega o quita varias carpetas de música; quitar una carpeta limpia únicamente sus referencias en SQLite (**nunca borra archivos del disco**).
-- **Escenario `En reproducción`:** fondo ambiental difuminado y oscuro del artista o álbum (Deezer/Wikimedia) con **`Portada`**, **`Visuales`** (espectro logarítmico Goertzel de 32 bandas + anillo radial + osciloscopio PCM real), **`Letras`** (`LRCLIB`: auto-scroll tipográfico preciso, `Buscar otra`, `Editar` + `Marcar` compensando `offset`, `Sync ±0.1s/±0.5s`, confirmación inline antes de `Restablecer` y guardado offline en `saved_lyrics`) y panel desplegable **`Info`** (Deezer + Wikipedia ES → EN).
-- **Radio en vivo y Streaming:**
-  - **Radio:** **Radio Browser API** (`Colombia`, `Top Mundial`, `Rock`, `Electrónica`, `Jazz`, `Salsa`, `Ambient`, `Clásica`, búsqueda) + **SomaFM** sin anuncios.
-  - **Streaming y exploración universal:** **Explorar (Deezer: personalizado según tu biblioteca local y reacciones —o charts globales si no hay música local—, búsqueda universal, artista/discografía/relacionados, álbumes y playlists públicas con botones de descarga `↓` y `Descargar álbum`/`Descargar playlist`)**, **MusicMP3 ★** (principal, con opción **`Sin filtro`** y búsqueda global que trae la discografía completa del artista separada por **Álbumes de estudio, Sencillos / EP, Compilaciones, En vivo, Remixes y Canciones** con año), **SoundCloud APIv2**, **Audius**, **HearThis.at**, **Archive.org** y plugin opcional **YouTube Music (`yt-dlp`)**. Incluye descarga individual, **descarga de álbum completo**, **`Descargar sección`** y modo **`Seleccionar`** para descargas en lote hacia Descargas o Biblioteca (`<carpeta>/<Artista>/<Álbum>/<Título>.<ext>` con extensión real, `.part` único y sin sobrescritura).
-- **Actualización remota:** verificación contra **GitHub Releases** con comparación SemVer y verificación **SHA-256** (Linux: `ainsuca update check|apply` y tarjeta en Ajustes de Desktop con reemplazo atómico `.bak`; Android: instalador in-app mediante `ApkFileProvider` propio; PWA: Service Worker `network-first` con recarga automática al detectar versión nueva).
-- **Reacciones, perfil de escucha y `Modo fiesta`:** botones **`Favorito`**, **`Me gusta`** y **`No me gusta`** (`track_uid` normalizado compartido entre local y streaming), listas **`Favoritas`** y **`No me gusta`** (omitidas en mezclas/reproducción automática, **nunca borradas automáticamente**, con confirmación en dos pasos para eliminar archivos locales y **siempre disponibles para playlists en `Modo fiesta`**). Motor local `taste.rs` con decaimiento temporal, Moodbar, exportación/importación `ainsuca-taste.json` y mezclas inteligentes en segundo plano.
-- **Plugins modulares opcionales (`~/.config/ainsuca/plugins/`):** fuentes extensibles mediante manifiestos JSON con verificación de compatibilidad por SO/binario; **`yt-dlp`** es estrictamente opcional y no se empaqueta en la APK Android.
-- **Cola, Playlists, Sugeridas y Descargas:** cuatro pestañas (`Cola`, `Playlists`, `Sugeridas`, `Descargas`). La cola de descargas gestiona hasta 2 descargas simultáneas con barra de progreso en vivo, cancelación, reintento, reproducción directa e importación atómica a la Biblioteca SQLite (o desde CLI con `ainsuca stream download ... --import`). CRUD completo de playlists con confirmación inline de borrado, indicador **`Modo fiesta`** por playlist, nombres únicos, reordenamiento, importación `.m3u`/`.m3u8`/`.pls`/`.json`, exportación atómica `.m3u8`, mezclas algorítmicas locales y panel **`Descubrir`** (`Deezer` → `MusicMP3`).
-- **Diseño adaptable (`360×600` → desktop):** por debajo de `700 px` mantiene la **navegación fija arriba** y los **controles + Moodbar fijos abajo en todas las vistas**. Personalización completa en Ajustes (6 temas, 6 acentos, superficies, esquinas, escala tipográfica `88%–125%`, oscuridad/toggle del fondo ambiental y halos).
-- **Rendimiento:** scroll continuo sin paginación, búsqueda y guardado en SQLite con *debounce*, duplicados y sugerencias en segundo plano, `CoverCache` LRU con pools local/remoto separados y `Tick` adaptativo (`66 ms` activo / `120 ms` reposo).
+- **Integración Linux / KDE Plasma (`MPRIS2` D-Bus):** expone `org.mpris.MediaPlayer2.ainsuca` con `Identity = "Ainsuca"`, `DesktopEntry = "ainsuca"`, `PlaybackStatus`, `LoopStatus`, `Shuffle`, `Volume`, `Position`, señal `Seeked` y **`Metadata` con carátula (`mpris:artUrl`)**. Compatible con teclas multimedia globales, **KDE Plasma Media Player**, **Plasma Flex Hub** y `mpris-scrobbler`.
+- **Persistencia de sesión y cola:** al reabrir restaura volumen, mute, ReplayGain, preamp, EQ de 10 bandas, shuffle, repeat, **la cola completa ordenada y la última pista/posición**.
+- **Ajustes reorganizados lógicamente:**
+  1. **Biblioteca y carpetas locales** (+ carpeta predeterminada de descargas y KPIs)
+  2. **Idioma (`Auto` / `Español` / `English` / `Português`) y personalización visual** (6 temas, 6 acentos, superficies, esquinas, oscuridad/toggle de fondo ambiental, intensidad de halos y escala de texto `88%–125%`)
+  3. **Análisis de sonoridad (EBU R128 / ReplayGain 2.0)**
+  4. **Preferencias de escucha y gustos (100% local)**
+  5. **Plugins opcionales (modular)**
+  6. **Actualización remota**
+  7. **Acerca de y licencia (`MITNC-1.1`)**
+- **Escenario `En reproducción`:** fondo ambiental difuminado del artista o álbum con **`Portada`**, **`Visuales`** (espectro logarítmico Goertzel de 32 bandas + anillo radial + osciloscopio PCM real), **`Letras`** (`LRCLIB` con auto-scroll preciso, `Buscar otra`, `Editar` + `Marcar`, `Sync ±0.1s/±0.5s` y guardado offline en `saved_lyrics`) y panel desplegable **`Info`** (Deezer + Wikipedia ES → EN).
+- **Streaming, Radio y Descargas:** Radio Browser + SomaFM, **Explorar (Deezer)** paralelo (personalizado según biblioteca local y reacciones), **MusicMP3 ★** (con `Sin filtro` y discografía completa por sección/año), SoundCloud APIv2, Audius, HearThis.at, Archive.org y plugin opcional `yt-dlp`. Cola de hasta 2 descargas simultáneas con progreso en vivo, cancelación, reintento e importación atómica a SQLite.
+- **Móvil / pantalla estrecha (`< 700 px`):** barra de navegación superior y reproductor inferior **~35% más grandes y espaciados** (3 filas en el reproductor para que el título nunca se trunque, `Play` de `46×46 px`, `Moodbar` de `20 px`).
 
 ### Instalación local en Fedora / Linux
 
 ```bash
+cargo build --release --workspace --locked
 ./packaging/linux/install-local.sh
 ```
 
-Instala `ainsuca` y `ainsuca-desktop` en `~/.local/bin/`, el ícono SVG y el lanzador `~/.local/share/applications/ainsuca.desktop`.
+Instala `ainsuca` y `ainsuca-desktop` en `~/.local/bin/`, el ícono SVG + PNGs `hicolor` (`64`→`512`) y el lanzador `~/.local/share/applications/ainsuca.desktop`.
 
 ---
 
-## 2. CLI completo para humanos, scripts y agentes de IA (`ainsuca`)
+## 2. CLI y servidor MCP (`ainsuca`)
 
-Usa el socket Unix IPC `$XDG_RUNTIME_DIR/ainsuca.sock` (modo `0600`) para controlar `ainsuca-desktop` en vivo y la misma base de datos SQLite para operaciones locales.
+Usa el socket Unix IPC `$XDG_RUNTIME_DIR/ainsuca.sock` (modo `0600`) para controlar `ainsuca-desktop` en vivo y la misma base SQLite para operaciones locales.
 
-**Flags globales:** `--db <RUTA>`, `--socket <RUTA>`, `--json` (salida JSON estructurada en todos los comandos).
+**Flags globales:** `--db <RUTA>`, `--socket <RUTA>`, `--json` (salida estructurada en todos los subcomandos).
 
 | Área | Subcomandos |
 |---|---|
-| **Control en vivo (IPC)** | `status`, `toggle`, `resume`, `pause`, `stop`, `next`, `prev`, `seek (+10\|-5\|30)`, `volume <0..1.5>`, `mute [on\|off\|toggle]`, `shuffle [on\|off\|toggle]`, `repeat <off\|all\|one>`, `eq <preset\|csv>`, `preamp <dB>`, `rg [on\|off\|toggle]`, `open <vista>`, `raise`, `quit`, `notify <msg>`, `ipc <cmd> [json]` |
-| **Carpetas explícitas** | `folders list`, `folders add <dir>`, `folders remove <dir>`, `folders scan` |
-| **Biblioteca local** | `scan <dir> [--prune]`, `stats`, `search <q>`, `albums`, `tracks`, `artists`, `duplicates`, `replaygain`, `mood <target>`, `loudness <file>`, `play <files...>`, `play-track <id\|ruta\|q>`, `play-album <album>`, `play-artist <artist>`, `tui` |
+| **Control en vivo (IPC)** | `status`, `toggle`, `resume`, `pause`, `stop`, `next`, `prev`, `seek`, `volume`, `mute`, `shuffle`, `repeat`, `eq`, `preamp`, `rg`, `open`, `raise`, `quit`, `notify`, `ipc` |
+| **Carpetas explícitas** | `folders list\|add\|remove\|scan` |
+| **Biblioteca local** | `scan`, `stats`, `search`, `albums`, `tracks`, `artists`, `duplicates`, `replaygain`, `mood`, `loudness`, `play`, `play-track`, `play-album`, `play-artist`, `tui` |
 | **Cola remota** | `queue list\|add\|next\|jump\|remove\|move\|clear` |
 | **Playlists** | `playlist list\|show\|create\|rename\|delete\|add\|remove\|move\|play\|import\|export\|suggest` |
 | **Radio y Streaming** | `radio list\|play`, `stream search\|album\|play\|download` |
 | **Reacciones y gustos** | `like`, `dislike`, `fav`, `unreact`, `taste summary\|mixes\|export\|import` |
-| **Catálogo, resolución y plugins** | `catalog charts\|search\|artist\|album\|playlist`, `resolve <artista> <título>`, `enrich`, `update check\|apply`, `plugins list\|enable\|disable\|install\|remove`, `yt search\|stream\|playlist` *(requiere plugin opcional `yt-dlp`)* |
-| **Letras y metadatos** | `lyrics get\|search\|saved\|set\|delete\|live`, `info <artist> [album]`, `discover [seeds...]` |
-| **DevTools / Agentes IA** | `ui snapshot\|screenshot\|resize\|theme\|action\|logs`, `mcp` *(servidor MCP stdio JSON-RPC 2.0)* — ver [docs/DEVTOOLS.md](docs/DEVTOOLS.md) |
-
-Ejemplos para automatización o agentes:
+| **Catálogo, actualización y plugins** | `catalog charts\|search\|artist\|album\|playlist`, `resolve`, `enrich`, `update check\|apply`, `plugins list\|enable\|disable\|install\|remove`, `yt search\|stream\|playlist` |
+| **Letras y metadatos** | `lyrics get\|search\|saved\|set\|delete\|live`, `info`, `discover` |
+| **DevTools / Agentes IA** | `ui snapshot\|screenshot\|resize\|theme\|action\|logs`, `mcp` — ver [docs/DEVTOOLS.md](docs/DEVTOOLS.md) |
 
 ```bash
 ainsuca --json status
 ainsuca --json folders add ~/Música
-ainsuca --json folders scan
-ainsuca --json stream search "Daft Punk" --source musicmp3 --limit 5
-ainsuca --json open lyrics
+ainsuca --json ui theme --lang en --accent emerald
+ainsuca --json stream search "Depeche Mode" --source musicmp3 --limit 5
 ```
 
 ---
 
 ## 3. PWA (`apps/ainsuca-web/`) y Android APK (`packaging/android/`)
 
-- **PWA (GitHub Pages):** https://juantomoo.github.io/AinsucaMusicPlayer/
-  - Estética unificada **Ainsuca Obsidian** (mismos tokens de `theme.rs`: lienzo transparente sobre halos, 6 temas, 6 acentos, superficies, radios y barra flotante con `Shuffle`, `Prev`, `Play/Pause`, `Next`, `Repeat` y progreso tipo `MoodbarSeekBar` siempre visibles tanto en desktop como en móvil).
-  - Orden priorizado **Biblioteca → Stream → Radio** (tanto en PWA/APK como en el dock/barra móvil de `ainsuca-desktop`, cuya barra móvil también incluye `Shuffle` y `Repeat`).
-  - **Carpetas locales explícitas** (`showDirectoryPicker` + persistencia en **IndexedDB** o `webkitdirectory`), **cola persistente**, **reacciones (`Favorito`, `Me gusta`, `No me gusta`) + `Modo fiesta` + export/import `ainsuca-taste.json`** en `localStorage`, Radio Browser, SomaFM, Audius, HearThis.at, Archive.org, letras sincronizadas `LRCLIB`, visualizador y **Media Session API**. Sin interceptación `createMediaElementSource` sobre `<audio>` para evitar silencio por CORS en emisoras y streams.
-  - *Nota CORS:* `Explorar (Deezer)`, `MusicMP3` y `SoundCloud` APIv2 requieren cabeceras/orígenes bloqueados por navegadores; corren de forma nativa en **`ainsuca-desktop`**, **`ainsuca` CLI** y la **APK Android**.
-- **Android APK (`org.ainsuca.player`, sin Gradle):**
-  - No solicita `READ_MEDIA_AUDIO` ni `READ_EXTERNAL_STORAGE` y **no escanea todo el teléfono**.
-  - Incluye **Explorar (Deezer)** (listas, búsqueda universal, artista/discografía/relacionados, álbumes y playlists públicas), **MusicMP3 ★** (principal: 11 categorías, búsqueda canciones → álbumes, detalle de álbum y streaming con cabeceras `Referer`/`User-Agent` nativas) y **SoundCloud** (APIv2 `progressive`/`hls`), además de Audius, HearThis.at, Archive.org, Radio Browser y SomaFM. El plugin `yt-dlp` **no se incluye** en la APK para mantenerla ligera.
-  - Listas **`Favoritas`** y **`No me gusta`** en `Cola`, **`Modo fiesta`** y borrado local SAF (`deleteDocumentUri`) solo bajo confirmación explícita en dos pasos.
-  - Usa **Storage Access Framework (`ACTION_OPEN_DOCUMENT_TREE`)** con permisos persistentes y escaneo asíncrono cacheado (`tracks_cache.json`) para abrir al instante sin bloquear la UI.
-  - Motor de **audio nativo Android** (`MediaPlayer` + `AudioFocusRequest` + `MediaSession` + `Equalizer` de hardware/NXP) reproduciendo `content://` y streams HTTPS directamente (cero silencio por CORS en WebView), con fallback proxy `HTTP 206` y soporte para intents `open_tab`, `open_stream_source` y `ACTION_VIEW`.
-  - Compilar APK firmado:
+- **PWA en línea:** https://juantomoo.github.io/AinsucaMusicPlayer/
+  - Service Worker `network-first` (`ainsuca-pwa-v14`) con recarga automática al detectar versión nueva.
+  - Idioma automático del navegador/dispositivo (`i18n.js`: `es`, `en`, `pt`) y selector manual en Ajustes.
+  - Ajustes ordenados empezando por **1. Biblioteca y carpetas locales**, luego **2. Idioma y personalización visual**, gustos, plugins, actualización remota y licencia `MITNC-1.1`.
+  - En vertical (`≤ 720 px`), barra superior ampliada y reproductor inferior de 3 filas con controles ~35% más grandes (`Play 46×46 px`, `Moodbar 20 px`, iconos `21 px`).
+- **Android APK (`org.ainsuca.player`, `versionCode=5`, sin Gradle):**
+  - Cero permisos `READ_MEDIA_AUDIO` / `READ_EXTERNAL_STORAGE` — solo **Storage Access Framework (`ACTION_OPEN_DOCUMENT_TREE`)**.
+  - Motor de audio nativo (`MediaPlayer` + `AudioFocusRequest` + `MediaSession` + `Equalizer`) + servicio **`AinsucaPlaybackService`** (`mediaPlayback`, notificación `MediaStyle` con carátula y controles en pantalla de bloqueo).
+  - Fuentes nativas sin CORS (**Explorar Deezer**, **MusicMP3 ★** y **SoundCloud APIv2**) + Audius, HearThis.at, Archive.org, Radio Browser y SomaFM.
+  - Firmada con keystore de producción propio (`CN=Ainsuca Music Player`, RSA 4096).
+  - Compilar e instalar:
     ```bash
     python3 scripts/build-android-apk.py
-    adb install -r dist/Ainsuca-android-v0.2.0-beta.2.apk
+    adb install -r dist/Ainsuca-android-v0.2.0-beta.3.apk
     ```
 
 ---
 
-## 4. Estructura y GitHub Actions (CI / Release / Pages)
+## 4. Estructura del repositorio y documentación
 
 ```text
 ainsuca/
-├── .github/workflows/
-│   ├── ci.yml             # Tests + build release + validación JS/Python en cada push/PR
-│   ├── release.yml        # Al crear tag v*, publica Linux x86_64 y APK Android firmados (.sha256)
-│   └── pages.yml          # Publica apps/ainsuca-web/ en GitHub Pages
+├── .github/workflows/     # ci.yml · release.yml · pages.yml (Node 24)
+├── assets/brand/          # SVGs maestros oficiales + splash screens + PNGs
 ├── core/
-│   ├── ainsuca-library/   # Escáner incremental multi-carpeta, Lofty 0.26, Moodbar, duplicados, SQLite + FTS5
+│   ├── ainsuca-library/   # Escáner multi-carpeta, Lofty 0.26, Moodbar, duplicados, SQLite+FTS5, taste.rs
 │   ├── ainsuca-audio/     # Symphonia 0.6, FfmpegStreamReader, Goertzel 32b, EQ 10b, EBU R128, PipeWire
-│   ├── ainsuca-queue/     # Cola con shuffle aleatorio/determinista, repeat, historial y undo/redo
-│   └── ainsuca-online/    # ureq (NativeTls): Radio Browser, SomaFM, MusicMP3, Audius, HearThis, Archive, LRCLIB, Deezer/Wikipedia
+│   ├── ainsuca-queue/     # Cola, shuffle, repeat, historial y undo/redo
+│   └── ainsuca-online/    # Radio Browser, SomaFM, MusicMP3, Deezer, SoundCloud, Audius, HearThis, Archive, LRCLIB, updater
 ├── apps/
-│   ├── ainsuca-desktop/   # App nativa Iced 0.14 + MPRIS2 D-Bus + socket IPC
-│   ├── ainsuca-cli/       # CLI completo con --json + TUI Ratatui
-│   └── ainsuca-web/       # PWA Obsidian instalable
+│   ├── ainsuca-desktop/   # App nativa Iced 0.14 + MPRIS2 + IPC + devtools.rs + i18n.rs + locales/*.json
+│   ├── ainsuca-cli/       # CLI --json + TUI Ratatui + devtools_cli.rs + servidor MCP
+│   └── ainsuca-web/       # PWA Obsidian (app.js, i18n.js, taste.js, styles.css, sw.js)
 ├── packaging/
-│   ├── linux/             # SVG, .desktop e install-local.sh
-│   └── android/           # Wrapper WebView con SAF (ACTION_OPEN_DOCUMENT_TREE)
+│   ├── linux/             # ainsuca.svg, hicolor PNGs, .desktop e install-local.sh
+│   └── android/           # Wrapper WebView + SAF + AinsucaPlaybackService + ApkFileProvider (sin Gradle)
 ├── scripts/
 │   └── build-android-apk.py
 └── docs/
-    ├── ARCHITECTURE.md
-    ├── DEVTOOLS.md
-    └── TOOLCHAIN_SETUP.md
+    ├── ARCHITECTURE.md    # Diseño técnico completo por crate y cliente
+    ├── DEVTOOLS.md        # CLI `ainsuca ui`, servidor MCP `ainsuca mcp` y debugging web/Android
+    ├── I18N.md            # Idiomas (es/en/pt), detección automática y guía para añadir nuevos idiomas
+    └── TOOLCHAIN_SETUP.md # Compilación en Fedora Linux, APK sin Gradle, firma y PWA
 ```
 
-## Compilación y pruebas
+## Compilación, pruebas y release
 
 ```bash
 cargo test --workspace --locked
 cargo test -p ainsuca-online --test live_smoke -- --ignored --nocapture
 cargo build --release --workspace --locked
+node --check apps/ainsuca-web/i18n.js && node --check apps/ainsuca-web/app.js && node --check apps/ainsuca-web/sw.js && node --check apps/ainsuca-web/taste.js
+python3 -m py_compile scripts/build-android-apk.py
 ```
 
-Publicar una nueva versión en GitHub Releases:
+Publicar una nueva versión en GitHub Releases (Linux x86_64 `.tar.gz` + APK Android firmado + `.sha256`):
 
 ```bash
-git tag v0.2.0-beta.2
-git push origin v0.2.0-beta.2
+git tag v0.2.0-beta.3
+git push origin v0.2.0-beta.3
 ```
+
+---
+
+## Licencia — MIT + No Capture (`MITNC-1.1`)
+
+Este proyecto se distribuye bajo la licencia **[MIT + No Capture License (MITNC-1.1)](LICENSE)** (`SPDX-License-Identifier: LicenseRef-MITNC-1.1`).
+
+- Es una licencia de **código disponible (*source-available*, no OSI open-source)** basada en MIT.
+- Para cualquier **parte no excluida** (personas, comunidades, proyectos independientes y empresas normales), permite **usar, copiar, modificar, distribuir y comercializar** libremente el software conservando el aviso de copyright y el texto completo de la licencia.
+- Excluye expresamente (Sección 2) a entidades de IA que entrenen modelos con obras públicas aplicando **restricciones asimétricas a la investigación legítima** (*Asymmetric Research Restriction*) o **acceso VIP asimétrico** (*Asymmetric VIP Gating*), incluyendo cláusula de subsanación de 30 días y puerto seguro para usuarios independientes (Sección 2(d)).
+- Las dependencias del núcleo Rust (`Symphonia` MPL-2.0, `Lofty`/`ebur128`/`rusqlite`/`zbus` MIT/Apache-2.0) conservan sus propias licencias sin requerir GPL obligatoria.

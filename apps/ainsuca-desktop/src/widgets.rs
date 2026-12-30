@@ -6,9 +6,31 @@ use ainsuca_library::Moodbar;
 use iced::mouse;
 use iced::widget::canvas::{self, Frame, Geometry, Path, Program, Stroke};
 use iced::widget::svg::{self, Svg};
-use iced::{Color, ContentFit, Length, Point, Rectangle, Renderer, Size, Theme, Vector};
+use iced::widget::{container, text, tooltip};
+use iced::{Color, ContentFit, Element, Length, Point, Rectangle, Renderer, Size, Theme, Vector};
 
 use crate::theme;
+
+/// Envuelve cualquier control con un tooltip oscuro Obsidian legible y discreto.
+pub fn tip<'a, Message: 'a>(
+    content: impl Into<Element<'a, Message>>,
+    label: impl Into<String>,
+    position: tooltip::Position,
+) -> Element<'a, Message> {
+    let bubble = container(
+        text(label.into())
+            .size(theme::fs(11.0))
+            .color(theme::TEXT_PRIMARY),
+    )
+    .padding([5, 9])
+    .style(theme::tooltip_box_style);
+
+    tooltip::Tooltip::new(content, bubble, position)
+        .gap(6.0)
+        .snap_within_viewport(true)
+        .delay(std::time::Duration::from_millis(260))
+        .into()
+}
 
 const BRAND_ICON_SVG: &str = include_str!("../../../assets/brand/ainsuca-icon.svg");
 const BRAND_MARK_SVG: &str = include_str!("../../../assets/brand/ainsuca-mark.svg");

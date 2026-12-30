@@ -20,8 +20,10 @@ pub enum UiCmd {
     },
     /// Redimensiona la ventana de `ainsuca-desktop` (útil para probar layouts móvil/escritorio).
     Resize { width: f32, height: f32 },
-    /// Cambia tema, acento, estilo de superficie, esquinas, escala tipográfica o halos en vivo.
+    /// Cambia idioma, tema, acento, estilo de superficie, esquinas, escala tipográfica o halos en vivo.
     Theme {
+        #[arg(long)]
+        lang: Option<String>,
         #[arg(long)]
         theme: Option<String>,
         #[arg(long)]
@@ -76,6 +78,7 @@ pub fn handle_ui(socket: &Path, sub: UiCmd, as_json: bool) -> Result<()> {
             )?;
         }
         UiCmd::Theme {
+            lang,
             theme,
             accent,
             card_style,
@@ -86,6 +89,7 @@ pub fn handle_ui(socket: &Path, sub: UiCmd, as_json: bool) -> Result<()> {
             halo_intensity,
         } => {
             let mut obj = serde_json::Map::new();
+            if let Some(v) = lang { obj.insert("lang".into(), json!(v)); }
             if let Some(v) = theme { obj.insert("theme".into(), json!(v)); }
             if let Some(v) = accent { obj.insert("accent".into(), json!(v)); }
             if let Some(v) = card_style { obj.insert("card_style".into(), json!(v)); }

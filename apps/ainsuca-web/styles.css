@@ -269,11 +269,13 @@ html, body {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
+  overflow-x: hidden;
   padding: 6px 4px 20px;
 }
 .view.active { display: block; }
 .view::-webkit-scrollbar { width: 5px; }
 .view::-webkit-scrollbar-thumb { background: rgba(242, 236, 226, 0.18); border-radius: 4px; }
+.view::-webkit-scrollbar-corner { background: transparent; }
 
 .view-header {
   display: flex;
@@ -868,61 +870,61 @@ input[type="range"]::-webkit-slider-thumb {
   text-overflow: ellipsis;
 }
 
-/* Móvil vertical: fiel a view_mobile_nav + view_mobile_player con Shuffle & Repeat SIEMPRE visibles */
+/* Móvil vertical: barras ~35% más grandes y cómodas (3 filas en el reproductor inferior) */
 @media (max-width: 720px) {
   .app-shell {
     grid-template-columns: 1fr;
     grid-template-rows: auto 1fr;
-    gap: 6px;
-    padding: 6px 6px 0;
-    height: calc(100dvh - 102px);
+    gap: 8px;
+    padding: 8px 8px 0;
+    height: calc(100dvh - 146px);
   }
   .nav-dock {
     flex-direction: row;
-    padding: 5px 6px;
-    gap: 4px;
-    border-radius: calc(18px * var(--rad-scale));
+    padding: 8px 10px;
+    gap: 8px;
+    border-radius: calc(22px * var(--rad-scale));
     overflow-x: auto;
     scrollbar-width: none;
   }
   .nav-dock::-webkit-scrollbar { display: none; }
-  .brand .brand-logo { width: 28px; height: 28px; }
-  .nav-items { flex-direction: row; flex: 0 0 auto; width: auto; gap: 2px; }
-  .nav-btn { min-width: 54px; padding: 6px 8px; gap: 2px; font-size: 9.5px; }
-  .nav-btn svg { width: 16px; height: 16px; }
-  .topbar { padding: 4px 6px; }
+  .brand .brand-logo { width: 38px; height: 38px; }
+  .nav-items { flex-direction: row; flex: 0 0 auto; width: auto; gap: 6px; }
+  .nav-btn { min-width: 72px; padding: 9px 11px; gap: 4px; font-size: 12.5px; }
+  .nav-btn svg { width: 22px; height: 22px; }
+  .topbar { padding: 6px 6px; }
   .search-box { max-width: none; }
-  .view { padding: 4px 8px 18px; }
-  .view-header h1 { font-size: 19px; }
+  .view { padding: 6px 8px 22px; }
+  .view-header h1 { font-size: 20px; }
   .grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
   .radio-grid { grid-template-columns: minmax(0, 1fr); gap: 8px; }
   .album-hero { flex-direction: row; padding: 12px; gap: 12px; }
   .album-hero .cover { width: 84px; height: 84px; }
 
   .player-bar {
-    left: 6px;
-    right: 6px;
-    bottom: 6px;
-    height: 90px;
-    padding: 6px 10px 8px;
-    grid-template-columns: minmax(0, 1fr) auto;
-    grid-template-rows: auto 1fr;
-    gap: 5px 8px;
+    left: 8px;
+    right: 8px;
+    bottom: 8px;
+    height: 132px;
+    padding: 9px 12px 11px;
+    grid-template-columns: 1fr;
+    grid-template-rows: auto auto auto;
+    gap: 6px;
   }
   .player-center { display: contents; }
-  .seek-row { grid-column: 1 / -1; grid-row: 1; gap: 6px; font-size: 10px; }
-  .seek-row > span { min-width: 28px; }
-  .moodbar-wrap { height: 14px; }
-  .player-meta { grid-column: 1; grid-row: 2; gap: 8px; padding: 0; }
-  .cover-mini { width: 40px; height: 40px; border-radius: calc(9px * var(--rad-scale)); font-size: 14px; }
-  .meta-text strong { font-size: 12.5px; }
-  .meta-text span { font-size: 10.5px; }
+  .seek-row { grid-column: 1; grid-row: 1; gap: 8px; font-size: 11px; }
+  .seek-row > span { min-width: 32px; }
+  .moodbar-wrap { height: 20px; }
+  .player-meta { grid-column: 1; grid-row: 2; gap: 10px; padding: 0; width: 100%; }
+  .cover-mini { width: 42px; height: 42px; border-radius: calc(10px * var(--rad-scale)); font-size: 15px; }
+  .meta-text strong { font-size: 13.5px; }
+  .meta-text span { font-size: 11.5px; }
   .mini-badge { display: none; }
-  .transport { grid-column: 2; grid-row: 2; gap: 1px; }
-  .transport .icon-btn { padding: 6px; }
-  .transport .icon-btn svg { width: 15px; height: 15px; }
-  .play-btn { width: 36px; height: 36px; margin: 0 2px; }
-  .play-btn svg { width: 16px; height: 16px; }
+  .transport { grid-column: 1; grid-row: 3; justify-content: center; gap: 14px; }
+  .transport .icon-btn { padding: 8px; }
+  .transport .icon-btn svg { width: 21px; height: 21px; }
+  .play-btn { width: 46px; height: 46px; margin: 0 4px; }
+  .play-btn svg { width: 22px; height: 22px; }
   .player-right { display: none; }
-  .toast { bottom: 102px; }
+  .toast { bottom: 148px; }
 }

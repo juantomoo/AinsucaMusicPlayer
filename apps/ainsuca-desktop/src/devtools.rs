@@ -128,6 +128,8 @@ impl AinsucaApp {
                 "modal_open": modal_open,
             },
             "appearance": {
+                "lang": self.ui_settings.language.key(),
+                "lang_effective": crate::i18n::current_effective().code(),
                 "theme": self.ui_settings.theme_preset.key(),
                 "accent": self.ui_settings.accent_preset.key(),
                 "card_style": self.ui_settings.card_style.key(),
@@ -271,6 +273,9 @@ impl AinsucaApp {
             }
             "set_theme" => {
                 let mut tasks = Vec::new();
+                if let Some(l) = args.get("lang").and_then(Value::as_str) {
+                    tasks.push(self.update(Message::SetLanguage(crate::i18n::LangPref::from_key(l))));
+                }
                 if let Some(t) = args.get("theme").and_then(Value::as_str) {
                     tasks.push(self.update(Message::SetThemePreset(ThemePreset::from_key(t))));
                 }

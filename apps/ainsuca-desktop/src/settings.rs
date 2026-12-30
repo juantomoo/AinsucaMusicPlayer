@@ -3,6 +3,8 @@ use std::path::PathBuf;
 
 use ainsuca_library::LibraryDb;
 
+use crate::i18n::LangPref;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ThemePreset {
     ObsidianAmber,
@@ -191,6 +193,7 @@ impl CornerRadius {
 
 #[derive(Debug, Clone)]
 pub struct UiSettings {
+    pub language: LangPref,
     pub theme_preset: ThemePreset,
     pub accent_preset: AccentPreset,
     pub card_style: CardStyle,
@@ -255,6 +258,7 @@ impl Default for UiSettings {
             vec![def_dir.clone()]
         };
         Self {
+            language: LangPref::Auto,
             theme_preset: ThemePreset::ObsidianAmber,
             accent_preset: AccentPreset::Amber,
             card_style: CardStyle::Tonal,
@@ -288,6 +292,9 @@ impl UiSettings {
     pub fn load_from_db(db: &LibraryDb) -> Self {
         let map: HashMap<String, String> = db.get_all_settings().unwrap_or_default();
         let mut s = Self::default();
+        if let Some(v) = map.get("ui.lang") {
+            s.language = LangPref::from_key(v);
+        }
         if let Some(v) = map.get("ui.theme") {
             s.theme_preset = ThemePreset::from_key(v);
         }
@@ -341,6 +348,7 @@ impl UiSettings {
         let primary_dir = self.music_dirs.first().cloned().unwrap_or_default();
         let dirs_json = serde_json::to_string(&self.music_dirs).unwrap_or_else(|_| "[]".into());
         let pairs: Vec<(&str, String)> = vec![
+            ("ui.lang", self.language.key().to_string()),
             ("ui.theme", self.theme_preset.key().to_string()),
             ("ui.accent", self.accent_preset.key().to_string()),
             ("ui.card_style", self.card_style.key().to_string()),

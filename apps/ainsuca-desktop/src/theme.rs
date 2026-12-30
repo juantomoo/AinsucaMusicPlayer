@@ -187,6 +187,24 @@ pub fn splash_overlay_style(_theme: &Theme) -> container::Style {
     }
 }
 
+pub fn tooltip_box_style(_theme: &Theme) -> container::Style {
+    let st = current();
+    container::Style {
+        background: Some(Background::Color(Color { a: 0.96, ..st.bg_drawer })),
+        border: Border {
+            color: Color { a: 0.22, ..st.accent },
+            width: 0.9,
+            radius: rad(8.0, &st).into(),
+        },
+        shadow: Shadow {
+            color: Color::from_rgba(0.0, 0.0, 0.0, 0.65),
+            offset: Vector::new(0.0, 4.0),
+            blur_radius: 14.0,
+        },
+        ..Default::default()
+    }
+}
+
 pub fn accent_light() -> Color {
     current().accent_light
 }

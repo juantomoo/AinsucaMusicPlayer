@@ -748,50 +748,74 @@ impl AinsucaApp {
         .into()
     }
 
-    /// Sección completa de personalización de la interfaz dentro de Ajustes.
+    /// Sección completa de idioma y personalización visual dentro de Ajustes.
     pub(crate) fn view_appearance_settings(&self, is_mobile: bool) -> Element<'_, Message> {
+        use crate::i18n::{LangPref, t};
+        use crate::widgets::tip;
+        use iced::widget::tooltip::Position as TipPos;
+
+        let mut lang_row = row![].spacing(6);
+        for lp in LangPref::ALL {
+            lang_row = lang_row.push(tip(
+                button(text(lp.label()).size(theme::fs(11.5)))
+                    .padding([6, 12])
+                    .style(theme::filter_pill_style(self.ui_settings.language == lp))
+                    .on_press(Message::SetLanguage(lp)),
+                t("tip.lang"),
+                TipPos::Top,
+            ));
+        }
+
         let mut theme_row = row![].spacing(6);
         for p in ThemePreset::ALL {
-            theme_row = theme_row.push(
+            theme_row = theme_row.push(tip(
                 button(text(p.label()).size(theme::fs(11.5)))
                     .padding([6, 12])
                     .style(theme::filter_pill_style(self.ui_settings.theme_preset == p))
                     .on_press(Message::SetThemePreset(p)),
-            );
+                t("tip.theme"),
+                TipPos::Top,
+            ));
         }
 
         let mut accent_row = row![].spacing(6);
         for a in AccentPreset::ALL {
-            accent_row = accent_row.push(
+            accent_row = accent_row.push(tip(
                 button(text(a.label()).size(theme::fs(11.5)))
                     .padding([6, 12])
                     .style(theme::toggle_pill_style(self.ui_settings.accent_preset == a))
                     .on_press(Message::SetAccentPreset(a)),
-            );
+                t("tip.accent"),
+                TipPos::Top,
+            ));
         }
 
         let mut card_row = row![].spacing(6);
         for c in CardStyle::ALL {
-            card_row = card_row.push(
+            card_row = card_row.push(tip(
                 button(text(c.label()).size(theme::fs(11.5)))
                     .padding([6, 12])
                     .style(theme::toggle_pill_style(self.ui_settings.card_style == c))
                     .on_press(Message::SetCardStyle(c)),
-            );
+                t("tip.card_style"),
+                TipPos::Top,
+            ));
         }
 
         let mut radius_row = row![].spacing(6);
         for r in CornerRadius::ALL {
-            radius_row = radius_row.push(
+            radius_row = radius_row.push(tip(
                 button(text(r.label()).size(theme::fs(11.5)))
                     .padding([6, 12])
                     .style(theme::toggle_pill_style(self.ui_settings.corner_radius == r))
                     .on_press(Message::SetCornerRadius(r)),
-            );
+                t("tip.corner_radius"),
+                TipPos::Top,
+            ));
         }
 
         let surface_col = column![
-            text("Estilo de superficies")
+            text(t("settings.card_style"))
                 .size(theme::fs(11.5))
                 .color(theme::TEXT_SECONDARY),
             scrollable(card_row).direction(scrollable::Direction::Horizontal(
@@ -801,7 +825,7 @@ impl AinsucaApp {
         .spacing(6);
 
         let radius_col = column![
-            text("Esquinas")
+            text(t("settings.corner_radius"))
                 .size(theme::fs(11.5))
                 .color(theme::TEXT_SECONDARY),
             scrollable(radius_row).direction(scrollable::Direction::Horizontal(
@@ -818,29 +842,38 @@ impl AinsucaApp {
                 .into()
         };
 
-        let bg_toggle = button(text(if self.ui_settings.backdrop_enabled {
-            "Fondo: Sí"
-        } else {
-            "Fondo: No"
-        })
-        .size(theme::fs(11.5)))
-        .padding([6, 12])
-        .style(theme::toggle_pill_style(self.ui_settings.backdrop_enabled))
-        .on_press(Message::ToggleBackdropEnabled);
+        let bg_toggle = tip(
+            button(text(if self.ui_settings.backdrop_enabled {
+                t("settings.bg_on")
+            } else {
+                t("settings.bg_off")
+            })
+            .size(theme::fs(11.5)))
+            .padding([6, 12])
+            .style(theme::toggle_pill_style(self.ui_settings.backdrop_enabled))
+            .on_press(Message::ToggleBackdropEnabled),
+            t("tip.bg_toggle"),
+            TipPos::Top,
+        );
 
         let darkness_lbl = text(format!(
-            "Oscuridad del fondo ambiental: {}%",
+            "{}: {}%",
+            t("settings.backdrop_darkness"),
             (self.ui_settings.backdrop_darkness * 100.0).round() as i32
         ))
         .size(theme::fs(12.0))
         .color(theme::TEXT_SECONDARY);
-        let darkness_slider = slider(
-            0.35_f32..=0.96_f32,
-            self.ui_settings.backdrop_darkness,
-            Message::SetBackdropDarkness,
-        )
-        .step(0.02_f32)
-        .style(theme::amber_slider_style);
+        let darkness_slider = tip(
+            slider(
+                0.35_f32..=0.96_f32,
+                self.ui_settings.backdrop_darkness,
+                Message::SetBackdropDarkness,
+            )
+            .step(0.02_f32)
+            .style(theme::amber_slider_style),
+            t("tip.backdrop_darkness"),
+            TipPos::Top,
+        );
         let darkness_ctrl: Element<'_, Message> = if is_mobile {
             column![
                 row![darkness_lbl.width(Length::Fill), bg_toggle]
@@ -858,18 +891,23 @@ impl AinsucaApp {
         };
 
         let halo_lbl = text(format!(
-            "Intensidad de halos Obsidian: {}%",
+            "{}: {}%",
+            t("settings.halo_intensity"),
             (self.ui_settings.halo_intensity * 100.0).round() as i32
         ))
         .size(theme::fs(12.0))
         .color(theme::TEXT_SECONDARY);
-        let halo_slider = slider(
-            0.0_f32..=1.0_f32,
-            self.ui_settings.halo_intensity,
-            Message::SetHaloIntensity,
-        )
-        .step(0.05_f32)
-        .style(theme::amber_slider_style);
+        let halo_slider = tip(
+            slider(
+                0.0_f32..=1.0_f32,
+                self.ui_settings.halo_intensity,
+                Message::SetHaloIntensity,
+            )
+            .step(0.05_f32)
+            .style(theme::amber_slider_style),
+            t("tip.halo_intensity"),
+            TipPos::Top,
+        );
         let halo_ctrl: Element<'_, Message> = if is_mobile {
             column![halo_lbl, halo_slider].spacing(6).into()
         } else {
@@ -880,18 +918,23 @@ impl AinsucaApp {
         };
 
         let font_lbl = text(format!(
-            "Escala de texto: {}%",
+            "{}: {}%",
+            t("settings.font_scale"),
             (self.ui_settings.font_scale * 100.0).round() as i32
         ))
         .size(theme::fs(12.0))
         .color(theme::TEXT_SECONDARY);
-        let font_slider = slider(
-            0.88_f32..=1.25_f32,
-            self.ui_settings.font_scale,
-            Message::SetFontScale,
-        )
-        .step(0.02_f32)
-        .style(theme::amber_slider_style);
+        let font_slider = tip(
+            slider(
+                0.88_f32..=1.25_f32,
+                self.ui_settings.font_scale,
+                Message::SetFontScale,
+            )
+            .step(0.02_f32)
+            .style(theme::amber_slider_style),
+            t("tip.font_scale"),
+            TipPos::Top,
+        );
         let font_ctrl: Element<'_, Message> = if is_mobile {
             column![font_lbl, font_slider].spacing(6).into()
         } else {
@@ -904,21 +947,29 @@ impl AinsucaApp {
         container(
             column![
                 row![
-                    text("Apariencia y personalización")
+                    text(t("settings.appearance_title"))
                         .size(theme::fs(15.0))
                         .color(theme::TEXT_PRIMARY)
                         .width(Length::Fill),
-                    button(text("Restablecer").size(theme::fs(11.5)))
-                        .padding([6, 12])
-                        .style(theme::ghost_icon_button_style)
-                        .on_press(Message::ResetAppearance),
+                    tip(
+                        button(text(t("settings.reset")).size(theme::fs(11.5)))
+                            .padding([6, 12])
+                            .style(theme::ghost_icon_button_style)
+                            .on_press(Message::ResetAppearance),
+                        t("tip.reset_appearance"),
+                        TipPos::Left,
+                    ),
                 ]
                 .align_y(Alignment::Center),
-                text("Tema base").size(theme::fs(11.5)).color(theme::TEXT_SECONDARY),
+                text(t("settings.language")).size(theme::fs(11.5)).color(theme::TEXT_SECONDARY),
+                scrollable(lang_row).direction(scrollable::Direction::Horizontal(
+                    scrollable::Scrollbar::hidden(),
+                )),
+                text(t("settings.theme_base")).size(theme::fs(11.5)).color(theme::TEXT_SECONDARY),
                 scrollable(theme_row).direction(scrollable::Direction::Horizontal(
                     scrollable::Scrollbar::hidden(),
                 )),
-                text("Color de acento").size(theme::fs(11.5)).color(theme::TEXT_SECONDARY),
+                text(t("settings.accent_color")).size(theme::fs(11.5)).color(theme::TEXT_SECONDARY),
                 scrollable(accent_row).direction(scrollable::Direction::Horizontal(
                     scrollable::Scrollbar::hidden(),
                 )),
@@ -926,15 +977,6 @@ impl AinsucaApp {
                 darkness_ctrl,
                 halo_ctrl,
                 font_ctrl,
-                text("Carpeta predeterminada para descargas de Streaming")
-                    .size(theme::fs(12.0))
-                    .color(theme::TEXT_SECONDARY),
-                text_input("/ruta/descargas", &self.ui_settings.downloads_dir)
-                    .on_input(Message::DownloadsPathChanged)
-                    .padding([8, 12])
-                    .size(theme::fs(12.5))
-                    .width(Length::Fill)
-                    .style(theme::search_input_style),
             ]
             .spacing(10),
         )
