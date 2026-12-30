@@ -16,7 +16,10 @@ pub use deezer::{
     UniversalCatalog, fetch_deezer_album_tracks, fetch_deezer_artist_detail, fetch_deezer_charts,
     fetch_deezer_playlist, parse_deezer_playlist_id, search_deezer_universal,
 };
-pub use http::{OnlineError, Result, download_bytes, download_file_with_headers, is_http_url};
+pub use http::{
+    OnlineError, Result, download_bytes, download_file_with_headers, download_file_with_progress,
+    is_http_url,
+};
 pub use lyrics::{
     LyricCue, LyricsResult, fetch_lrclib_candidates, fetch_lrclib_lyrics,
     fetch_lrclib_lyrics_with_duration, format_lrc, lyrics_from_raw_text, parse_lrc,

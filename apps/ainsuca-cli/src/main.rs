@@ -939,7 +939,7 @@ fn main() -> Result<()> {
         Commands::Queue { sub } => handle_queue(&socket, sub, as_json)?,
         Commands::Playlist { sub } => handle_playlist(&db_path, &socket, sub, as_json)?,
         Commands::Radio { sub } => handle_radio(&socket, sub, as_json)?,
-        Commands::Stream { sub } => handle_stream(&socket, sub, as_json)?,
+        Commands::Stream { sub } => handle_stream(&db_path, &socket, sub, as_json)?,
         Commands::Lyrics { sub } => handle_lyrics(&db_path, &socket, sub, as_json)?,
         Commands::Info { artist, album } => handle_info(&artist, &album, as_json)?,
         Commands::Discover { seeds } => handle_discover(&seeds, as_json)?,

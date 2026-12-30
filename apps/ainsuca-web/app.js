@@ -109,7 +109,225 @@ const state = {
   exploreArtist: null,
   exploreAlbum: null,
   explorePlaylist: null,
+  downloads: [],
+  dlSeq: 1,
 };
+
+const _dlAborts = new Map();
+function fmtBytes(n) {
+  if (!n || n <= 0) return "0 B";
+  if (n >= 1048576) return `${(n / 1048576).toFixed(1)} MiB`;
+  if (n >= 1024) return `${Math.round(n / 1024)} KiB`;
+  return `${n} B`;
+}
+const hasNativeDownloads = () =>
+  hasAndroidBridge() && typeof window.AinsucaAndroid.startDownload === "function";
+
+window.onAinsucaLocalTrackAdded = (track) => {
+  if (!track || !track.url) return;
+  if (!state.localTracks.some((t) => t.url === track.url)) {
+    state.localTracks.push(track);
+    if (state.page === "local") renderLocal();
+  }
+};
+
+window.onAinsucaDownloadProgress = (ev) => {
+  const entry = state.downloads.find((d) => d.id === ev?.reqId);
+  if (!entry) return;
+  if (ev.status === "import_failed") {
+    entry.importing = false;
+    entry.indexError = ev.error || "No se pudo importar";
+    toast(`Error importando «${entry.title}»: ${entry.indexError}`);
+  } else {
+    entry.status = ev.status || entry.status;
+    if (typeof ev.bytesDone === "number" && ev.bytesDone >= 0) entry.bytesDone = ev.bytesDone;
+    if (typeof ev.bytesTotal === "number" && ev.bytesTotal > 0) entry.bytesTotal = ev.bytesTotal;
+    if (ev.localUrl) entry.localUrl = ev.localUrl;
+    if (ev.docUri) entry.docUri = ev.docUri;
+    if (ev.folderName) entry.folderName = ev.folderName;
+    if (ev.imported) {
+      entry.imported = true;
+      entry.importing = false;
+      entry.indexError = null;
+    }
+    if (ev.error) entry.error = ev.error;
+    if (ev.status === "completed") {
+      if (ev.imported) toast(`Descargada e importada a Biblioteca: ${entry.title}`);
+      else toast(`Descargada (${fmtBytes(entry.bytesDone)}): ${entry.title}`);
+    } else if (ev.status === "failed") {
+      toast(`Error descargando «${entry.title}»: ${entry.error || "fallo de red"}`);
+    } else if (ev.status === "cancelled") {
+      toast(`Descarga cancelada: ${entry.title}`);
+    }
+  }
+  if (state.page === "queue") renderQueue();
+  if (state.page === "streaming") {
+    const b = document.getElementById("btn-open-dlq");
+    if (b) b.textContent = dlQueueLabel();
+  }
+};
+
+function dlQueueLabel() {
+  const act = state.downloads.filter((d) => d.status === "downloading" || d.status === "queued").length;
+  return act > 0 ? `Descargas (${act} activas)` : `Descargas (${state.downloads.length})`;
+}
+
+async function runBrowserDownload(entry) {
+  const ctrl = new AbortController();
+  _dlAborts.set(entry.id, ctrl);
+  entry.status = "downloading";
+  if (state.page === "queue") renderQueue();
+  try {
+    const resp = await fetch(entry.url, { signal: ctrl.signal });
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    const ct = (resp.headers.get("content-type") || "").toLowerCase();
+    if (ct.includes("text/html") || ct.includes("application/json")) {
+      throw new Error(`Respuesta no-audio (${ct})`);
+    }
+    const tot = Number(resp.headers.get("content-length") || 0);
+    entry.bytesTotal = tot > 0 ? tot : -1;
+    const reader = resp.body?.getReader();
+    const chunks = [];
+    let done = 0;
+    let lastUi = 0;
+    if (reader) {
+      while (true) {
+        const { done: fin, value } = await reader.read();
+        if (fin) break;
+        chunks.push(value);
+        done += value.byteLength;
+        entry.bytesDone = done;
+        if (done - lastUi >= 128 * 1024) {
+          lastUi = done;
+          if (state.page === "queue") renderQueue();
+        }
+      }
+    } else {
+      const buf = await resp.arrayBuffer();
+      chunks.push(new Uint8Array(buf));
+      done = buf.byteLength;
+      entry.bytesDone = done;
+    }
+    const ext = ct.includes("flac") ? "flac" : ct.includes("ogg") ? "ogg" : ct.includes("mp4") ? "m4a" : "mp3";
+    const blob = new Blob(chunks, { type: ct || "audio/mpeg" });
+    const objUrl = URL.createObjectURL(blob);
+    entry.localUrl = objUrl;
+    entry.status = "completed";
+    const a = document.createElement("a");
+    a.href = objUrl;
+    a.download = `${entry.artist || "Artista"} - ${entry.title || "Cancion"}.${ext}`.replace(/[\\/:*?"<>|]/g, " ");
+    a.click();
+    toast(`Descargada (${fmtBytes(done)}): ${entry.title}`);
+  } catch (e) {
+    if (ctrl.signal.aborted) {
+      entry.status = "cancelled";
+      toast(`Descarga cancelada: ${entry.title}`);
+    } else {
+      entry.status = "failed";
+      entry.error = e.message || "Error de descarga";
+      toast(`Error descargando «${entry.title}»: ${entry.error}`);
+    }
+  } finally {
+    _dlAborts.delete(entry.id);
+    if (state.page === "queue") renderQueue();
+  }
+}
+
+function enqueueDownload(item, organizeInLibrary = true) {
+  if (!item || !item.url || item.isLive || item.isLocal) {
+    toast("Esta canción no tiene enlace directo de descarga.");
+    return;
+  }
+  const existing = state.downloads.find(
+    (d) => d.url === item.url && (d.status === "queued" || d.status === "downloading")
+  );
+  if (existing) {
+    toast("Esta canción ya está en la cola de descargas.");
+    return;
+  }
+  const id = state.dlSeq++;
+  const entry = {
+    id,
+    title: item.title || "Canción",
+    artist: item.artist || "Artista",
+    album: item.album || "Singles",
+    source: item.source || "Stream",
+    art: item.art || "",
+    url: item.url,
+    referer: item.referer || "",
+    userAgent: item.userAgent || "",
+    organizeInLibrary,
+    status: "queued",
+    bytesDone: 0,
+    bytesTotal: -1,
+    imported: false,
+    importing: false,
+    localUrl: "",
+    docUri: "",
+    folderName: organizeInLibrary ? "Biblioteca" : "Descargas",
+    error: "",
+    indexError: "",
+  };
+  state.downloads.unshift(entry);
+  toast(`Añadida a cola de descargas: «${entry.title}»`);
+  if (hasNativeDownloads()) {
+    entry.status = "downloading";
+    window.AinsucaAndroid.startDownload(
+      id,
+      entry.url,
+      entry.title,
+      entry.artist,
+      entry.album,
+      entry.source,
+      entry.referer,
+      entry.userAgent,
+      organizeInLibrary
+    );
+  } else {
+    runBrowserDownload(entry);
+  }
+  if (state.page === "queue") renderQueue();
+  else if (state.page === "streaming") {
+    const b = document.getElementById("btn-open-dlq");
+    if (b) b.textContent = dlQueueLabel();
+  }
+}
+
+function cancelDownloadById(id) {
+  const entry = state.downloads.find((d) => d.id === id);
+  if (!entry) return;
+  if (hasNativeDownloads()) window.AinsucaAndroid.cancelDownload(id);
+  else _dlAborts.get(id)?.abort();
+  if (entry.status === "queued") entry.status = "cancelled";
+  if (state.page === "queue") renderQueue();
+}
+
+function retryDownloadById(id) {
+  const entry = state.downloads.find((d) => d.id === id);
+  if (!entry) return;
+  entry.status = "queued";
+  entry.bytesDone = 0;
+  entry.bytesTotal = -1;
+  entry.error = "";
+  entry.indexError = "";
+  if (hasNativeDownloads()) {
+    entry.status = "downloading";
+    window.AinsucaAndroid.startDownload(
+      entry.id,
+      entry.url,
+      entry.title,
+      entry.artist,
+      entry.album,
+      entry.source,
+      entry.referer,
+      entry.userAgent,
+      entry.organizeInLibrary
+    );
+  } else {
+    runBrowserDownload(entry);
+  }
+  if (state.page === "queue") renderQueue();
+}
 
 const AUDIO_EXT_RE = /\.(mp3|flac|ogg|opus|m4a|aac|wav|alac|aiff)$/i;
 
@@ -949,10 +1167,16 @@ function streamHeaderHtml() {
         `<button class="pill-btn tonal ${state.musicMp3Cat === k ? "accent" : ""}" data-m3cat="${k}">${l}</button>`
       ).join("")}</div>`
     : "";
+  const dlShortcut = state.downloads.length
+    ? `<button class="pill-btn tonal" id="btn-open-dlq">${dlQueueLabel()}</button>`
+    : "";
   return `
     <div class="view-header">
       <div><h1>Streaming</h1><div class="subtitle">${subtitle}</div></div>
-      <button class="pill-btn tonal" id="btn-reload-stream">Recargar</button>
+      <div style="display:flex;gap:6px;flex-wrap:wrap">
+        ${dlShortcut}
+        <button class="pill-btn tonal" id="btn-reload-stream">Recargar</button>
+      </div>
     </div>
     <div class="pills">${srcs.map(([k, l, star]) =>
       `<button class="pill-btn ${star ? "star" : ""} ${state.streamSource === k ? "active" : ""}" data-ssrc="${k}">${l}</button>`
@@ -978,6 +1202,7 @@ function bindStreamFilters() {
       loadStreaming();
     })
   );
+  document.getElementById("btn-open-dlq")?.addEventListener("click", () => navigate("queue"));
   document.getElementById("btn-reload-stream")?.addEventListener("click", () => {
     if (state.streamSource === "explore") loadExplore(state.exploreQuery || "");
     else loadStreaming();
@@ -1235,12 +1460,19 @@ function renderStreaming() {
           <span class="idx">${i + 1}</span>
           <div class="grow"><div class="card-title">${esc(t.title)}</div><div class="card-sub">${esc(t.artist)}</div></div>
           <span class="dur">${t.duration > 0 ? fmtTime(t.duration) : "MP3"}</span>
+          <button class="rx-mini-btn" data-adl="${i}" title="Descargar y organizar en Biblioteca">↓</button>
         </div>`).join("") : `<div class="empty">No se encontraron canciones en este álbum.</div>`}
     `;
     document.getElementById("btn-back-stream").addEventListener("click", () => {
       state.remoteAlbum = null;
       renderStreaming();
     });
+    el.querySelectorAll("[data-adl]").forEach((b) =>
+      b.addEventListener("click", (e) => {
+        e.stopPropagation();
+        enqueueDownload(tracks[Number(b.dataset.adl)], true);
+      })
+    );
     el.querySelectorAll("[data-aidx]").forEach((r) =>
       r.addEventListener("click", () => setQueueAndPlay(tracks, Number(r.dataset.aidx)))
     );
@@ -1250,14 +1482,23 @@ function renderStreaming() {
     streamHeaderHtml() +
     (state.streamItems.length
       ? `<div class="grid">${state.streamItems.map((it, i) => `
-          <button class="card vertical ${state.now?.url === it.url ? "playing" : ""}" data-sidx="${i}">
+          <div class="card vertical ${state.now?.url === it.url ? "playing" : ""}" data-sidx="${i}" style="cursor:pointer">
             ${coverHtml(it.art, it.title)}
             <div class="card-title">${esc(it.title)}</div>
             <div class="card-sub">${esc(it.artist)}${it.source ? " · " + esc(it.source) : ""}</div>
-            <span class="badge ${it.kind === "album" ? "" : "track"}">${it.kind === "album" ? "ÁLBUM" : "CANCIÓN"}</span>
-          </button>`).join("")}</div>`
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-top:4px">
+              <span class="badge ${it.kind === "album" ? "" : "track"}">${it.kind === "album" ? "ÁLBUM" : "CANCIÓN"}</span>
+              ${it.kind === "track" && it.url ? `<button class="rx-mini-btn" data-sdl="${i}" title="Descargar">↓</button>` : ""}
+            </div>
+          </div>`).join("")}</div>`
       : `<div class="empty">No se encontraron resultados. Prueba otra búsqueda o categoría.</div>`);
   bindStreamFilters();
+  el.querySelectorAll("[data-sdl]").forEach((b) =>
+    b.addEventListener("click", (e) => {
+      e.stopPropagation();
+      enqueueDownload(state.streamItems[Number(b.dataset.sdl)], true);
+    })
+  );
   el.querySelectorAll("[data-sidx]").forEach((b) =>
     b.addEventListener("click", () => {
       const it = state.streamItems[Number(b.dataset.sidx)];
@@ -1549,6 +1790,11 @@ function renderNow() {
         <svg viewBox="0 0 24 24"><path d="M10 15v4a3 3 0 0 0 3 3l4-9V2H5.72a2 2 0 0 0-2 1.7l-1.38 9a2 2 0 0 0 2 2.3H10z"/><path d="M17 2h2.67A2.31 2.31 0 0 1 22 4v7a2.31 2.31 0 0 1-2.33 2H17"/></svg>
         <span>No me gusta</span>
       </button>
+      ${(!state.now.isLive && !state.now.isLocal && state.now.url) ? `
+      <button class="rx-btn" id="btn-now-dl" title="Descargar y organizar en Biblioteca">
+        <svg viewBox="0 0 24 24"><path d="M12 3v12"/><path d="M7 10l5 5 5-5"/><path d="M5 20h14"/></svg>
+        <span>Descargar</span>
+      </button>` : ""}
     </div>`;
   el.innerHTML = `
     <div class="now-stage">
@@ -1564,6 +1810,7 @@ function renderNow() {
   document.getElementById("btn-rx-fav")?.addEventListener("click", () => toggleNowReaction("fav"));
   document.getElementById("btn-rx-like")?.addEventListener("click", () => toggleNowReaction("like"));
   document.getElementById("btn-rx-dislike")?.addEventListener("click", () => toggleNowReaction("dislike"));
+  document.getElementById("btn-now-dl")?.addEventListener("click", () => enqueueDownload(state.now, true));
   el.querySelectorAll("[data-ltime]").forEach((b) =>
     b.addEventListener("click", () => {
       if (!state.now?.isLive) {
@@ -1632,7 +1879,7 @@ function renderQueue() {
   const disHtml = summary.disliked.length ? summary.disliked.slice(0, 40).map((r) => {
     const localMatch = findLocalMatch(r.artist, r.title);
     const isConfirming = state.confirmDeleteDislikedUid === r.track_uid;
-    const delBtn = (localMatch && canSafDelete && String(localMatch.url || "").includes("local.ainsuca"))
+    const delBtn = (localMatch && canSafDelete && String(localMatch.url || "").includes("ainsuca-local.invalid"))
       ? (isConfirming
         ? `<button class="rx-mini-btn danger-confirm" data-rxdel-confirm="${esc(r.track_uid)}">¿Confirmar borrado?</button>`
         : `<button class="rx-mini-btn danger" data-rxdel="${esc(r.track_uid)}">Eliminar archivo</button>`)
@@ -1651,6 +1898,50 @@ function renderQueue() {
       </div>`;
   }).join("") : `<div class="subtitle">No tienes canciones en «No me gusta». Se omiten en automático pero siguen disponibles para «Modo fiesta».</div>`;
 
+  const dlActiveN = state.downloads.filter((d) => d.status === "queued" || d.status === "downloading").length;
+  const dlHasFinished = state.downloads.some((d) => ["completed", "failed", "cancelled"].includes(d.status));
+  const dlHtml = state.downloads.length ? state.downloads.map((d) => {
+    const pct = d.status === "completed"
+      ? 100
+      : (d.bytesTotal > 0 ? Math.min(100, Math.max(2, (d.bytesDone / d.bytesTotal) * 100)) : (d.status === "downloading" ? Math.min(95, (d.bytesDone / (64 * 1024)) % 95) : 0));
+    let stText = "En cola";
+    let stCls = "";
+    if (d.status === "downloading") {
+      stCls = "act";
+      stText = d.bytesTotal > 0
+        ? `Descargando · ${fmtBytes(d.bytesDone)} / ${fmtBytes(d.bytesTotal)} (${Math.round(pct)}%)`
+        : `Descargando · ${fmtBytes(d.bytesDone)}`;
+    } else if (d.status === "completed") {
+      if (d.importing) { stCls = "act"; stText = "Importando a Biblioteca…"; }
+      else if (d.imported) { stCls = "ok"; stText = `Completada · ${fmtBytes(d.bytesDone)} · En Biblioteca (${d.folderName})`; }
+      else if (d.indexError) { stCls = "err"; stText = `Descargada (${fmtBytes(d.bytesDone)}) · ${d.indexError}`; }
+      else { stCls = "ok"; stText = `Completada · ${fmtBytes(d.bytesDone)} · Guardada en ${d.folderName}`; }
+    } else if (d.status === "failed") {
+      stCls = "err";
+      stText = `Error: ${d.error || "fallo de red"}`;
+    } else if (d.status === "cancelled") {
+      stText = "Cancelada";
+    }
+    const btns = (d.status === "queued" || d.status === "downloading")
+      ? `<button class="rx-mini-btn" data-dlcancel="${d.id}">Cancelar</button>`
+      : d.status === "completed"
+        ? `
+          <button class="rx-mini-btn" data-dlplay="${d.id}">▶ Reproducir</button>
+          ${(!d.imported && d.docUri && hasAndroidBridge() && typeof window.AinsucaAndroid.importDownloadToSaf === "function") ? `<button class="rx-mini-btn" data-dlimp="${d.id}">Importar a Biblioteca</button>` : ""}
+          <button class="rx-mini-btn" data-dlrm="${d.id}">Quitar</button>`
+        : `
+          <button class="rx-mini-btn" data-dlretry="${d.id}">Reintentar</button>
+          <button class="rx-mini-btn" data-dlrm="${d.id}">Quitar</button>`;
+    return `
+      <div class="dl-card">
+        <div class="card-title">${esc(d.title)}</div>
+        <div class="card-sub">${esc(d.artist)} · ${esc(d.source)} · ${esc(d.folderName)}</div>
+        ${(d.status === "downloading" || d.status === "completed") ? `<div class="dl-progress"><div class="dl-bar" style="width:${pct.toFixed(1)}%"></div></div>` : ""}
+        <div class="dl-status ${stCls}">${esc(stText)}</div>
+        <div class="rx-item-actions">${btns}</div>
+      </div>`;
+  }).join("") : `<div class="subtitle">Sin descargas activas. Pulsa ↓ en cualquier canción de Streaming o «Descargar» en Sonar.</div>`;
+
   el.innerHTML = `
     <div class="view-header">
       <h1>Cola (${state.queue.length})</h1>
@@ -1658,6 +1949,13 @@ function renderQueue() {
         <button class="pill-btn tonal ${state.partyMode ? "accent" : ""}" id="btn-party-mode">${state.partyMode ? "Modo fiesta: Sí" : "Modo fiesta"}</button>
         <button class="pill-btn" id="btn-clear-q">Vaciar</button>
       </div>
+    </div>
+    <div class="rx-section">
+      <header>
+        <h2>↓ Cola de descargas (${state.downloads.length}${dlActiveN ? ` · ${dlActiveN} activas` : ""})</h2>
+        ${dlHasFinished ? `<button class="rx-mini-btn" id="btn-dl-clear">Limpiar finalizadas</button>` : ""}
+      </header>
+      ${dlHtml}
     </div>
     <div class="rx-section">
       <header>
@@ -1681,6 +1979,42 @@ function renderQueue() {
         </div>
       </div>`).join("") : `<div class="empty">La cola está vacía.</div>`}
   `;
+  document.getElementById("btn-dl-clear")?.addEventListener("click", () => {
+    state.downloads = state.downloads.filter((d) => d.status === "queued" || d.status === "downloading");
+    renderQueue();
+  });
+  el.querySelectorAll("[data-dlcancel]").forEach((b) =>
+    b.addEventListener("click", () => cancelDownloadById(Number(b.dataset.dlcancel)))
+  );
+  el.querySelectorAll("[data-dlretry]").forEach((b) =>
+    b.addEventListener("click", () => retryDownloadById(Number(b.dataset.dlretry)))
+  );
+  el.querySelectorAll("[data-dlrm]").forEach((b) =>
+    b.addEventListener("click", () => {
+      state.downloads = state.downloads.filter((d) => d.id !== Number(b.dataset.dlrm));
+      renderQueue();
+    })
+  );
+  el.querySelectorAll("[data-dlplay]").forEach((b) =>
+    b.addEventListener("click", () => {
+      const d = state.downloads.find((x) => x.id === Number(b.dataset.dlplay));
+      if (d?.localUrl) {
+        setQueueAndPlay([{ title: d.title, artist: d.artist, album: d.album, art: d.art, url: d.localUrl, isLocal: true, isLive: false }], 0);
+      } else {
+        toast("El archivo descargado no está disponible para reproducir.");
+      }
+    })
+  );
+  el.querySelectorAll("[data-dlimp]").forEach((b) =>
+    b.addEventListener("click", () => {
+      const d = state.downloads.find((x) => x.id === Number(b.dataset.dlimp));
+      if (!d || !d.docUri) return;
+      d.importing = true;
+      d.indexError = "";
+      renderQueue();
+      window.AinsucaAndroid.importDownloadToSaf(d.id, d.docUri, d.title, d.artist, d.album);
+    })
+  );
   document.getElementById("btn-party-mode").addEventListener("click", () => {
     state.partyMode = !state.partyMode;
     localStorage.setItem("ainsuca.partyMode", state.partyMode ? "1" : "0");

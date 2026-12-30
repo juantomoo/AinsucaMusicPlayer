@@ -310,6 +310,9 @@ pub enum StreamCmd {
         referer: Option<String>,
         #[arg(long)]
         user_agent: Option<String>,
+        /// Escanea e importa automáticamente la carpeta destino a la biblioteca SQLite.
+        #[arg(long)]
+        import: bool,
     },
 }
 
@@ -607,7 +610,7 @@ fn parse_stream_source(s: &str) -> StreamingSource {
     }
 }
 
-pub fn handle_stream(socket: &Path, sub: StreamCmd, as_json: bool) -> Result<()> {
+pub fn handle_stream(db_path: &Path, socket: &Path, sub: StreamCmd, as_json: bool) -> Result<()> {
     match sub {
         StreamCmd::Search {
             query,
@@ -706,6 +709,7 @@ pub fn handle_stream(socket: &Path, sub: StreamCmd, as_json: bool) -> Result<()>
             name,
             referer,
             user_agent,
+            import,
         } => {
             let (path, bytes) = download_file_with_headers(
                 &url,
@@ -715,8 +719,21 @@ pub fn handle_stream(socket: &Path, sub: StreamCmd, as_json: bool) -> Result<()>
                 user_agent.as_deref(),
                 180 * 1024 * 1024,
             )?;
+            let mut imported = false;
+            if import {
+                let mut db = LibraryDb::open(db_path)?;
+                if let Some(parent) = path.parent() {
+                    ainsuca_library::scan_directory(&mut db, parent, false)?;
+                    imported = true;
+                }
+            }
             if as_json {
-                println!("{}", json!({ "path": path.to_string_lossy(), "bytes": bytes }));
+                println!(
+                    "{}",
+                    json!({ "path": path.to_string_lossy(), "bytes": bytes, "imported": imported })
+                );
+            } else if imported {
+                println!("Descargado e importado a biblioteca ({bytes} bytes): {}", path.display());
             } else {
                 println!("Descargado ({bytes} bytes): {}", path.display());
             }

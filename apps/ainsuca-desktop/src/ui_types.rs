@@ -3,6 +3,7 @@ pub enum QueueTab {
     Queue,
     Playlists,
     Suggested,
+    Downloads,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

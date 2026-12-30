@@ -1,8 +1,8 @@
 use std::fs;
-use std::io::{self, Read};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use thiserror::Error;
@@ -268,17 +268,23 @@ fn unique_dest_path(dir: &Path, stem: &str, ext: &str) -> PathBuf {
     dir.join(format!("{stem}-{id}.{ext}"))
 }
 
-/// Descarga un archivo de audio a `dest_dir/<file_stem>.<ext>` usando un `.part` único
-/// y renombrado atómico sin sobrescribir archivos existentes.
-/// Respeta `Referer`/`User-Agent`, rechaza respuestas HTML/JSON/XML y detecta extensión real.
-pub fn download_file_with_headers(
+/// Descarga un archivo de audio reportando progreso (`bytes_descargados`, `content_length_opcional`)
+/// y respetando una bandera de cancelación (`cancel`) en cada bloque leído.
+/// Usa un `.part` único y renombrado atómico sin sobrescribir archivos existentes.
+#[allow(clippy::too_many_arguments)]
+pub fn download_file_with_progress(
     url: &str,
     dest_dir: &Path,
     file_stem: &str,
     referer: Option<&str>,
     user_agent: Option<&str>,
     max_bytes: u64,
+    cancel: &AtomicBool,
+    mut on_progress: impl FnMut(u64, Option<u64>),
 ) -> Result<(PathBuf, u64)> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(OnlineError::Http("descarga cancelada".into()));
+    }
     if !is_http_url(url) {
         return Err(OnlineError::Http("URL inválida o esquema no permitido".into()));
     }
@@ -292,6 +298,13 @@ pub fn download_file_with_headers(
         req = req.header("User-Agent", &ua);
     }
     let resp = req.call().map_err(|e| OnlineError::Http(e.to_string()))?;
+
+    let total_bytes = resp
+        .headers()
+        .get("content-length")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&n| n > 0 && n <= max_bytes);
 
     let ct = resp
         .headers()
@@ -316,25 +329,52 @@ pub fn download_file_with_headers(
     let part_path = dest_dir.join(format!(".ainsuca-{}-{seq}.{ext}.part", std::process::id()));
 
     let mut file = fs::File::create(&part_path).map_err(|e| OnlineError::Http(e.to_string()))?;
-    let mut limited = resp.into_body().into_reader().take(max_bytes + 1);
-    let written = match io::copy(&mut limited, &mut file) {
-        Ok(n) => n,
-        Err(e) => {
+    let mut reader = resp.into_body().into_reader().take(max_bytes + 1);
+    let mut buf = [0u8; 32 * 1024];
+    let mut written: u64 = 0;
+    let mut last_reported: u64 = 0;
+    on_progress(0, total_bytes);
+
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            drop(file);
+            let _ = fs::remove_file(&part_path);
+            return Err(OnlineError::Http("descarga cancelada".into()));
+        }
+        let n = match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) => {
+                drop(file);
+                let _ = fs::remove_file(&part_path);
+                return Err(OnlineError::Http(e.to_string()));
+            }
+        };
+        if let Err(e) = file.write_all(&buf[..n]) {
+            drop(file);
             let _ = fs::remove_file(&part_path);
             return Err(OnlineError::Http(e.to_string()));
         }
-    };
+        written += n as u64;
+        if written > max_bytes {
+            drop(file);
+            let _ = fs::remove_file(&part_path);
+            return Err(OnlineError::Http(
+                "el archivo excede el tamaño máximo permitido".into(),
+            ));
+        }
+        if written - last_reported >= 64 * 1024 {
+            last_reported = written;
+            on_progress(written, total_bytes);
+        }
+    }
     drop(file);
+    on_progress(written, total_bytes);
+
     if written < 1024 {
         let _ = fs::remove_file(&part_path);
         return Err(OnlineError::Http(
             "el archivo descargado es demasiado pequeño o inválido".into(),
-        ));
-    }
-    if written > max_bytes {
-        let _ = fs::remove_file(&part_path);
-        return Err(OnlineError::Http(
-            "el archivo excede el tamaño máximo permitido".into(),
         ));
     }
 
@@ -344,6 +384,30 @@ pub fn download_file_with_headers(
         OnlineError::Http(e.to_string())
     })?;
     Ok((dest_path, written))
+}
+
+/// Descarga un archivo de audio a `dest_dir/<file_stem>.<ext>` usando un `.part` único
+/// y renombrado atómico sin sobrescribir archivos existentes.
+/// Respeta `Referer`/`User-Agent`, rechaza respuestas HTML/JSON/XML y detecta extensión real.
+pub fn download_file_with_headers(
+    url: &str,
+    dest_dir: &Path,
+    file_stem: &str,
+    referer: Option<&str>,
+    user_agent: Option<&str>,
+    max_bytes: u64,
+) -> Result<(PathBuf, u64)> {
+    let never_cancel = AtomicBool::new(false);
+    download_file_with_progress(
+        url,
+        dest_dir,
+        file_stem,
+        referer,
+        user_agent,
+        max_bytes,
+        &never_cancel,
+        |_, _| {},
+    )
 }
 
 /// Codificación RFC-3986 mínima para query params.
@@ -416,5 +480,23 @@ mod tests {
             decode_html_entities("Don&#39;t &amp; won&#x27;t &#8212; ok"),
             "Don't & won't — ok"
         );
+    }
+
+    #[test]
+    fn download_respects_pre_cancelled_flag() {
+        let cancel = AtomicBool::new(true);
+        let dir = std::env::temp_dir().join("ainsuca-cancel-test");
+        let res = download_file_with_progress(
+            "https://example.com/a.mp3",
+            &dir,
+            "a",
+            None,
+            None,
+            1024 * 1024,
+            &cancel,
+            |_, _| {},
+        );
+        assert!(res.is_err());
+        assert!(res.unwrap_err().to_string().contains("cancelada"));
     }
 }

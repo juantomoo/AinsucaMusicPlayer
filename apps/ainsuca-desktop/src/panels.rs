@@ -38,6 +38,26 @@ impl AinsucaApp {
             .padding([7, 14])
             .style(theme::filter_pill_style(self.queue_tab == QueueTab::Suggested))
             .on_press(Message::SetQueueTab(QueueTab::Suggested)),
+            button(
+                row![
+                    icon(
+                        Icon::Download,
+                        13.0,
+                        if self.queue_tab == QueueTab::Downloads {
+                            theme::INK_ON_LIGHT
+                        } else {
+                            theme::TEXT_SECONDARY
+                        }
+                    ),
+                    text(format!("Descargas ({})", self.downloads.len()))
+                        .size(theme::fs(12.0)),
+                ]
+                .spacing(5)
+                .align_y(Alignment::Center),
+            )
+            .padding([7, 14])
+            .style(theme::filter_pill_style(self.queue_tab == QueueTab::Downloads))
+            .on_press(Message::SetQueueTab(QueueTab::Downloads)),
         ]
         .spacing(6);
 
@@ -49,6 +69,7 @@ impl AinsucaApp {
             QueueTab::Queue => self.view_queue_tab(is_mobile),
             QueueTab::Playlists => self.view_playlists_tab(is_mobile),
             QueueTab::Suggested => self.view_suggested_playlists_tab(is_mobile),
+            QueueTab::Downloads => self.view_downloads_tab(is_mobile),
         };
 
         column![tab_bar, body]
@@ -1069,7 +1090,7 @@ impl AinsucaApp {
             item.meta.clone()
         };
         let has_downloads_dir = !self.ui_settings.downloads_dir.trim().is_empty();
-        let has_music_dir = !self.ui_settings.music_dir.trim().is_empty();
+        let has_music_dir = self.primary_music_dir().is_some();
 
         let dl_btn: Element<'_, Message> = if has_downloads_dir {
             button(
@@ -1161,6 +1182,25 @@ impl AinsucaApp {
                     .color(theme::TEXT_SECONDARY),
                 dl_btn,
                 org_btn,
+                if !self.downloads.is_empty() {
+                    Element::from(
+                        button(
+                            row![
+                                icon(Icon::Download, 13.0, theme::TEXT_SECONDARY),
+                                text(format!("Ver cola de descargas ({})", self.downloads.len()))
+                                    .size(theme::fs(12.0)),
+                            ]
+                            .spacing(6)
+                            .align_y(Alignment::Center),
+                        )
+                        .padding([8, 12])
+                        .width(Length::Fill)
+                        .style(theme::row_button_style(false))
+                        .on_press(Message::OpenDownloadsQueue),
+                    )
+                } else {
+                    space::vertical().height(0).into()
+                },
             ]
             .spacing(10),
         )

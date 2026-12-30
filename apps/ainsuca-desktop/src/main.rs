@@ -1,4 +1,5 @@
 mod covers;
+mod downloads;
 mod explore;
 mod icons;
 mod ipc;
@@ -10,7 +11,7 @@ mod theme;
 mod ui_types;
 mod widgets;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
@@ -31,7 +32,7 @@ use ainsuca_online::{
     ArchiveCategory, ArtistDetail, AudiusGenre, CatalogAlbum, CatalogTrack, DiscoverySuggestions,
     LyricsResult, MUSICMP3_CATEGORIES, MusicMp3Category, PlaylistDetail, PluginStatus,
     RADIO_CATEGORIES, RadioCategory, RadioStation, RichMediaInfo, StreamingItem, StreamingKind,
-    StreamingSource, UniversalCatalog, download_file_with_headers, fetch_archive_albums,
+    StreamingSource, UniversalCatalog, download_file_with_progress, fetch_archive_albums,
     fetch_archive_tracks, fetch_audius_tracks, fetch_deezer_album_tracks,
     fetch_deezer_artist_detail, fetch_deezer_charts, fetch_deezer_playlist,
     fetch_discovery_suggestions, fetch_hearthis_tracks, fetch_lrclib_candidates,
@@ -52,6 +53,10 @@ use iced::{
 };
 
 use covers::CoverCache;
+use downloads::{
+    DownloadEntry, DownloadProgress, DownloadStatus, MAX_CONCURRENT_DOWNLOADS,
+    album_folder_for_item, import_file_into_library,
+};
 use icons::{Icon, icon};
 use ipc::{ExternalCmd, IpcServer, spawn_ipc_server};
 use mpris::{MprisHandle, MprisSnapshot};
@@ -211,12 +216,17 @@ enum BgEvent {
         report: DuplicateReport,
     },
     DownloadFinished {
-        key: String,
-        title: String,
+        id: u64,
         dest: String,
         bytes: u64,
         indexed: bool,
+        index_error: Option<String>,
+        cancelled: bool,
         error: Option<String>,
+    },
+    DownloadImported {
+        id: u64,
+        result: Result<PathBuf, String>,
     },
     CatalogLoaded {
         req_id: u64,
@@ -377,10 +387,18 @@ enum Message {
     ToggleDiscovery,
     RefreshDiscovery,
     SearchInStreaming(String),
-    // Descarga de canciones desde streaming
+    // Descarga de canciones desde streaming (cola con progreso e importación)
     OpenDownloadModal(StreamingItem),
     CloseDownloadModal,
     ConfirmDownload { organize_in_library: bool },
+    OpenDownloadsQueue,
+    CancelDownload(u64),
+    RetryDownload(u64),
+    RemoveDownload(u64),
+    ClearFinishedDownloads,
+    RetryFailedDownloads,
+    PlayDownloadedTrack(u64),
+    ImportDownloadToLibrary(u64),
     // Reacciones (Favorito, Me gusta, No me gusta), perfil de gustos y Modo fiesta
     ReactCurrent(&'static str),
     ClearReaction(String),
@@ -492,11 +510,11 @@ struct AinsucaApp {
     discovery_loading: bool,
     discovery_req_id: u64,
 
-    // Descarga de streaming
+    // Descarga de streaming (cola visible con progreso e importación)
     current_streaming_item: Option<StreamingItem>,
     download_modal_item: Option<StreamingItem>,
-    active_downloads: usize,
-    downloading_keys: HashSet<String>,
+    downloads: Vec<DownloadEntry>,
+    download_seq: u64,
     playing_remote: bool,
     last_error_seen: Option<String>,
     toast_ticks: u32,
@@ -859,8 +877,8 @@ impl AinsucaApp {
             discovery_req_id: 0,
             current_streaming_item: None,
             download_modal_item: None,
-            active_downloads: 0,
-            downloading_keys: HashSet::new(),
+            downloads: Vec::new(),
+            download_seq: 0,
             playing_remote: false,
             last_error_seen: None,
             toast_ticks: 0,
@@ -1377,6 +1395,133 @@ impl AinsucaApp {
         });
     }
 
+    pub(crate) fn primary_music_dir(&self) -> Option<PathBuf> {
+        let legacy = self.ui_settings.music_dir.trim();
+        if !legacy.is_empty() {
+            return Some(PathBuf::from(legacy));
+        }
+        self.ui_settings
+            .music_dirs
+            .iter()
+            .map(|s| s.trim())
+            .find(|s| !s.is_empty())
+            .map(PathBuf::from)
+    }
+
+    pub(crate) fn active_download_count(&self) -> usize {
+        self.downloads.iter().filter(|d| d.is_pending_or_active()).count()
+    }
+
+    fn spawn_download_worker(&mut self, idx: usize) {
+        let entry = &mut self.downloads[idx];
+        let Some(url) = entry.item.stream_url.clone() else {
+            entry.status = DownloadStatus::Failed("enlace de descarga no disponible".into());
+            return;
+        };
+        entry.cancel_flag = Arc::new(AtomicBool::new(false));
+        entry.progress = DownloadProgress::new();
+        entry.bytes_done = 0;
+        entry.bytes_total = None;
+        entry.status = DownloadStatus::Downloading;
+        entry.indexed = false;
+        entry.index_error = None;
+
+        let id = entry.id;
+        let dest_dir = entry.dest_dir.clone();
+        let file_stem = entry.file_stem.clone();
+        let referer = entry.item.referer.clone();
+        let user_agent = entry.item.user_agent.clone();
+        let organize_in_library = entry.organize_in_library;
+        let cancel_flag = Arc::clone(&entry.cancel_flag);
+        let prog_done = Arc::clone(&entry.progress.done);
+        let prog_total = Arc::clone(&entry.progress.total);
+        let db_path = self.db_path.clone();
+        let music_dir = self.primary_music_dir();
+        let tx = self.bg_tx.clone();
+
+        thread::spawn(move || {
+            let res = download_file_with_progress(
+                &url,
+                &dest_dir,
+                &file_stem,
+                referer.as_deref(),
+                user_agent.as_deref(),
+                180 * 1024 * 1024,
+                &cancel_flag,
+                |done, total| {
+                    prog_done.store(done, Ordering::Relaxed);
+                    if let Some(t) = total {
+                        prog_total.store(t, Ordering::Relaxed);
+                    }
+                },
+            );
+            match res {
+                Ok((actual_dest, bytes)) => {
+                    prog_done.store(bytes, Ordering::Relaxed);
+                    let mut indexed = false;
+                    let mut index_error = None;
+                    if organize_in_library {
+                        match music_dir {
+                            Some(ref mdir) if mdir.is_dir() => {
+                                if let Some(parent) = actual_dest.parent() {
+                                    match LibraryDb::open(&db_path)
+                                        .and_then(|mut db| scan_directory(&mut db, parent, false))
+                                    {
+                                        Ok(_) => indexed = true,
+                                        Err(e) => index_error = Some(e.to_string()),
+                                    }
+                                }
+                            }
+                            _ => {
+                                index_error = Some(
+                                    "carpeta de biblioteca no disponible para indexar".into(),
+                                );
+                            }
+                        }
+                    }
+                    let _ = tx.send(BgEvent::DownloadFinished {
+                        id,
+                        dest: actual_dest.to_string_lossy().into_owned(),
+                        bytes,
+                        indexed,
+                        index_error,
+                        cancelled: false,
+                        error: None,
+                    });
+                }
+                Err(e) => {
+                    let cancelled = cancel_flag.load(Ordering::Relaxed);
+                    let _ = tx.send(BgEvent::DownloadFinished {
+                        id,
+                        dest: dest_dir.join(&file_stem).to_string_lossy().into_owned(),
+                        bytes: 0,
+                        indexed: false,
+                        index_error: None,
+                        cancelled,
+                        error: if cancelled { None } else { Some(e.to_string()) },
+                    });
+                }
+            }
+        });
+    }
+
+    fn pump_download_queue(&mut self) {
+        loop {
+            let running = self.downloads.iter().filter(|d| d.is_active()).count();
+            if running >= MAX_CONCURRENT_DOWNLOADS {
+                break;
+            }
+            let Some(next_idx) = self
+                .downloads
+                .iter()
+                .position(|d| matches!(d.status, DownloadStatus::Queued))
+            else {
+                break;
+            };
+            self.spawn_download_worker(next_idx);
+        }
+    }
+
     fn start_download(&mut self, item: StreamingItem, organize_in_library: bool) {
         let Some(url) = item.stream_url.clone() else {
             self.set_toast("Esta canción no tiene enlace directo de descarga");
@@ -1387,11 +1532,16 @@ impl AinsucaApp {
             return;
         }
         let dl_key = format!("{}::{}", item.source, item.id);
-        if self.downloading_keys.contains(&dl_key) {
-            self.set_toast("Esta canción ya se está descargando");
+        if self
+            .downloads
+            .iter()
+            .any(|d| d.key == dl_key && d.is_pending_or_active())
+        {
+            self.set_toast("Esta canción ya está en la cola de descargas");
             return;
         }
-        if organize_in_library && self.ui_settings.music_dir.trim().is_empty() {
+        let music_dir = self.primary_music_dir();
+        if organize_in_library && music_dir.is_none() {
             self.set_toast("Configura tu carpeta de música en Ajustes");
             return;
         }
@@ -1402,24 +1552,9 @@ impl AinsucaApp {
 
         let artist_s = sanitize_filename(&item.artist, "Artista");
         let title_s = sanitize_filename(&item.title, "Cancion");
-        let is_album_source = item.source == "MusicMP3" || item.source == "Archive.org";
-        let album_raw = if !is_album_source
-            || item.meta.trim().is_empty()
-            || item.meta.eq_ignore_ascii_case("MP3")
-            || item.meta.to_lowercase().contains("itemprop=")
-        {
-            "Singles".to_string()
-        } else {
-            item.meta.clone()
-        };
-        let album_s = sanitize_filename(&album_raw, "Singles");
+        let album_s = sanitize_filename(&album_folder_for_item(&item), "Singles");
         let (dest_dir, file_stem) = if organize_in_library {
-            (
-                PathBuf::from(self.ui_settings.music_dir.trim())
-                    .join(&artist_s)
-                    .join(&album_s),
-                title_s,
-            )
+            (music_dir.unwrap().join(&artist_s).join(&album_s), title_s)
         } else {
             (
                 PathBuf::from(self.ui_settings.downloads_dir.trim()),
@@ -1427,56 +1562,28 @@ impl AinsucaApp {
             )
         };
 
-        self.downloading_keys.insert(dl_key.clone());
-        self.active_downloads += 1;
-        self.set_toast(format!("Descargando «{}»…", item.title));
-        let title = item.title;
-        let referer = item.referer;
-        let user_agent = item.user_agent;
-        let db_path = self.db_path.clone();
-        let music_dir = PathBuf::from(self.ui_settings.music_dir.trim());
-        let tx = self.bg_tx.clone();
-        thread::spawn(move || {
-            let res = download_file_with_headers(
-                &url,
-                &dest_dir,
-                &file_stem,
-                referer.as_deref(),
-                user_agent.as_deref(),
-                180 * 1024 * 1024,
-            );
-            match res {
-                Ok((actual_dest, bytes)) => {
-                    let mut indexed = false;
-                    if organize_in_library
-                        && music_dir.is_dir()
-                        && let Ok(mut db) = LibraryDb::open(&db_path)
-                        && let Some(parent) = actual_dest.parent()
-                        && scan_directory(&mut db, parent, false).is_ok()
-                    {
-                        indexed = true;
-                    }
-                    let _ = tx.send(BgEvent::DownloadFinished {
-                        key: dl_key,
-                        title,
-                        dest: actual_dest.to_string_lossy().into_owned(),
-                        bytes,
-                        indexed,
-                        error: None,
-                    });
-                }
-                Err(e) => {
-                    let _ = tx.send(BgEvent::DownloadFinished {
-                        key: dl_key,
-                        title,
-                        dest: dest_dir.join(&file_stem).to_string_lossy().into_owned(),
-                        bytes: 0,
-                        indexed: false,
-                        error: Some(e.to_string()),
-                    });
-                }
-            }
+        self.download_seq += 1;
+        let id = self.download_seq;
+        let title = item.title.clone();
+        self.downloads.push(DownloadEntry {
+            id,
+            key: dl_key,
+            item,
+            organize_in_library,
+            dest_dir,
+            file_stem,
+            dest_path: None,
+            bytes_done: 0,
+            bytes_total: None,
+            status: DownloadStatus::Queued,
+            indexed: false,
+            importing: false,
+            index_error: None,
+            cancel_flag: Arc::new(AtomicBool::new(false)),
+            progress: DownloadProgress::new(),
         });
+        self.pump_download_queue();
+        self.set_toast(format!("Añadida a cola de descargas: «{title}»"));
     }
 
     fn reload_library_views(&mut self, reset_visible: bool) {
@@ -2623,26 +2730,81 @@ impl AinsucaApp {
                     self.duplicates = Some(report);
                 }
                 BgEvent::DownloadFinished {
-                    key,
-                    title,
+                    id,
                     dest,
                     bytes,
                     indexed,
+                    index_error,
+                    cancelled,
                     error,
                 } => {
-                    self.downloading_keys.remove(&key);
-                    self.active_downloads = self.active_downloads.saturating_sub(1);
-                    if let Some(err) = error {
-                        self.set_toast(format!("Error descargando «{title}»: {err}"));
+                    let mut title_out = String::new();
+                    if let Some(entry) = self.downloads.iter_mut().find(|d| d.id == id) {
+                        title_out = entry.item.title.clone();
+                        entry.bytes_done = bytes;
+                        if cancelled {
+                            entry.status = DownloadStatus::Cancelled;
+                        } else if let Some(err) = error {
+                            entry.status = DownloadStatus::Failed(err);
+                        } else {
+                            entry.status = DownloadStatus::Completed;
+                            entry.dest_path = Some(PathBuf::from(&dest));
+                            entry.indexed = indexed;
+                            entry.index_error = index_error.clone();
+                        }
+                    }
+                    self.pump_download_queue();
+                    if cancelled {
+                        self.set_toast(format!("Descarga cancelada: {title_out}"));
+                    } else if let Some(err) = self
+                        .downloads
+                        .iter()
+                        .find(|d| d.id == id)
+                        .and_then(|d| match &d.status {
+                            DownloadStatus::Failed(e) => Some(e.clone()),
+                            _ => None,
+                        })
+                    {
+                        self.set_toast(format!("Error descargando «{title_out}»: {err}"));
                     } else {
                         let mb = bytes as f64 / 1_048_576.0;
                         if indexed {
                             self.duplicates = None;
                             self.reload_library_views(false);
                             self.refresh_suggested_playlists();
-                            self.set_toast(format!("Descargada e indexada ({mb:.1} MiB): {title}"));
+                            self.set_toast(format!("Descargada e indexada ({mb:.1} MiB): {title_out}"));
+                        } else if index_error.is_some() {
+                            self.set_toast(format!("Descargada ({mb:.1} MiB), pendiente indexar: {title_out}"));
                         } else {
-                            self.set_toast(format!("Descargada ({mb:.1} MiB): {dest}"));
+                            self.set_toast(format!("Descargada ({mb:.1} MiB): {title_out}"));
+                        }
+                    }
+                }
+                BgEvent::DownloadImported { id, result } => {
+                    let mut title_out = String::new();
+                    if let Some(entry) = self.downloads.iter_mut().find(|d| d.id == id) {
+                        title_out = entry.item.title.clone();
+                        entry.importing = false;
+                        match result {
+                            Ok(ref new_path) => {
+                                entry.dest_path = Some(new_path.clone());
+                                entry.indexed = true;
+                                entry.index_error = None;
+                            }
+                            Err(ref e) => {
+                                entry.index_error = Some(e.clone());
+                            }
+                        }
+                    }
+                    match result {
+                        Ok(_) => {
+                            self.duplicates = None;
+                            self.reload_library_views(false);
+                            self.refresh_suggested_playlists();
+                            self.set_toast(format!("Importada a Biblioteca: {title_out}"));
+                        }
+                        Err(e) => {
+                            self.set_toast(format!("Error importando «{title_out}»: {e}"));
                         }
                     }
                 }
@@ -2741,6 +2903,15 @@ impl AinsucaApp {
         match message {
             Message::Tick => {
                 self.snap = self.engine.snapshot();
+                for d in &mut self.downloads {
+                    if d.is_active() {
+                        let (done, total) = d.progress.snapshot();
+                        d.bytes_done = done;
+                        if total.is_some() {
+                            d.bytes_total = total;
+                        }
+                    }
+                }
                 if self.snap.state == PlaybackState::Playing {
                     self.pulse_phase += 0.16;
                 }
@@ -3468,6 +3639,124 @@ impl AinsucaApp {
                     self.start_download(item, organize_in_library);
                 }
             }
+            Message::OpenDownloadsQueue => {
+                self.download_modal_item = None;
+                self.page = Page::Queue;
+                self.queue_tab = QueueTab::Downloads;
+            }
+            Message::CancelDownload(id) => {
+                let mut cancelled_queued = false;
+                if let Some(entry) = self.downloads.iter_mut().find(|d| d.id == id) {
+                    entry.cancel_flag.store(true, Ordering::Relaxed);
+                    if matches!(entry.status, DownloadStatus::Queued) {
+                        entry.status = DownloadStatus::Cancelled;
+                        cancelled_queued = true;
+                    }
+                }
+                if cancelled_queued {
+                    self.set_toast("Descarga quitada de la cola");
+                }
+            }
+            Message::RetryDownload(id) => {
+                if let Some(entry) = self.downloads.iter_mut().find(|d| d.id == id)
+                    && matches!(
+                        entry.status,
+                        DownloadStatus::Failed(_) | DownloadStatus::Cancelled
+                    )
+                {
+                    entry.status = DownloadStatus::Queued;
+                    entry.bytes_done = 0;
+                    entry.bytes_total = None;
+                    entry.index_error = None;
+                }
+                self.pump_download_queue();
+            }
+            Message::RemoveDownload(id) => {
+                self.downloads.retain(|d| d.id != id);
+            }
+            Message::ClearFinishedDownloads => {
+                self.downloads.retain(|d| !d.is_finished());
+            }
+            Message::RetryFailedDownloads => {
+                for entry in &mut self.downloads {
+                    if matches!(
+                        entry.status,
+                        DownloadStatus::Failed(_) | DownloadStatus::Cancelled
+                    ) {
+                        entry.status = DownloadStatus::Queued;
+                        entry.bytes_done = 0;
+                        entry.bytes_total = None;
+                        entry.index_error = None;
+                    }
+                }
+                self.pump_download_queue();
+            }
+            Message::PlayDownloadedTrack(id) => {
+                if let Some(entry) = self.downloads.iter().find(|d| d.id == id)
+                    && let Some(ref p) = entry.dest_path
+                {
+                    let p_str = p.to_string_lossy().into_owned();
+                    if let Ok(Some(track)) = self.db.get_track_by_path(&p_str) {
+                        self.play_collection(vec![track], 0);
+                    } else if p.is_file() {
+                        let synth = Track {
+                            id: 0,
+                            path: p_str,
+                            title: entry.item.title.clone(),
+                            artist: entry.item.artist.clone(),
+                            album: album_folder_for_item(&entry.item),
+                            album_artist: None,
+                            genre: None,
+                            year: None,
+                            track_number: None,
+                            disc_number: None,
+                            duration_ms: entry.item.duration_ms.unwrap_or(0),
+                            bitrate_kbps: None,
+                            sample_rate_hz: None,
+                            channels: None,
+                            format: p
+                                .extension()
+                                .and_then(|e| e.to_str())
+                                .unwrap_or("mp3")
+                                .to_ascii_uppercase(),
+                            file_size: entry.bytes_done,
+                            mtime_secs: 0,
+                            has_embedded_cover: false,
+                            cover_path: None,
+                            mood_path: None,
+                            rg_track_gain_db: None,
+                            rg_track_peak: None,
+                            rg_album_gain_db: None,
+                            rg_album_peak: None,
+                            play_count: 0,
+                            rating: 0,
+                        };
+                        self.play_collection(vec![synth], 0);
+                    } else {
+                        self.set_toast("El archivo descargado ya no existe en disco");
+                    }
+                }
+            }
+            Message::ImportDownloadToLibrary(id) => {
+                let Some(music_dir) = self.primary_music_dir() else {
+                    self.set_toast("Configura tu carpeta de música en Ajustes primero");
+                    return Task::none();
+                };
+                if let Some(entry) = self.downloads.iter_mut().find(|d| d.id == id)
+                    && let Some(src) = entry.dest_path.clone()
+                    && !entry.importing
+                {
+                    entry.importing = true;
+                    entry.index_error = None;
+                    let item = entry.item.clone();
+                    let db_path = self.db_path.clone();
+                    let tx = self.bg_tx.clone();
+                    thread::spawn(move || {
+                        let result = import_file_into_library(&src, &music_dir, &item, &db_path);
+                        let _ = tx.send(BgEvent::DownloadImported { id, result });
+                    });
+                }
+            }
             Message::SeekMs(ms) => {
                 if !self.snap.is_live {
                     let _ = self.engine.send(EngineCommand::SeekMs(ms));
@@ -4180,7 +4469,7 @@ impl AinsucaApp {
         let active = self.snap.state == PlaybackState::Playing
             || self.scanning
             || self.rg_running
-            || self.active_downloads > 0
+            || self.active_download_count() > 0
             || self.radio_loading
             || self.streaming_loading
             || self.catalog_loading
@@ -4338,7 +4627,18 @@ impl AinsucaApp {
             "queue_len": self.queue.len(),
             "page": page,
             "stage_mode": stage_mode,
-            "active_downloads": self.active_downloads,
+            "active_downloads": self.active_download_count(),
+            "downloads": self.downloads.iter().map(|d| serde_json::json!({
+                "id": d.id,
+                "title": d.item.title,
+                "artist": d.item.artist,
+                "source": d.item.source,
+                "status": d.status_key(),
+                "bytes_done": d.bytes_done,
+                "bytes_total": d.bytes_total,
+                "indexed": d.indexed,
+                "dest_path": d.dest_path.as_ref().map(|p| p.to_string_lossy().into_owned()),
+            })).collect::<Vec<_>>(),
             "scanning": self.scanning,
             "rg_running": self.rg_running,
             "last_error": self.snap.last_error,
@@ -5009,19 +5309,38 @@ impl AinsucaApp {
             stack![backdrop]
         };
         layers = layers.push(foreground);
-        if self.active_downloads > 0 || self.toast_ticks > 0 {
-            let label = if self.active_downloads > 0 {
-                format!("Descargas activas: {} · {}", self.active_downloads, truncate(&self.toast, 46))
+        let dl_active = self.active_download_count();
+        if dl_active > 0 || self.toast_ticks > 0 {
+            let label = if dl_active > 0 {
+                format!("Descargas activas: {} · {} (ver cola)", dl_active, truncate(&self.toast, 38))
             } else {
                 truncate(&self.toast, 68)
             };
-            let badge = container(
-                text(label)
-                    .size(theme::fs(11.5))
-                    .color(theme::TEXT_PRIMARY),
-            )
-            .padding([7, 14])
-            .style(theme::info_drawer_style);
+            let badge: Element<'_, Message> = if dl_active > 0 {
+                button(
+                    row![
+                        icon(Icon::Download, 13.0, theme::accent_light()),
+                        text(label)
+                            .size(theme::fs(11.5))
+                            .color(theme::TEXT_PRIMARY),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
+                )
+                .padding([7, 14])
+                .style(theme::toggle_pill_style(false))
+                .on_press(Message::OpenDownloadsQueue)
+                .into()
+            } else {
+                container(
+                    text(label)
+                        .size(theme::fs(11.5))
+                        .color(theme::TEXT_PRIMARY),
+                )
+                .padding([7, 14])
+                .style(theme::info_drawer_style)
+                .into()
+            };
             layers = layers.push(
                 container(badge)
                     .width(Length::Fill)
@@ -7642,11 +7961,25 @@ impl AinsucaApp {
                         .on_press(Message::SetStreamSort(s)),
                 );
             }
-            if self.active_downloads > 0 {
+            if !self.downloads.is_empty() {
+                let dl_act = self.active_download_count();
+                let dl_label = if dl_act > 0 {
+                    format!("Descargando ({dl_act})")
+                } else {
+                    format!("Descargas ({})", self.downloads.len())
+                };
                 s_filters = s_filters.push(
-                    text(format!("Descargando ({})", self.active_downloads))
-                        .size(11)
-                        .color(theme::accent_light()),
+                    button(
+                        row![
+                            icon(Icon::Download, 12.0, theme::accent_light()),
+                            text(dl_label).size(11).color(theme::accent_light()),
+                        ]
+                        .spacing(4)
+                        .align_y(Alignment::Center),
+                    )
+                    .padding([4, 9])
+                    .style(theme::toggle_pill_style(false))
+                    .on_press(Message::OpenDownloadsQueue),
                 );
             }
             column![

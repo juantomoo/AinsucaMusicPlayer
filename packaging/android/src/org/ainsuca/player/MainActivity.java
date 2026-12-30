@@ -3,6 +3,7 @@ package org.ainsuca.player;
 import android.annotation.SuppressLint;
 import android.app.Activity;
 import android.content.ContentResolver;
+import android.content.ContentValues;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
@@ -19,11 +20,13 @@ import android.media.session.PlaybackState;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.ParcelFileDescriptor;
 import android.os.PowerManager;
 import android.provider.DocumentsContract;
+import android.provider.MediaStore;
 import android.util.Log;
 import android.view.Window;
 import android.view.WindowManager;
@@ -47,6 +50,7 @@ import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.InputStreamReader;
+import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.net.URLEncoder;
@@ -58,6 +62,8 @@ import java.util.regex.Pattern;
 import java.util.HashMap;
 import java.util.Locale;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 public class MainActivity extends Activity {
     private static final String TAG = "AinsucaAndroid";
@@ -74,7 +80,9 @@ public class MainActivity extends Activity {
     private static final String BROWSER_UA =
             "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
     private static final int MAX_HTTP_BYTES = 4 * 1024 * 1024;
+    private static final long MAX_DOWNLOAD_BYTES = 180L * 1024L * 1024L;
     private volatile String cachedScClientId = null;
+    private final ConcurrentHashMap<Integer, AtomicBoolean> downloadCancelFlags = new ConcurrentHashMap<>();
 
     private WebView webView;
     private ValueCallback<Uri[]> filePathCallback;
@@ -1145,6 +1153,96 @@ public class MainActivity extends Activity {
         }
     }
 
+    private String sanitizeFileName(String raw, String fallback) {
+        String s = raw == null ? "" : raw.trim().replaceAll("[\\\\/:*?\"<>|\\p{Cntrl}]+", " ").replaceAll("\\s+", " ").trim();
+        if (s.isEmpty()) return fallback;
+        if (s.length() > 72) s = s.substring(0, 72).trim();
+        return s.isEmpty() ? fallback : s;
+    }
+
+    private String[] inferAudioExtAndMime(String contentType, String url) {
+        String ct = contentType == null ? "" : contentType.toLowerCase(Locale.US);
+        String u = url == null ? "" : url.toLowerCase(Locale.US);
+        if (ct.contains("flac") || u.contains(".flac")) return new String[]{"flac", "audio/flac"};
+        if (ct.contains("ogg") || u.contains(".ogg")) return new String[]{"ogg", "audio/ogg"};
+        if (ct.contains("opus") || u.contains(".opus")) return new String[]{"opus", "audio/opus"};
+        if (ct.contains("mp4") || ct.contains("aac") || u.contains(".m4a")) return new String[]{"m4a", "audio/mp4"};
+        if (ct.contains("wav") || u.contains(".wav")) return new String[]{"wav", "audio/wav"};
+        return new String[]{"mp3", "audio/mpeg"};
+    }
+
+    private String findOrCreateSafSubdir(ContentResolver cr, Uri treeUri, String parentDocId, String dirName) throws Exception {
+        Uri childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId);
+        Cursor cursor = null;
+        try {
+            String[] proj = new String[]{
+                    DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                    DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                    DocumentsContract.Document.COLUMN_MIME_TYPE
+            };
+            cursor = cr.query(childrenUri, proj, null, null, null);
+            if (cursor != null) {
+                while (cursor.moveToNext()) {
+                    if (DocumentsContract.Document.MIME_TYPE_DIR.equals(cursor.getString(2))
+                            && dirName.equalsIgnoreCase(cursor.getString(1))) {
+                        return cursor.getString(0);
+                    }
+                }
+            }
+        } finally {
+            if (cursor != null) cursor.close();
+        }
+        Uri parentDocUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, parentDocId);
+        Uri created = DocumentsContract.createDocument(cr, parentDocUri, DocumentsContract.Document.MIME_TYPE_DIR, dirName);
+        if (created == null) throw new Exception("No se pudo crear subcarpeta " + dirName);
+        return DocumentsContract.getDocumentId(created);
+    }
+
+    private synchronized void appendDownloadedTrackToCache(String title, String artist, String album, String proxyUrl, String docUriStr, String folderUri) {
+        try {
+            JSONArray arr = new JSONArray(loadTracksCacheJson());
+            JSONObject item = new JSONObject();
+            item.put("title", title);
+            item.put("artist", artist);
+            item.put("album", album);
+            item.put("url", proxyUrl);
+            item.put("docUri", docUriStr);
+            item.put("folderUri", folderUri);
+            item.put("isLocal", true);
+            item.put("isLive", false);
+            arr.put(item);
+            saveTracksCacheJson(arr.toString());
+            if (webView != null) {
+                String itemJson = item.toString();
+                webView.post(() -> {
+                    if (webView != null) {
+                        webView.evaluateJavascript("window.onAinsucaLocalTrackAdded && window.onAinsucaLocalTrackAdded(" + itemJson + ");", null);
+                    }
+                });
+            }
+        } catch (Exception ignored) { }
+    }
+
+    private void emitDownloadProgress(int reqId, String status, long bytesDone, long bytesTotal, String localUrl, String docUri, boolean imported, String error, String folderName) {
+        if (webView == null) return;
+        try {
+            JSONObject obj = new JSONObject();
+            obj.put("reqId", reqId);
+            obj.put("status", status);
+            obj.put("bytesDone", bytesDone);
+            obj.put("bytesTotal", bytesTotal);
+            obj.put("imported", imported);
+            if (localUrl != null) obj.put("localUrl", localUrl);
+            if (docUri != null) obj.put("docUri", docUri);
+            if (error != null) obj.put("error", error);
+            if (folderName != null) obj.put("folderName", folderName);
+            String js = "window.onAinsucaDownloadProgress && window.onAinsucaDownloadProgress(" + obj.toString() + ");";
+            webView.post(() -> {
+                if (webView != null) webView.evaluateJavascript(js, null);
+            });
+        } catch (Exception ignored) { }
+    }
+
     private class AndroidBridge {
         @JavascriptInterface
         public boolean hasNativeAudio() {
@@ -1346,6 +1444,251 @@ public class MainActivity extends Activity {
         }
 
         @JavascriptInterface
+        public void cancelDownload(int reqId) {
+            AtomicBoolean flag = downloadCancelFlags.get(reqId);
+            if (flag != null) flag.set(true);
+        }
+
+        @JavascriptInterface
+        public void startDownload(
+                int reqId,
+                String urlStr,
+                String title,
+                String artist,
+                String album,
+                String source,
+                String referer,
+                String userAgent,
+                boolean organizeInLibrary
+        ) {
+            AtomicBoolean cancelFlag = new AtomicBoolean(false);
+            downloadCancelFlags.put(reqId, cancelFlag);
+            new Thread(() -> {
+                HttpURLConnection conn = null;
+                Uri createdUri = null;
+                boolean isMediaStorePending = false;
+                try {
+                    if (urlStr == null || (!urlStr.startsWith("http://") && !urlStr.startsWith("https://"))) {
+                        throw new Exception("URL de descarga inválida");
+                    }
+                    String cur = urlStr;
+                    int code = 0;
+                    for (int hop = 0; hop < 6; hop++) {
+                        if (cancelFlag.get()) throw new Exception("__CANCELLED__");
+                        conn = (HttpURLConnection) new URL(cur).openConnection();
+                        conn.setInstanceFollowRedirects(false);
+                        conn.setConnectTimeout(15000);
+                        conn.setReadTimeout(25000);
+                        conn.setRequestProperty("User-Agent", (userAgent != null && !userAgent.trim().isEmpty()) ? userAgent : BROWSER_UA);
+                        if (referer != null && !referer.trim().isEmpty()) {
+                            conn.setRequestProperty("Referer", referer);
+                        }
+                        code = conn.getResponseCode();
+                        if (code >= 300 && code < 400) {
+                            String loc = conn.getHeaderField("Location");
+                            conn.disconnect();
+                            conn = null;
+                            if (loc == null || loc.isEmpty()) throw new Exception("Redirección sin destino");
+                            cur = new URL(new URL(cur), loc).toString();
+                            continue;
+                        }
+                        break;
+                    }
+                    if (conn == null || code < 200 || code >= 300) {
+                        throw new Exception("HTTP " + code);
+                    }
+                    String ct = conn.getContentType();
+                    if (ct != null) {
+                        String lct = ct.toLowerCase(Locale.US);
+                        if (lct.contains("text/html") || lct.contains("text/plain") || lct.contains("application/json") || lct.contains("application/xml")) {
+                            throw new Exception("Respuesta no-audio (" + ct + ")");
+                        }
+                    }
+                    long totalBytes = conn.getContentLengthLong();
+                    if (totalBytes <= 0 || totalBytes > MAX_DOWNLOAD_BYTES) totalBytes = -1;
+                    String[] extMime = inferAudioExtAndMime(ct, cur);
+                    String ext = extMime[0];
+                    String mime = extMime[1];
+                    String safeArtist = sanitizeFileName(artist, "Artista");
+                    String safeTitle = sanitizeFileName(title, "Cancion");
+                    String safeAlbum = sanitizeFileName((album == null || album.trim().isEmpty() || "MP3".equalsIgnoreCase(album.trim())) ? "Singles" : album, "Singles");
+                    String fileName = organizeInLibrary
+                            ? (safeTitle + "." + ext)
+                            : (safeArtist + " - " + safeTitle + "." + ext);
+
+                    boolean importedToSaf = false;
+                    String savedTreeUri = null;
+                    String folderName = "Descargas";
+                    ContentResolver cr = getContentResolver();
+
+                    JSONArray folders = loadFoldersArray();
+                    if (organizeInLibrary && folders.length() > 0) {
+                        JSONObject f0 = folders.optJSONObject(0);
+                        if (f0 != null) {
+                            try {
+                                Uri treeUri = Uri.parse(f0.getString("uri"));
+                                String rootDocId = DocumentsContract.getTreeDocumentId(treeUri);
+                                String artistDocId = findOrCreateSafSubdir(cr, treeUri, rootDocId, safeArtist);
+                                String albumDocId = findOrCreateSafSubdir(cr, treeUri, artistDocId, safeAlbum);
+                                Uri parentDocUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, albumDocId);
+                                createdUri = DocumentsContract.createDocument(cr, parentDocUri, mime, fileName);
+                                if (createdUri != null) {
+                                    importedToSaf = true;
+                                    savedTreeUri = treeUri.toString();
+                                    folderName = f0.optString("name", safeAlbum);
+                                }
+                            } catch (Exception safErr) {
+                                Log.w(TAG, "SAF sin permiso de escritura, usando MediaStore: " + safErr.getMessage());
+                                createdUri = null;
+                            }
+                        }
+                    }
+
+                    if (createdUri == null) {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                            ContentValues cv = new ContentValues();
+                            cv.put(MediaStore.Audio.Media.DISPLAY_NAME, fileName);
+                            cv.put(MediaStore.Audio.Media.TITLE, title != null ? title : safeTitle);
+                            cv.put(MediaStore.Audio.Media.ARTIST, artist != null ? artist : safeArtist);
+                            cv.put(MediaStore.Audio.Media.ALBUM, album != null ? album : safeAlbum);
+                            cv.put(MediaStore.Audio.Media.MIME_TYPE, mime);
+                            String relPath = organizeInLibrary
+                                    ? (Environment.DIRECTORY_MUSIC + "/Ainsuca/" + safeArtist + "/" + safeAlbum)
+                                    : (Environment.DIRECTORY_DOWNLOADS + "/Ainsuca");
+                            cv.put(MediaStore.Audio.Media.RELATIVE_PATH, relPath);
+                            cv.put(MediaStore.Audio.Media.IS_PENDING, 1);
+                            Uri coll = organizeInLibrary
+                                    ? MediaStore.Audio.Media.EXTERNAL_CONTENT_URI
+                                    : MediaStore.Downloads.EXTERNAL_CONTENT_URI;
+                            createdUri = cr.insert(coll, cv);
+                            isMediaStorePending = (createdUri != null);
+                            folderName = organizeInLibrary ? "Music/Ainsuca" : "Download/Ainsuca";
+                        } else {
+                            File base = new File(getExternalFilesDir(Environment.DIRECTORY_MUSIC), organizeInLibrary ? (safeArtist + "/" + safeAlbum) : "Downloads");
+                            if (!base.exists()) base.mkdirs();
+                            File outFile = new File(base, fileName);
+                            createdUri = Uri.fromFile(outFile);
+                            folderName = base.getName();
+                        }
+                    }
+                    if (createdUri == null) throw new Exception("No se pudo crear el archivo destino");
+
+                    emitDownloadProgress(reqId, "downloading", 0, totalBytes, null, null, false, null, folderName);
+                    long done = 0;
+                    long lastEmit = 0;
+                    try (InputStream in = conn.getInputStream();
+                         OutputStream out = cr.openOutputStream(createdUri)) {
+                        if (out == null) throw new Exception("No se pudo abrir flujo de salida");
+                        byte[] buf = new byte[32 * 1024];
+                        int n;
+                        while ((n = in.read(buf)) > 0) {
+                            if (cancelFlag.get()) throw new Exception("__CANCELLED__");
+                            out.write(buf, 0, n);
+                            done += n;
+                            if (done > MAX_DOWNLOAD_BYTES) throw new Exception("Archivo excede el límite permitido");
+                            if (done - lastEmit >= 128 * 1024) {
+                                lastEmit = done;
+                                emitDownloadProgress(reqId, "downloading", done, totalBytes, null, null, false, null, folderName);
+                            }
+                        }
+                        out.flush();
+                    }
+                    if (done < 1024) throw new Exception("El archivo descargado es demasiado pequeño");
+
+                    if (isMediaStorePending && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        ContentValues cv = new ContentValues();
+                        cv.put(MediaStore.Audio.Media.IS_PENDING, 0);
+                        cr.update(createdUri, cv, null, null);
+                    }
+
+                    String docUriStr = createdUri.toString();
+                    String proxyUrl = docUriStr.startsWith("content://")
+                            ? ("https://" + LOCAL_HOST + "/track?uri=" + URLEncoder.encode(docUriStr, "UTF-8"))
+                            : docUriStr;
+
+                    if (importedToSaf && savedTreeUri != null) {
+                        appendDownloadedTrackToCache(title, artist, safeAlbum, proxyUrl, docUriStr, savedTreeUri);
+                    }
+                    emitDownloadProgress(reqId, "completed", done, totalBytes > 0 ? totalBytes : done, proxyUrl, docUriStr, importedToSaf, null, folderName);
+                } catch (Exception e) {
+                    if (createdUri != null) {
+                        try {
+                            if (createdUri.toString().startsWith("content://")) {
+                                if (isMediaStorePending) getContentResolver().delete(createdUri, null, null);
+                                else DocumentsContract.deleteDocument(getContentResolver(), createdUri);
+                            } else if ("file".equals(createdUri.getScheme()) && createdUri.getPath() != null) {
+                                new File(createdUri.getPath()).delete();
+                            }
+                        } catch (Exception ignored) { }
+                    }
+                    boolean cancelled = cancelFlag.get() || "__CANCELLED__".equals(e.getMessage());
+                    emitDownloadProgress(
+                            reqId,
+                            cancelled ? "cancelled" : "failed",
+                            0,
+                            -1,
+                            null,
+                            null,
+                            false,
+                            cancelled ? null : (e.getMessage() != null ? e.getMessage() : "Error de descarga"),
+                            null
+                    );
+                } finally {
+                    downloadCancelFlags.remove(reqId);
+                    if (conn != null) conn.disconnect();
+                }
+            }, "ainsuca-dl-" + reqId).start();
+        }
+
+        @JavascriptInterface
+        public void importDownloadToSaf(int reqId, String srcUriStr, String title, String artist, String album) {
+            new Thread(() -> {
+                Uri createdUri = null;
+                try {
+                    JSONArray folders = loadFoldersArray();
+                    if (folders.length() == 0) {
+                        throw new Exception("Agrega primero una carpeta en Biblioteca para importar");
+                    }
+                    JSONObject f0 = folders.optJSONObject(0);
+                    Uri treeUri = Uri.parse(f0.getString("uri"));
+                    String rootDocId = DocumentsContract.getTreeDocumentId(treeUri);
+                    ContentResolver cr = getContentResolver();
+                    String safeArtist = sanitizeFileName(artist, "Artista");
+                    String safeTitle = sanitizeFileName(title, "Cancion");
+                    String safeAlbum = sanitizeFileName((album == null || album.trim().isEmpty()) ? "Singles" : album, "Singles");
+                    String artistDocId = findOrCreateSafSubdir(cr, treeUri, rootDocId, safeArtist);
+                    String albumDocId = findOrCreateSafSubdir(cr, treeUri, artistDocId, safeAlbum);
+                    Uri parentDocUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, albumDocId);
+                    createdUri = DocumentsContract.createDocument(cr, parentDocUri, "audio/mpeg", safeTitle + ".mp3");
+                    if (createdUri == null) {
+                        throw new Exception("Sin permiso de escritura en la carpeta SAF (quita y vuelve a agregarla)");
+                    }
+                    long copied = 0;
+                    try (InputStream in = cr.openInputStream(Uri.parse(srcUriStr));
+                         OutputStream out = cr.openOutputStream(createdUri)) {
+                        if (in == null || out == null) throw new Exception("No se pudo abrir archivo origen/destino");
+                        byte[] buf = new byte[32 * 1024];
+                        int n;
+                        while ((n = in.read(buf)) > 0) {
+                            out.write(buf, 0, n);
+                            copied += n;
+                        }
+                        out.flush();
+                    }
+                    String docUriStr = createdUri.toString();
+                    String proxyUrl = "https://" + LOCAL_HOST + "/track?uri=" + URLEncoder.encode(docUriStr, "UTF-8");
+                    appendDownloadedTrackToCache(title, artist, safeAlbum, proxyUrl, docUriStr, treeUri.toString());
+                    emitDownloadProgress(reqId, "completed", copied, copied, proxyUrl, docUriStr, true, null, f0.optString("name", safeAlbum));
+                } catch (Exception e) {
+                    if (createdUri != null) {
+                        try { DocumentsContract.deleteDocument(getContentResolver(), createdUri); } catch (Exception ignored) { }
+                    }
+                    emitDownloadProgress(reqId, "import_failed", 0, -1, null, null, false, e.getMessage(), null);
+                }
+            }, "ainsuca-dl-imp-" + reqId).start();
+        }
+
+        @JavascriptInterface
         public void pauseMedia() {
             pauseNative();
         }
@@ -1472,11 +1815,18 @@ public class MainActivity extends Activity {
                 Uri treeUri = data.getData();
                 int flags = data.getFlags() & (Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
                 try {
-                    getContentResolver().takePersistableUriPermission(treeUri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                    getContentResolver().takePersistableUriPermission(
+                            treeUri,
+                            Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                    );
                 } catch (Exception ignored) {
                     try {
-                        getContentResolver().takePersistableUriPermission(treeUri, flags);
-                    } catch (Exception ignored2) { }
+                        getContentResolver().takePersistableUriPermission(treeUri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                    } catch (Exception ignored2) {
+                        try {
+                            getContentResolver().takePersistableUriPermission(treeUri, flags);
+                        } catch (Exception ignored3) { }
+                    }
                 }
                 String uriStr = treeUri.toString();
                 JSONArray arr = loadFoldersArray();
