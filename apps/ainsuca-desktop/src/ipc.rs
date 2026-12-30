@@ -99,8 +99,8 @@ pub fn spawn_ipc_server(tx: mpsc::Sender<ExternalCmd>) -> Option<IpcServer> {
 }
 
 fn handle_client(stream: UnixStream, tx: mpsc::Sender<ExternalCmd>) {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(12)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(12)));
     let Ok(write_stream) = stream.try_clone() else {
         return;
     };
@@ -143,7 +143,7 @@ fn handle_client(stream: UnixStream, tx: mpsc::Sender<ExternalCmd>) {
                     {
                         json!({"ok": false, "error": "aplicación cerrada"})
                     } else {
-                        match rrx.recv_timeout(Duration::from_secs(4)) {
+                        match rrx.recv_timeout(Duration::from_secs(12)) {
                             Ok(Ok(data)) => json!({"ok": true, "data": data}),
                             Ok(Err(err)) => json!({"ok": false, "error": err}),
                             Err(_) => json!({"ok": false, "error": "tiempo de espera agotado"}),

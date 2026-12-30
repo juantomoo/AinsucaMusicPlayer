@@ -271,6 +271,10 @@ html, body {
   scrollbar-width: none;
 }
 .pills::-webkit-scrollbar { display: none; }
+.settings-card .pills {
+  flex-wrap: wrap;
+  overflow-x: visible;
+}
 .pill-btn {
   flex: 0 0 auto;
   border: var(--card-border) solid var(--hairline);

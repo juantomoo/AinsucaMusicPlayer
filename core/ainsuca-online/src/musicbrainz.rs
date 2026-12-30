@@ -7,7 +7,7 @@ use serde_json::Value;
 use crate::http::{OnlineError, Result, get_json, get_json_with_user_agent, is_http_url, url_encode};
 
 const MB_USER_AGENT: &str =
-    "Ainsuca/0.1.0-alpha.1 (https://github.com/juantomoo/AinsucaMusicPlayer)";
+    "Ainsuca/0.2.0-beta.1 (https://github.com/juantomoo/AinsucaMusicPlayer)";
 
 /// Respeta estrictamente el límite oficial de MusicBrainz (1 petición / segundo).
 fn wait_mb_rate_limit() {

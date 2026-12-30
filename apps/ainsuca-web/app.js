@@ -654,6 +654,10 @@ function playItem(item, startAtSec = 0) {
   if (hasNativeAudio()) {
     state.nativeLoaded = true;
     window.AinsucaAndroid.setEqGains(JSON.stringify(state.eqGains));
+    if (typeof window.AinsucaAndroid.setCurrentArtwork === "function") {
+      const artUrl = (item.cover && /^https?:\/\//i.test(item.cover)) ? item.cover : "";
+      window.AinsucaAndroid.setCurrentArtwork(artUrl);
+    }
     if (item.scTranscoding && typeof window.AinsucaAndroid.playSoundCloud === "function") {
       window.AinsucaAndroid.playSoundCloud(
         item.scTranscoding,
@@ -1405,28 +1409,41 @@ async function loadExplore(query = "") {
       const usedSeeds = [];
       const isBadTr = (t) => dislikedTracks.has(`${normKey(t.artist?.name)}::${normKey(t.title)}`);
 
-      for (const seed of seeds) {
-        try {
-          const sr = await deezerGet(`/search/artist?q=${encodeURIComponent(seed)}&limit=1`);
-          const a = sr.data?.[0];
-          if (!a?.id) continue;
-          usedSeeds.push(a.name);
-          const [rel, albs, top, pls] = await Promise.all([
-            deezerGet(`/artist/${a.id}/related?limit=6`).catch(() => ({})),
-            deezerGet(`/artist/${a.id}/albums?limit=6`).catch(() => ({})),
-            deezerGet(`/artist/${a.id}/top?limit=6`).catch(() => ({})),
-            deezerGet(`/search/playlist?q=${encodeURIComponent(seed)}&limit=3`).catch(() => ({})),
-          ]);
-          for (const r of rel.data || []) if (!dislikedArtists.has(normKey(r.name)) && !seenAr.has(r.id)) { seenAr.add(r.id); artists.push(r); }
-          if (!seenAr.has(a.id)) { seenAr.add(a.id); artists.push(a); }
-          for (const al of albs.data || []) if (!seenAl.has(al.id)) { seenAl.add(al.id); albums.push({ ...al, artist: al.artist || { name: a.name } }); }
-          for (const tr of top.data || []) if (!isBadTr(tr) && !seenT.has(tr.id)) { seenT.add(tr.id); tracks.push(tr); }
-          for (const pl of pls.data || []) if (!seenP.has(pl.id)) { seenP.add(pl.id); playlists.push(pl); }
-        } catch { /* skip single seed error */ }
+      const [seedBatches, chartRes] = await Promise.all([
+        Promise.all(
+          seeds.map(async (seed) => {
+            try {
+              const sr = await deezerGet(`/search/artist?q=${encodeURIComponent(seed)}&limit=1`);
+              const a = sr.data?.[0];
+              if (!a?.id) return null;
+              const [rel, albs, top, pls] = await Promise.all([
+                deezerGet(`/artist/${a.id}/related?limit=6`).catch(() => ({})),
+                deezerGet(`/artist/${a.id}/albums?limit=6`).catch(() => ({})),
+                deezerGet(`/artist/${a.id}/top?limit=6`).catch(() => ({})),
+                deezerGet(`/search/playlist?q=${encodeURIComponent(seed)}&limit=3`).catch(() => ({})),
+              ]);
+              return { artist: a, rel: rel.data || [], albs: albs.data || [], top: top.data || [], pls: pls.data || [] };
+            } catch {
+              return null;
+            }
+          })
+        ),
+        deezerGet("/chart/0?limit=12").catch(() => ({})),
+      ]);
+
+      for (const batch of seedBatches) {
+        if (!batch) continue;
+        const a = batch.artist;
+        usedSeeds.push(a.name);
+        for (const r of batch.rel) if (!dislikedArtists.has(normKey(r.name)) && !seenAr.has(r.id)) { seenAr.add(r.id); artists.push(r); }
+        if (!seenAr.has(a.id)) { seenAr.add(a.id); artists.push(a); }
+        for (const al of batch.albs) if (!seenAl.has(al.id)) { seenAl.add(al.id); albums.push({ ...al, artist: al.artist || { name: a.name } }); }
+        for (const tr of batch.top) if (!isBadTr(tr) && !seenT.has(tr.id)) { seenT.add(tr.id); tracks.push(tr); }
+        for (const pl of batch.pls) if (!seenP.has(pl.id)) { seenP.add(pl.id); playlists.push(pl); }
       }
       albums.sort((x, y) => String(y.release_date || "").localeCompare(String(x.release_date || "")));
 
-      const d = await deezerGet("/chart/0?limit=12");
+      const d = chartRes || {};
       for (const tr of d.tracks?.data || []) if (!isBadTr(tr) && !seenT.has(tr.id)) { seenT.add(tr.id); tracks.push(tr); }
       for (const al of d.albums?.data || []) if (!seenAl.has(al.id)) { seenAl.add(al.id); albums.push(al); }
       for (const ar of d.artists?.data || []) if (!dislikedArtists.has(normKey(ar.name)) && !seenAr.has(ar.id)) { seenAr.add(ar.id); artists.push(ar); }
@@ -2584,7 +2601,7 @@ function renderSettings() {
     <div class="settings-card">
       <div class="settings-label">Actualización remota</div>
       <div class="subtitle" style="margin-bottom:8px">
-        Versión actual: v${esc((hasAndroidBridge() && typeof window.AinsucaAndroid.getAppVersion === "function") ? window.AinsucaAndroid.getAppVersion() : "0.1.0-alpha.1")}${state.updateStatus ? " · " + esc(state.updateStatus) : ""}
+        Versión actual: v${esc((hasAndroidBridge() && typeof window.AinsucaAndroid.getAppVersion === "function") ? window.AinsucaAndroid.getAppVersion() : "0.2.0-beta.1")}${state.updateStatus ? " · " + esc(state.updateStatus) : ""}
       </div>
       <div class="pills">
         <button class="pill-btn tonal" id="btn-check-update">${state.updateChecking ? "Buscando…" : "Buscar actualización"}</button>
@@ -2595,7 +2612,7 @@ function renderSettings() {
       </div>
     </div>
     <div class="settings-card">
-      <strong>Ainsuca v0.1.0-alpha.1</strong>
+      <strong>Ainsuca v0.2.0-beta.1</strong>
       <span class="subtitle">Licencia MIT · Diseño unificado Obsidian Glass para Linux, Android APK y PWA.</span>
     </div>
   `;
@@ -2843,6 +2860,30 @@ window.onAinsucaUpdateCheck = (wrap) => {
   }
   if (state.page === "settings") renderSettings();
 };
+window.ainsucaGetDebugState = () => ({
+  page: state.page,
+  streamSource: state.streamSource,
+  exploreMode: state.exploreData?.mode || null,
+  exploreSeeds: state.exploreSeeds || [],
+  exploreCounts: state.exploreData
+    ? {
+        tracks: (state.exploreData.tracks || []).length,
+        albums: (state.exploreData.albums || []).length,
+        artists: (state.exploreData.artists || []).length,
+        playlists: (state.exploreData.playlists || []).length,
+      }
+    : null,
+  localTracks: (state.localTracks || []).length,
+  folders: (state.localFolders || []).length,
+  queueLen: (state.queue || []).length,
+  downloadsLen: (state.downloads || []).length,
+  theme: state.themePreset,
+  accent: state.accentKey,
+  playing: !!state.isPlaying,
+  updateStatus: state.updateStatus || "",
+  swWaiting: !!state.swWaiting,
+});
+
 window.onAinsucaUpdateProgress = (ev) => {
   if (ev?.status === "downloading") {
     const pct = ev.bytesTotal > 0 ? Math.round((ev.bytesDone / ev.bytesTotal) * 100) : 0;

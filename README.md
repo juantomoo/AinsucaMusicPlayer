@@ -4,7 +4,7 @@
 
 Reproductor abierto de música local, radio en vivo y streaming **100% Rust puro**, con aplicación de escritorio nativa (**`ainsuca-desktop`**), CLI/TUI completo para humanos, scripts y **agentes de IA** (**`ainsuca`**), **PWA instalable** (**`apps/ainsuca-web/`**) y **APK Android** (**`packaging/android/`**).
 
-- **Versión:** `v0.1.0-alpha.1`
+- **Versión:** `v0.2.0-beta.1`
 - **Licencia:** MIT ([LICENSE](LICENSE)) — sin dependencias GPL obligatorias (`Symphonia` MPL-2.0, `Lofty`/`ebur128`/`rusqlite`/`zbus` MIT/Apache-2.0). `Cargo.lock` versionado.
 - **PWA en línea:** https://juantomoo.github.io/AinsucaMusicPlayer/
 - **Privacidad local estricta:** en **todos** los reproductores (Escritorio, CLI, PWA y Android APK), Ainsuca **nunca escanea todo el dispositivo** buscando audio. Solo indexa y reproduce las **carpetas explícitas** que tú agregues (puedes añadir varias o quitar cualquiera sin borrar archivos).
@@ -56,6 +56,7 @@ Usa el socket Unix IPC `$XDG_RUNTIME_DIR/ainsuca.sock` (modo `0600`) para contro
 | **Reacciones y gustos** | `like`, `dislike`, `fav`, `unreact`, `taste summary\|mixes\|export\|import` |
 | **Catálogo, resolución y plugins** | `catalog charts\|search\|artist\|album\|playlist`, `resolve <artista> <título>`, `enrich`, `update check\|apply`, `plugins list\|enable\|disable\|install\|remove`, `yt search\|stream\|playlist` *(requiere plugin opcional `yt-dlp`)* |
 | **Letras y metadatos** | `lyrics get\|search\|saved\|set\|delete\|live`, `info <artist> [album]`, `discover [seeds...]` |
+| **DevTools / Agentes IA** | `ui snapshot\|screenshot\|resize\|theme\|action\|logs`, `mcp` *(servidor MCP stdio JSON-RPC 2.0)* — ver [docs/DEVTOOLS.md](docs/DEVTOOLS.md) |
 
 Ejemplos para automatización o agentes:
 
@@ -85,7 +86,7 @@ ainsuca --json open lyrics
   - Compilar APK firmado:
     ```bash
     python3 scripts/build-android-apk.py
-    adb install -r dist/Ainsuca-android-v0.1.0-alpha.1.apk
+    adb install -r dist/Ainsuca-android-v0.2.0-beta.1.apk
     ```
 
 ---
@@ -114,6 +115,7 @@ ainsuca/
 │   └── build-android-apk.py
 └── docs/
     ├── ARCHITECTURE.md
+    ├── DEVTOOLS.md
     └── TOOLCHAIN_SETUP.md
 ```
 
@@ -128,6 +130,6 @@ cargo build --release --workspace --locked
 Publicar una nueva versión en GitHub Releases:
 
 ```bash
-git tag v0.1.0-alpha.1
-git push origin v0.1.0-alpha.1
+git tag v0.2.0-beta.1
+git push origin v0.2.0-beta.1
 ```

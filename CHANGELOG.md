@@ -2,6 +2,19 @@
 
 Todos los cambios relevantes de **Ainsuca** se documentan en este archivo.
 
+## [0.2.0-beta.1] — 2026-12-30
+
+### Añadido / Mejorado
+- **DevTools y control autónomo de la GUI (`ainsuca ui` + `ainsuca mcp`):**
+  - `apps/ainsuca-desktop/src/devtools.rs`: captura PNG nativa de la ventana vía `iced::window::screenshot` (funciona en Wayland y X11 sin diálogos de permiso), `ui_snapshot` estructurado completo, `resize`, `set_theme`, `ui_action` (dispara acciones reales de UI como `check_update`, `open_explore`, `stream_search`, `radio_category`, `queue_tab`, `stage_mode`) y buffer circular `ui_logs` de eventos/toasts/errores.
+  - `apps/ainsuca-cli/src/devtools_cli.rs`: subcomandos `ainsuca ui snapshot|screenshot|resize|theme|action|logs` y servidor **MCP stdio JSON-RPC 2.0 (`ainsuca mcp`)** sin dependencias externas. Documentado en `docs/DEVTOOLS.md`.
+  - `apps/ainsuca-web/app.js`: helper `window.ainsucaGetDebugState()` para inspección automatizada (PWA `ainsuca-pwa-v12`).
+- **Servicio de reproducción en segundo plano Android (`AinsucaPlaybackService.java`):** `ForegroundService` (`mediaPlayback`) puro en Java sin AndroidX/Gradle con notificación `MediaStyle`, carátula asíncrona y botones `Anterior`/`Play-Pausa`/`Siguiente`/`Detener` para pantalla de bloqueo y ahorro de batería MIUI; permiso `POST_NOTIFICATIONS` en Android 13+. `WebView.setWebContentsDebuggingEnabled` restringido a builds `FLAG_DEBUGGABLE`.
+- **Aceleración de `Explorar`:** consultas paralelas en `core/ainsuca-online/src/deezer.rs` (`std::thread::scope` para semillas + charts + detalles en paralelo) y en `apps/ainsuca-web/app.js` (`Promise.all`).
+- **Identidad criptográfica propia y GitHub Actions Node 24:**
+  - Nuevo **keystore de producción propio** (`CN=Ainsuca Music Player`, RSA 4096) fuera del repositorio y cargado en secretos de CI. *(Nota: al actualizar desde `v0.1.0-alpha.*` firmado con el keystore local anterior de EclipseTV, se requiere una única desinstalación/reinstalación limpia en Android).*
+  - Actualizadas todas las acciones de `ci.yml`, `pages.yml` y `release.yml` a versiones compatibles con **Node 24** (`checkout@v7`, `setup-java@v6`, `upload-artifact@v7`, `download-artifact@v8`, `configure-pages@v6`, `upload-pages-artifact@v5`, `deploy-pages@v5`, `action-gh-release@v3`).
+
 ## [0.1.0-alpha.1] — 2026-12-29
 
 ### Añadido / Mejorado

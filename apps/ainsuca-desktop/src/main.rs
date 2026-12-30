@@ -1,4 +1,5 @@
 mod covers;
+mod devtools;
 mod downloads;
 mod explore;
 mod icons;
@@ -466,6 +467,7 @@ enum Message {
     },
     CheckForUpdates,
     InstallUpdate,
+    ScreenshotCaptured(window::Screenshot),
     KeyPressed(keyboard::Key, keyboard::Modifiers),
 }
 
@@ -660,6 +662,7 @@ struct AinsucaApp {
     update_installing: bool,
     update_info: Option<UpdateInfo>,
     update_status_msg: String,
+    devtools: devtools::DevToolsState,
 }
 
 fn default_db_path() -> PathBuf {
@@ -1017,6 +1020,7 @@ impl AinsucaApp {
             update_installing: false,
             update_info: None,
             update_status_msg: String::new(),
+            devtools: devtools::DevToolsState::default(),
             toast: "Listo para reproducir".into(),
         };
 
@@ -1132,7 +1136,9 @@ impl AinsucaApp {
     }
 
     fn set_toast(&mut self, msg: impl Into<String>) {
-        self.toast = msg.into();
+        let m = msg.into();
+        self.devtools.record("info", format!("toast: {m}"));
+        self.toast = m;
         self.toast_ticks = 60;
     }
 
@@ -4870,6 +4876,17 @@ impl AinsucaApp {
                     });
                 }
             }
+            Message::ScreenshotCaptured(ss) => {
+                let pending = std::mem::take(&mut self.devtools.pending_screenshots);
+                for (path_str, reply) in pending {
+                    let res = devtools::save_screenshot_png(Path::new(&path_str), &ss);
+                    match &res {
+                        Ok(_) => self.devtools.record("info", format!("screenshot: {path_str}")),
+                        Err(e) => self.devtools.record("error", format!("screenshot failed: {e}")),
+                    }
+                    let _ = reply.send(res);
+                }
+            }
             Message::KeyPressed(key, mods) => {
                 if matches!(key, keyboard::Key::Named(keyboard::key::Named::Escape)) {
                     if !self.download_modal_items.is_empty()
@@ -5208,9 +5225,18 @@ impl AinsucaApp {
                     }
                 }
                 ExternalCmd::IpcRequest { cmd, args, reply } => {
-                    let (res, t) = self.handle_ipc_request(&cmd, &args);
-                    let _ = reply.send(res);
-                    tasks.push(t);
+                    if matches!(
+                        cmd.as_str(),
+                        "screenshot" | "ui_snapshot" | "ui_logs" | "resize" | "set_theme" | "ui_action"
+                    ) {
+                        if let Some(t) = self.handle_devtools_ipc(&cmd, &args, reply) {
+                            tasks.push(t);
+                        }
+                    } else {
+                        let (res, t) = self.handle_ipc_request(&cmd, &args);
+                        let _ = reply.send(res);
+                        tasks.push(t);
+                    }
                 }
             }
         }

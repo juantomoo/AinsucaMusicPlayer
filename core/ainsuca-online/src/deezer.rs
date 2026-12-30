@@ -389,76 +389,123 @@ pub fn fetch_deezer_personalized(
         disliked_track_keys.iter().any(|d| d == &format!("{ak}::{tk}"))
     };
 
-    for seed in &clean_seeds {
-        let enc = url_encode(seed);
-        let s_val: Value = get_json(&format!("https://api.deezer.com/search/artist?q={enc}&limit=1"))
-            .unwrap_or(Value::Null);
-        let Some(first) = s_val
-            .get("data")
-            .and_then(|d| d.as_array())
-            .and_then(|a| a.first())
-        else {
-            continue;
-        };
-        let Some(artist_obj) = parse_artist(first) else {
-            continue;
-        };
-        let aid = artist_obj.id;
-        used_seeds.push(artist_obj.name.clone());
+    struct SeedBatch {
+        seed_name: String,
+        artists: Vec<CatalogArtist>,
+        albums: Vec<CatalogAlbum>,
+        tracks: Vec<CatalogTrack>,
+        playlists: Vec<CatalogPlaylist>,
+    }
 
-        // Relacionados para descubrir música afín
-        let rel_v: Value =
-            get_json(&format!("https://api.deezer.com/artist/{aid}/related?limit=6"))
-                .unwrap_or(Value::Null);
-        if let Some(arr) = rel_v.get("data").and_then(|x| x.as_array()) {
-            for r in arr.iter().filter_map(parse_artist) {
-                if !disliked_artist_keys.iter().any(|d| d == &norm_catalog_key(&r.name))
-                    && seen_art.insert(r.id)
-                {
-                    artists.push(r);
-                }
-            }
-        }
-        if seen_art.insert(artist_obj.id) {
-            artists.push(artist_obj.clone());
-        }
+    let (seed_batches, charts_res) = std::thread::scope(|s| {
+        let charts_handle = s.spawn(move || fetch_deezer_charts(limit));
+        let seed_handles: Vec<_> = clean_seeds
+            .iter()
+            .map(|seed| {
+                s.spawn(move || -> Option<SeedBatch> {
+                    let enc = url_encode(seed);
+                    let s_val: Value =
+                        get_json(&format!("https://api.deezer.com/search/artist?q={enc}&limit=1"))
+                            .unwrap_or(Value::Null);
+                    let first = s_val
+                        .get("data")
+                        .and_then(|d| d.as_array())
+                        .and_then(|a| a.first())?;
+                    let artist_obj = parse_artist(first)?;
+                    let aid = artist_obj.id;
 
-        // Álbumes del artista semilla (prioriza lanzamientos recientes)
-        let alb_v: Value =
-            get_json(&format!("https://api.deezer.com/artist/{aid}/albums?limit=6"))
-                .unwrap_or(Value::Null);
-        if let Some(arr) = alb_v.get("data").and_then(|x| x.as_array()) {
-            for al in arr
-                .iter()
-                .filter_map(|x| parse_album(x, Some((&artist_obj.name, aid))))
+                    let (rel_v, alb_v, top_v, pl_v) = std::thread::scope(|inner| {
+                        let h_rel = inner.spawn(|| {
+                            get_json(&format!("https://api.deezer.com/artist/{aid}/related?limit=6"))
+                                .unwrap_or(Value::Null)
+                        });
+                        let h_alb = inner.spawn(|| {
+                            get_json(&format!("https://api.deezer.com/artist/{aid}/albums?limit=6"))
+                                .unwrap_or(Value::Null)
+                        });
+                        let h_top = inner.spawn(|| {
+                            get_json(&format!("https://api.deezer.com/artist/{aid}/top?limit=6"))
+                                .unwrap_or(Value::Null)
+                        });
+                        let h_pl = inner.spawn(|| {
+                            get_json(&format!(
+                                "https://api.deezer.com/search/playlist?q={enc}&limit=3"
+                            ))
+                            .unwrap_or(Value::Null)
+                        });
+                        (
+                            h_rel.join().unwrap_or(Value::Null),
+                            h_alb.join().unwrap_or(Value::Null),
+                            h_top.join().unwrap_or(Value::Null),
+                            h_pl.join().unwrap_or(Value::Null),
+                        )
+                    });
+
+                    let mut b_artists = Vec::new();
+                    if let Some(arr) = rel_v.get("data").and_then(|x| x.as_array()) {
+                        b_artists.extend(arr.iter().filter_map(parse_artist));
+                    }
+                    b_artists.push(artist_obj.clone());
+
+                    let mut b_albums = Vec::new();
+                    if let Some(arr) = alb_v.get("data").and_then(|x| x.as_array()) {
+                        b_albums.extend(
+                            arr.iter()
+                                .filter_map(|x| parse_album(x, Some((&artist_obj.name, aid)))),
+                        );
+                    }
+
+                    let mut b_tracks = Vec::new();
+                    if let Some(arr) = top_v.get("data").and_then(|x| x.as_array()) {
+                        b_tracks.extend(arr.iter().filter_map(|x| parse_track(x, None)));
+                    }
+
+                    let mut b_playlists = Vec::new();
+                    if let Some(arr) = pl_v.get("data").and_then(|x| x.as_array()) {
+                        b_playlists.extend(arr.iter().filter_map(parse_playlist));
+                    }
+
+                    Some(SeedBatch {
+                        seed_name: artist_obj.name,
+                        artists: b_artists,
+                        albums: b_albums,
+                        tracks: b_tracks,
+                        playlists: b_playlists,
+                    })
+                })
+            })
+            .collect();
+
+        let batches: Vec<SeedBatch> = seed_handles
+            .into_iter()
+            .filter_map(|h| h.join().ok().flatten())
+            .collect();
+        let charts = charts_handle.join().ok().and_then(|r| r.ok());
+        (batches, charts)
+    });
+
+    for batch in seed_batches {
+        used_seeds.push(batch.seed_name);
+        for r in batch.artists {
+            if !disliked_artist_keys.iter().any(|d| d == &norm_catalog_key(&r.name))
+                && seen_art.insert(r.id)
             {
-                if seen_alb.insert(al.id) {
-                    albums.push(al);
-                }
+                artists.push(r);
             }
         }
-
-        // Canciones top del artista semilla
-        let top_v: Value =
-            get_json(&format!("https://api.deezer.com/artist/{aid}/top?limit=6"))
-                .unwrap_or(Value::Null);
-        if let Some(arr) = top_v.get("data").and_then(|x| x.as_array()) {
-            for tr in arr.iter().filter_map(|x| parse_track(x, None)) {
-                if !is_disliked(&tr.artist, &tr.title) && seen_tr.insert(tr.id) {
-                    tracks.push(tr);
-                }
+        for al in batch.albums {
+            if seen_alb.insert(al.id) {
+                albums.push(al);
             }
         }
-
-        // Playlists públicas relacionadas
-        let pl_v: Value =
-            get_json(&format!("https://api.deezer.com/search/playlist?q={enc}&limit=3"))
-                .unwrap_or(Value::Null);
-        if let Some(arr) = pl_v.get("data").and_then(|x| x.as_array()) {
-            for pl in arr.iter().filter_map(parse_playlist) {
-                if seen_pl.insert(pl.id) {
-                    playlists.push(pl);
-                }
+        for tr in batch.tracks {
+            if !is_disliked(&tr.artist, &tr.title) && seen_tr.insert(tr.id) {
+                tracks.push(tr);
+            }
+        }
+        for pl in batch.playlists {
+            if seen_pl.insert(pl.id) {
+                playlists.push(pl);
             }
         }
     }
@@ -467,7 +514,7 @@ pub fn fetch_deezer_personalized(
     albums.sort_by(|a, b| b.release_date.cmp(&a.release_date));
 
     // Completar con charts globales para descubrimiento equilibrado
-    if let Ok(charts) = fetch_deezer_charts(limit) {
+    if let Some(charts) = charts_res {
         for a in charts.artists {
             if !disliked_artist_keys.iter().any(|d| d == &norm_catalog_key(&a.name))
                 && seen_art.insert(a.id)

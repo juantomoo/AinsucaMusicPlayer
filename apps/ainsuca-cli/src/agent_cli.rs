@@ -37,8 +37,8 @@ pub fn ipc_call(socket: &Path, cmd: &str, args: Value) -> Result<Value> {
             socket.display()
         )
     })?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(12)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(12)));
     let mut writer = stream.try_clone()?;
     let payload = json!({ "cmd": cmd, "args": args });
     writeln!(writer, "{payload}")?;

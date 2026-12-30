@@ -59,12 +59,46 @@ def resolve_build_tools(sdk_dir: pathlib.Path) -> pathlib.Path:
     return preferred
 
 
+AINSUCA_SIGNING_DIR = pathlib.Path.home() / ".local" / "share" / "ainsuca-signing"
+
+
+def _read_env_file(path: pathlib.Path) -> dict[str, str]:
+    out: dict[str, str] = {}
+    if not path.is_file():
+        return out
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        out[k.strip()] = v.strip()
+    return out
+
+
 def resolve_signing() -> tuple[pathlib.Path, str, str, str]:
-    ks_env = os.environ.get("ANDROID_KEYSTORE_PATH")
-    keystore = pathlib.Path(ks_env) if ks_env else (TOOLCHAIN / "debug.keystore")
-    ks_pass = os.environ.get("ANDROID_KEYSTORE_PASS") or "android"
-    key_alias = os.environ.get("ANDROID_KEY_ALIAS") or "androiddebugkey"
-    key_pass = os.environ.get("ANDROID_KEY_PASS") or ks_pass
+    file_env = _read_env_file(AINSUCA_SIGNING_DIR / "keystore.env")
+    ks_env = os.environ.get("ANDROID_KEYSTORE_PATH") or file_env.get("ANDROID_KEYSTORE_PATH")
+    if ks_env:
+        keystore = pathlib.Path(ks_env)
+    elif (AINSUCA_SIGNING_DIR / "ainsuca-release.keystore").is_file():
+        keystore = AINSUCA_SIGNING_DIR / "ainsuca-release.keystore"
+    else:
+        keystore = TOOLCHAIN / "debug.keystore"
+    ks_pass = (
+        os.environ.get("ANDROID_KEYSTORE_PASS")
+        or file_env.get("ANDROID_KEYSTORE_PASS")
+        or "android"
+    )
+    key_alias = (
+        os.environ.get("ANDROID_KEY_ALIAS")
+        or file_env.get("ANDROID_KEY_ALIAS")
+        or "androiddebugkey"
+    )
+    key_pass = (
+        os.environ.get("ANDROID_KEY_PASS")
+        or file_env.get("ANDROID_KEY_PASS")
+        or ks_pass
+    )
     return keystore, ks_pass, key_alias, key_pass
 
 
@@ -77,7 +111,8 @@ KEYSTORE, KS_PASS, KEY_ALIAS, KEY_PASS = resolve_signing()
 
 
 def run(cmd, env=None):
-    print("+", " ".join(str(c) for c in cmd))
+    safe = [re.sub(r"^pass:.*", "pass:***", str(c)) for c in cmd]
+    print("+", " ".join(safe))
     subprocess.run([str(c) for c in cmd], check=True, env=env)
 
 

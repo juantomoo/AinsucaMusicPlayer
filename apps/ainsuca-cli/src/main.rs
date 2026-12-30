@@ -1,4 +1,5 @@
 mod agent_cli;
+mod devtools_cli;
 mod extra_cli;
 mod tui;
 
@@ -13,6 +14,7 @@ use agent_cli::{
     handle_discover, handle_folders, handle_info, handle_lyrics, handle_playlist, handle_queue,
     handle_radio, handle_stream, ipc_call, parse_seek_arg, parse_toggle_arg, print_val,
 };
+use devtools_cli::{UiCmd, handle_ui, run_mcp_server};
 use extra_cli::{
     CatalogCmd, PluginsCmd, TasteCmd, UpdateCmd, YtCmd, handle_catalog, handle_enrich,
     handle_plugins, handle_react, handle_resolve, handle_taste, handle_update, handle_yt,
@@ -285,6 +287,13 @@ enum Commands {
         #[arg(long)]
         overwrite: bool,
     },
+    /// Control y depuración autónoma de la GUI de `ainsuca-desktop` (snapshot, capturas PNG, resize, tema, acciones, logs).
+    Ui {
+        #[command(subcommand)]
+        sub: UiCmd,
+    },
+    /// Inicia el servidor MCP stdio (JSON-RPC 2.0) para controlar y depurar la GUI de Ainsuca desde agentes de IA.
+    Mcp,
 }
 
 fn default_db_path() -> PathBuf {
@@ -959,6 +968,8 @@ fn main() -> Result<()> {
         Commands::Resolve { artist, title, duration_ms } => handle_resolve(&artist, &title, duration_ms, as_json)?,
         Commands::Update { sub } => handle_update(sub, as_json)?,
         Commands::Enrich { target, overwrite } => handle_enrich(&db_path, &target, overwrite, as_json)?,
+        Commands::Ui { sub } => handle_ui(&socket, sub, as_json)?,
+        Commands::Mcp => run_mcp_server(&socket)?,
     }
 
     Ok(())

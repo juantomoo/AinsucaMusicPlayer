@@ -105,7 +105,9 @@ public class MainActivity extends Activity {
     private String currentTitle = "";
     private String currentArtist = "";
     private String currentAlbum = "";
+    private String currentArtworkUrl = "";
     private String currentSrc = "";
+    private boolean notifPermissionAsked = false;
     private final float[] eqGainsDb = new float[10];
     private boolean webReady = false;
     private volatile boolean isScanning = false;
@@ -128,6 +130,7 @@ public class MainActivity extends Activity {
             if (mediaPlayer.isPlaying()) {
                 mediaPlayer.pause();
                 applyMediaSessionState(PlaybackState.STATE_PAUSED);
+                syncForegroundService(false);
                 emitNativeState("paused", null);
             }
         } else if (focusChange == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK) {
@@ -147,6 +150,10 @@ public class MainActivity extends Activity {
         setVolumeControlStream(AudioManager.STREAM_MUSIC);
         audioManager = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
         setupMediaSession();
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.KITKAT) {
+            boolean debuggable = (getApplicationInfo().flags & android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0;
+            WebView.setWebContentsDebuggingEnabled(debuggable);
+        }
 
         Window w = getWindow();
         w.setStatusBarColor(Color.parseColor("#060605"));
@@ -321,9 +328,48 @@ public class MainActivity extends Activity {
                 }
             });
             mediaSession.setActive(true);
+            AinsucaPlaybackService.attach(mediaSession.getSessionToken(), action -> {
+                if (AinsucaPlaybackService.ACTION_PREV.equals(action)) {
+                    sendJsEvent("prev");
+                } else if (AinsucaPlaybackService.ACTION_NEXT.equals(action)) {
+                    sendJsEvent("next");
+                } else if (AinsucaPlaybackService.ACTION_TOGGLE.equals(action)) {
+                    mainHandler.post(() -> {
+                        if (mediaPlayer != null && isPrepared && mediaPlayer.isPlaying()) {
+                            pauseNative();
+                        } else {
+                            resumeNative();
+                        }
+                    });
+                } else if (AinsucaPlaybackService.ACTION_STOP.equals(action)) {
+                    stopNative();
+                }
+            });
         } catch (Exception e) {
             Log.w(TAG, "No se pudo iniciar MediaSession: " + e.getMessage());
         }
+    }
+
+    private void maybeRequestNotificationPermission() {
+        if (notifPermissionAsked || Build.VERSION.SDK_INT < 33) return;
+        notifPermissionAsked = true;
+        try {
+            if (checkSelfPermission("android.permission.POST_NOTIFICATIONS")
+                    != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, 1003);
+            }
+        } catch (Exception ignored) { }
+    }
+
+    private void syncForegroundService(boolean playing) {
+        AinsucaPlaybackService.syncState(
+                getApplicationContext(),
+                currentTitle,
+                currentArtist,
+                currentAlbum,
+                currentArtworkUrl,
+                playing
+        );
     }
 
     private void updateMediaSessionMetadata(long durationMs) {
@@ -488,9 +534,11 @@ public class MainActivity extends Activity {
                         pendingSeekMs = 0;
                     }
                     player.start();
+                    maybeRequestNotificationPermission();
                     long dur = currentIsLive ? 0L : Math.max(0L, player.getDuration());
                     updateMediaSessionMetadata(dur);
                     applyMediaSessionState(PlaybackState.STATE_PLAYING);
+                    syncForegroundService(true);
                     emitNativeState("playing", null);
                     mainHandler.removeCallbacks(progressTicker);
                     mainHandler.postDelayed(progressTicker, 300);
@@ -501,6 +549,7 @@ public class MainActivity extends Activity {
                     if (player != mediaPlayer) return;
                     mainHandler.removeCallbacks(progressTicker);
                     applyMediaSessionState(PlaybackState.STATE_PAUSED);
+                    syncForegroundService(false);
                     emitNativeState("ended", null);
                 });
 
@@ -554,6 +603,7 @@ public class MainActivity extends Activity {
                 mediaPlayer.pause();
                 mainHandler.removeCallbacks(progressTicker);
                 applyMediaSessionState(PlaybackState.STATE_PAUSED);
+                syncForegroundService(false);
                 emitNativeState("paused", null);
             }
         });
@@ -573,6 +623,7 @@ public class MainActivity extends Activity {
             requestFocus();
                 mediaPlayer.start();
                 applyMediaSessionState(PlaybackState.STATE_PLAYING);
+                syncForegroundService(true);
                 emitNativeState("playing", null);
                 mainHandler.removeCallbacks(progressTicker);
                 mainHandler.postDelayed(progressTicker, 300);
@@ -584,6 +635,7 @@ public class MainActivity extends Activity {
         mainHandler.post(() -> {
             releasePlayer();
             applyMediaSessionState(PlaybackState.STATE_STOPPED);
+            AinsucaPlaybackService.stopService(getApplicationContext());
             emitNativeState("paused", null);
         });
     }
@@ -1366,6 +1418,11 @@ public class MainActivity extends Activity {
         }
 
         @JavascriptInterface
+        public void setCurrentArtwork(String artworkUrl) {
+            currentArtworkUrl = (artworkUrl == null) ? "" : artworkUrl.trim();
+        }
+
+        @JavascriptInterface
         public void playMedia(String src, String title, String artist, String album, boolean isLive, double startSec) {
             startNativePlayback(src, title, artist, album, isLive, startSec, null, null);
         }
@@ -1593,7 +1650,7 @@ public class MainActivity extends Activity {
             try {
                 return getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
             } catch (Exception e) {
-                return "0.1.0-alpha.1";
+                return "0.2.0-beta.1";
             }
         }
 
@@ -2167,6 +2224,8 @@ public class MainActivity extends Activity {
     @Override
     protected void onDestroy() {
         releasePlayer();
+        AinsucaPlaybackService.detach();
+        AinsucaPlaybackService.stopService(getApplicationContext());
         if (audioManager != null) {
             try {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && focusRequest != null) {

@@ -12,7 +12,7 @@ jobs:
   linux-release:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Instalar dependencias de sistema
         run: |
@@ -46,7 +46,7 @@ jobs:
           sha256sum "${PKG}.tar.gz" > "${PKG}.tar.gz.sha256"
 
       - name: Subir artefacto Linux
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: linux-release
           path: |
@@ -57,10 +57,10 @@ jobs:
   android-release:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Configurar JDK 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: "17"
@@ -104,7 +104,7 @@ jobs:
         run: rm -f "$RUNNER_TEMP/ainsuca.keystore"
 
       - name: Subir artefacto Android
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: android-release
           path: |
@@ -118,13 +118,13 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Descargar artefactos de release
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: release-assets
           merge-multiple: true
 
       - name: Publicar en GitHub Releases
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           files: release-assets/*
           prerelease: false

@@ -55,7 +55,7 @@ dependencies = [
 
 [[package]]
 name = "ainsuca-audio"
-version = "0.1.0-alpha.1"
+version = "0.2.0-beta.1"
 dependencies = [
  "ebur128",
  "symphonia",
@@ -64,7 +64,7 @@ dependencies = [
 
 [[package]]
 name = "ainsuca-cli"
-version = "0.1.0-alpha.1"
+version = "0.2.0-beta.1"
 dependencies = [
  "ainsuca-audio",
  "ainsuca-library",
@@ -80,7 +80,7 @@ dependencies = [
 
 [[package]]
 name = "ainsuca-desktop"
-version = "0.1.0-alpha.1"
+version = "0.2.0-beta.1"
 dependencies = [
  "ainsuca-audio",
  "ainsuca-library",
@@ -96,7 +96,7 @@ dependencies = [
 
 [[package]]
 name = "ainsuca-library"
-version = "0.1.0-alpha.1"
+version = "0.2.0-beta.1"
 dependencies = [
  "lofty",
  "rusqlite",
@@ -108,7 +108,7 @@ dependencies = [
 
 [[package]]
 name = "ainsuca-online"
-version = "0.1.0-alpha.1"
+version = "0.2.0-beta.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -118,7 +118,7 @@ dependencies = [
 
 [[package]]
 name = "ainsuca-queue"
-version = "0.1.0-alpha.1"
+version = "0.2.0-beta.1"
 dependencies = [
  "serde",
  "thiserror 2.0.24",
