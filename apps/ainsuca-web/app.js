@@ -12,20 +12,56 @@ const EQ_PRESETS = {
   Vocal: [-2, -1.5, 0, 2, 4, 4, 3, 1, 0, -1],
   Electrónica: [5, 4, 2, 0, -1.5, 0.5, 2, 3.5, 4.5, 4],
 };
-const ACCENTS = {
-  Ámbar: "#f0a848",
-  Esmeralda: "#34d399",
-  Coral: "#f87171",
-  Cielo: "#38bdf8",
-  Amatista: "#a78bfa",
-  Crema: "#f7f4ef",
+const THEMES = {
+  obsidian: "Obsidian",
+  oled: "OLED puro",
+  emerald: "Esmeralda",
+  violet: "Amatista",
+  slate: "Pizarra",
+  sepia: "Sepia oscuro",
 };
+const ACCENTS = {
+  amber: { label: "Ámbar", hex: "#f59e0b", light: "#fccd5e", soft: "rgba(245,158,11,0.18)" },
+  emerald: { label: "Esmeralda", hex: "#25c78b", light: "#6be8b8", soft: "rgba(37,199,139,0.18)" },
+  coral: { label: "Coral", hex: "#f46363", light: "#fd9c94", soft: "rgba(244,99,99,0.18)" },
+  violet: { label: "Violeta", hex: "#a855f7", light: "#cb94fc", soft: "rgba(168,85,247,0.18)" },
+  cyan: { label: "Cian", hex: "#26bee4", light: "#7adef7", soft: "rgba(38,190,228,0.18)" },
+  cream: { label: "Crema", hex: "#f1e9da", light: "#fcf9f1", soft: "rgba(241,233,218,0.18)" },
+};
+const CARD_STYLES = { open: "Abierto", tonal: "Tonal", bordered: "Con borde" };
+const RADIUS_PRESETS = { sharp: "Rectas", normal: "Normales", round: "Suaves" };
+const MUSICMP3_CATS = [
+  ["top", "Destacados"],
+  ["new", "Nuevos"],
+  ["rock", "Rock"],
+  ["post-punk", "Post-Punk"],
+  ["ambient", "Ambient"],
+  ["electronic", "Electrónica"],
+  ["bolero", "Bolero"],
+  ["salsa", "Salsa"],
+  ["metal", "Metal"],
+  ["jazz", "Jazz"],
+  ["latin", "Latino"],
+];
+
+const hasAndroidBridge = () => typeof window.AinsucaAndroid === "object" && window.AinsucaAndroid !== null;
+const hasNativeAudio = () => hasAndroidBridge() && typeof window.AinsucaAndroid.hasNativeAudio === "function" && window.AinsucaAndroid.hasNativeAudio();
+const hasNativeSources = () => hasAndroidBridge() && typeof window.AinsucaAndroid.hasNativeSources === "function" && window.AinsucaAndroid.hasNativeSources();
+
+function loadAccentKey() {
+  const saved = localStorage.getItem("ainsuca.accentKey");
+  if (saved && ACCENTS[saved]) return saved;
+  const hex = (localStorage.getItem("ainsuca.accent") || "").toLowerCase();
+  const match = Object.entries(ACCENTS).find(([, v]) => v.hex.toLowerCase() === hex);
+  return match ? match[0] : "amber";
+}
 
 const state = {
   page: "local",
   stage: "cover",
   radioCat: "colombia",
-  streamSource: "audius",
+  streamSource: hasNativeSources() ? "musicmp3" : "audius",
+  musicMp3Cat: "new",
   radioItems: [],
   streamItems: [],
   remoteAlbum: null,
@@ -34,6 +70,7 @@ const state = {
   queue: [],
   queueIdx: -1,
   shuffle: false,
+  repeat: "off", // 'off' | 'all' | 'one'
   now: null,
   isPlaying: false,
   nativeLoaded: false,
@@ -44,13 +81,16 @@ const state = {
   lyrics: null,
   lyricsLoading: false,
   eqGains: JSON.parse(localStorage.getItem("ainsuca.eq") || "[0,0,0,0,0,0,0,0,0,0]"),
-  accent: localStorage.getItem("ainsuca.accent") || "#f0a848",
+  themePreset: localStorage.getItem("ainsuca.theme") || "obsidian",
+  accentKey: loadAccentKey(),
+  cardStyle: localStorage.getItem("ainsuca.cardStyle") || "tonal",
+  radiusPreset: localStorage.getItem("ainsuca.radius") || "normal",
+  backdropEnabled: localStorage.getItem("ainsuca.backdropEnabled") !== "0",
+  haloIntensity: parseFloat(localStorage.getItem("ainsuca.halo") || "0.9"),
   darkness: parseFloat(localStorage.getItem("ainsuca.darkness") || "0.78"),
 };
 
 const AUDIO_EXT_RE = /\.(mp3|flac|ogg|opus|m4a|aac|wav|alac|aiff)$/i;
-const hasAndroidBridge = () => typeof window.AinsucaAndroid === "object" && window.AinsucaAndroid !== null;
-const hasNativeAudio = () => hasAndroidBridge() && typeof window.AinsucaAndroid.hasNativeAudio === "function" && window.AinsucaAndroid.hasNativeAudio();
 
 function saveSession() {
   try {
@@ -61,10 +101,33 @@ function saveSession() {
       queue: serializableQ,
       queueIdx: idx,
       now: state.now && !state.now.url?.startsWith("blob:") ? state.now : null,
-      positionSec: Number.isFinite(audio.currentTime) ? audio.currentTime : 0,
+      positionSec: hasNativeAudio() ? state.curSec : (Number.isFinite(audio.currentTime) ? audio.currentTime : 0),
       shuffle: state.shuffle,
+      repeat: state.repeat,
     }));
   } catch { /* quota */ }
+}
+
+function syncRepeatUi() {
+  const btn = document.getElementById("btn-repeat");
+  const icAll = document.getElementById("icon-repeat");
+  const icOne = document.getElementById("icon-repeat-one");
+  if (!btn || !icAll || !icOne) return;
+  btn.classList.toggle("active", state.repeat !== "off");
+  icAll.classList.toggle("hidden", state.repeat === "one");
+  icOne.classList.toggle("hidden", state.repeat !== "one");
+  btn.title = state.repeat === "one"
+    ? "Repetición: Una canción"
+    : state.repeat === "all"
+      ? "Repetición: Lista"
+      : "Repetición: Desactivada";
+}
+
+function cycleRepeat() {
+  state.repeat = state.repeat === "off" ? "all" : state.repeat === "all" ? "one" : "off";
+  syncRepeatUi();
+  saveSession();
+  toast(state.repeat === "one" ? "Repetir canción" : state.repeat === "all" ? "Repetir lista" : "Repetición desactivada");
 }
 
 function restoreSession() {
@@ -73,7 +136,9 @@ function restoreSession() {
     if (!raw) return;
     const s = JSON.parse(raw);
     state.shuffle = Boolean(s.shuffle);
+    state.repeat = s.repeat === "all" || s.repeat === "one" ? s.repeat : "off";
     document.getElementById("btn-shuffle")?.classList.toggle("active", state.shuffle);
+    syncRepeatUi();
     if (Array.isArray(s.queue) && s.queue.length) {
       state.queue = s.queue;
       state.queueIdx = typeof s.queueIdx === "number" ? s.queueIdx : 0;
@@ -139,8 +204,16 @@ let vizRaf = 0;
 let deferredInstall = null;
 
 function applyPrefs() {
-  document.documentElement.style.setProperty("--accent", state.accent);
+  const acc = ACCENTS[state.accentKey] || ACCENTS.amber;
+  document.documentElement.dataset.theme = state.themePreset;
+  document.documentElement.dataset.cardStyle = state.cardStyle;
+  document.documentElement.dataset.radius = state.radiusPreset;
+  document.documentElement.style.setProperty("--accent", acc.hex);
+  document.documentElement.style.setProperty("--accent-light", acc.light);
+  document.documentElement.style.setProperty("--accent-soft", acc.soft);
   document.documentElement.style.setProperty("--backdrop-darkness", String(state.darkness));
+  document.documentElement.style.setProperty("--halo-intensity", String(state.haloIntensity));
+  updateAmbientBg();
 }
 applyPrefs();
 
@@ -180,10 +253,29 @@ function syncPlayIcon(playing) {
 function syncProgressUi(cur, dur) {
   state.curSec = cur;
   state.durSec = dur;
-  document.getElementById("time-cur").textContent = state.now?.isLive ? "LIVE" : fmtTime(cur);
-  document.getElementById("time-dur").textContent = state.now?.isLive ? "∞" : fmtTime(dur);
-  if (dur > 0) {
-    document.getElementById("seek-slider").value = String(Math.round((cur / dur) * 1000));
+  const isLive = Boolean(state.now?.isLive);
+  const tCur = document.getElementById("time-cur");
+  const tDur = document.getElementById("time-dur");
+  tCur.textContent = isLive ? "LIVE" : fmtTime(cur);
+  tCur.classList.toggle("live", isLive);
+  tDur.textContent = isLive ? "∞" : fmtTime(dur);
+
+  const ratio = !isLive && dur > 0 ? Math.max(0, Math.min(1, cur / dur)) : 0;
+  const pct = (ratio * 100).toFixed(2) + "%";
+  const fill = document.getElementById("moodbar-fill");
+  const cursor = document.getElementById("moodbar-cursor");
+  const live = document.getElementById("moodbar-live");
+  if (fill) {
+    fill.classList.toggle("hidden", isLive);
+    fill.style.width = pct;
+  }
+  if (cursor) {
+    cursor.classList.toggle("hidden", isLive);
+    cursor.style.left = pct;
+  }
+  if (live) live.classList.toggle("hidden", !isLive);
+  if (!isLive && dur > 0) {
+    document.getElementById("seek-slider").value = String(Math.round(ratio * 1000));
   }
   if (state.page === "now" && state.stage === "lyrics" && state.lyrics?.synced) {
     const cues = state.lyrics.cues;
@@ -218,7 +310,7 @@ window.onAinsucaNativeState = (ev) => {
   } else if (ev.state === "ended") {
     syncPlayIcon(false);
     state.nativeLoaded = false;
-    if (!state.now?.isLive) nextTrack();
+    if (!state.now?.isLive) handleTrackEnded();
   } else if (ev.state === "error") {
     syncPlayIcon(false);
     state.nativeLoaded = false;
@@ -247,7 +339,39 @@ window.onAinsucaNativeAction = (action) => {
   else if (action === "prev") prevTrack();
 };
 
+const _nativeReqs = new Map();
+let _nativeReqSeq = 1;
+function callNativeCatalog(fn) {
+  return new Promise((resolve, reject) => {
+    const id = _nativeReqSeq++;
+    const timer = setTimeout(() => {
+      _nativeReqs.delete(id);
+      reject(new Error("Tiempo de espera agotado"));
+    }, 20000);
+    _nativeReqs.set(id, { resolve, reject, timer });
+    fn(id);
+  });
+}
+function settleNativeReq(wrap) {
+  const entry = _nativeReqs.get(wrap?.reqId);
+  if (!entry) return;
+  clearTimeout(entry.timer);
+  _nativeReqs.delete(wrap.reqId);
+  if (wrap.error) entry.reject(new Error(wrap.error));
+  else entry.resolve(wrap.data || []);
+}
+window.onAinsucaNativeCatalog = settleNativeReq;
+window.onAinsucaNativeAlbum = settleNativeReq;
+
 window.ainsucaNavigate = (page) => navigate(page);
+window.ainsucaOpenStreamSource = (src) => {
+  if (["musicmp3", "soundcloud", "audius", "hearthis", "archive"].includes(src)) {
+    state.streamSource = src;
+    state.remoteAlbum = null;
+    navigate("streaming");
+    loadStreaming();
+  }
+};
 
 function updateMediaSession() {
   if (!("mediaSession" in navigator) || !state.now) return;
@@ -273,19 +397,38 @@ function playItem(item, startAtSec = 0) {
   state.now = item;
   state.pendingSeekSec = 0;
   state.curSec = startAtSec > 0 ? startAtSec : 0;
-  state.durSec = 0;
+  state.durSec = item.duration || 0;
   if (hasNativeAudio()) {
-    const targetSrc = item.docUri || item.url;
     state.nativeLoaded = true;
     window.AinsucaAndroid.setEqGains(JSON.stringify(state.eqGains));
-    window.AinsucaAndroid.playMedia(
-      targetSrc,
-      item.title || "Ainsuca",
-      item.artist || "",
-      item.album || "",
-      Boolean(item.isLive),
-      startAtSec > 0 ? startAtSec : 0
-    );
+    if (item.scTranscoding && typeof window.AinsucaAndroid.playSoundCloud === "function") {
+      window.AinsucaAndroid.playSoundCloud(
+        item.scTranscoding,
+        item.title || "SoundCloud",
+        item.artist || "",
+        item.album || ""
+      );
+    } else if ((item.referer || item.userAgent) && typeof window.AinsucaAndroid.playMediaWithHeaders === "function") {
+      window.AinsucaAndroid.playMediaWithHeaders(
+        item.docUri || item.url,
+        item.title || "Ainsuca",
+        item.artist || "",
+        item.album || "",
+        Boolean(item.isLive),
+        startAtSec > 0 ? startAtSec : 0,
+        item.referer || "",
+        item.userAgent || ""
+      );
+    } else {
+      window.AinsucaAndroid.playMedia(
+        item.docUri || item.url,
+        item.title || "Ainsuca",
+        item.artist || "",
+        item.album || "",
+        Boolean(item.isLive),
+        startAtSec > 0 ? startAtSec : 0
+      );
+    }
     syncPlayIcon(true);
   } else {
     audio.removeAttribute("crossorigin");
@@ -302,6 +445,7 @@ function playItem(item, startAtSec = 0) {
       toast(`No se pudo reproducir: ${err.message || item.title}`);
     });
   }
+  syncProgressUi(state.curSec, state.now?.isLive ? 0 : (state.durSec || 0));
   updateMiniPlayer();
   updateAmbientBg();
   updateMediaSession();
@@ -314,16 +458,23 @@ function playItem(item, startAtSec = 0) {
 function updateMiniPlayer() {
   const titleEl = document.getElementById("mini-title");
   const artistEl = document.getElementById("mini-artist");
+  const badgeEl = document.getElementById("mini-badge");
   const cov = document.getElementById("mini-cover");
   if (!state.now) {
     titleEl.textContent = "Ainsuca listo";
-    artistEl.textContent = "Elige radio, streaming o archivos locales";
+    artistEl.textContent = "Biblioteca local · Stream · Radio";
+    if (badgeEl) badgeEl.classList.add("hidden");
     cov.style.backgroundImage = "";
     cov.textContent = "A";
     return;
   }
   titleEl.textContent = state.now.title;
   artistEl.textContent = state.now.isLive ? `EN VIVO · ${state.now.artist}` : state.now.artist;
+  if (badgeEl) {
+    const label = state.now.isLive ? "EN VIVO" : state.now.isLocal ? "LOCAL" : (state.now.source || "STREAM").toUpperCase();
+    badgeEl.textContent = label;
+    badgeEl.className = `mini-badge ${state.now.isLive ? "live" : state.now.isLocal ? "" : "remote"}`;
+  }
   if (state.now.art) {
     cov.style.backgroundImage = `url("${state.now.art}")`;
     cov.textContent = "";
@@ -335,8 +486,30 @@ function updateMiniPlayer() {
 
 function updateAmbientBg() {
   const bg = document.getElementById("ambient-bg");
-  if (state.now?.art) bg.style.backgroundImage = `url("${state.now.art}")`;
-  else bg.style.backgroundImage = "";
+  if (!bg) return;
+  if (state.backdropEnabled && state.now?.art) {
+    bg.style.backgroundImage = `url("${state.now.art}")`;
+    bg.classList.add("has-art");
+  } else {
+    bg.style.backgroundImage = "";
+    bg.classList.remove("has-art");
+  }
+}
+
+function handleTrackEnded() {
+  if (!state.now || state.now.isLive) return;
+  if (state.repeat === "one") {
+    playItem(state.now, 0);
+    return;
+  }
+  if (state.queue.length === 0) return;
+  if (state.shuffle) {
+    nextTrack();
+    return;
+  }
+  if (state.queueIdx + 1 < state.queue.length || state.repeat === "all") {
+    nextTrack();
+  }
 }
 
 function prevTrack() {
@@ -483,15 +656,29 @@ function renderRadio() {
   );
 }
 
-// --- Streaming abierto (Audius / HearThis / Archive.org) ---
+// --- Streaming (MusicMP3 ★ + SoundCloud en APK nativo; Audius / HearThis / Archive.org en todas) ---
 async function loadStreaming(query = "") {
   state.remoteAlbum = null;
   const el = document.getElementById("view-streaming");
-  el.innerHTML = streamHeaderHtml() + `<div class="empty">Cargando catálogo abierto…</div>`;
+  el.innerHTML = streamHeaderHtml() + `<div class="empty">Cargando catálogo de streaming…</div>`;
   bindStreamFilters();
   try {
     let items = [];
-    if (state.streamSource === "audius") {
+    if (state.streamSource === "musicmp3") {
+      if (!hasNativeSources()) {
+        throw new Error("MusicMP3 requiere cabeceras HTTP bloqueadas por navegadores. Úsala en Ainsuca Android APK o Ainsuca Linux.");
+      }
+      items = await callNativeCatalog((id) =>
+        window.AinsucaAndroid.fetchMusicMp3Catalog(id, state.musicMp3Cat, query || "", 36)
+      );
+    } else if (state.streamSource === "soundcloud") {
+      if (!hasNativeSources()) {
+        throw new Error("SoundCloud APIv2 requiere la APK Android o Ainsuca Linux (bloqueado por CORS en navegador).");
+      }
+      items = await callNativeCatalog((id) =>
+        window.AinsucaAndroid.fetchSoundCloudCatalog(id, query || "", 24)
+      );
+    } else if (state.streamSource === "audius") {
       const host = "https://discoveryprovider.audius.co";
       const url = query
         ? `${host}/v1/tracks/search?query=${encodeURIComponent(query)}&app_name=ainsuca`
@@ -501,6 +688,7 @@ async function loadStreaming(query = "") {
         title: t.title,
         artist: t.user?.name || "Audius",
         album: t.genre || "Audius",
+        source: "Audius",
         art: t.artwork?.["480x480"] || t.artwork?.["150x150"] || "",
         url: `${host}/v1/tracks/${t.id}/stream?app_name=ainsuca`,
         duration: t.duration || 0,
@@ -516,6 +704,7 @@ async function loadStreaming(query = "") {
         title: t.title,
         artist: t.user?.username || "HearThis",
         album: t.genre || "Mix",
+        source: "HearThis",
         art: t.artwork_url || t.thumb || "",
         url: t.stream_url,
         duration: Number(t.duration || 0),
@@ -530,6 +719,7 @@ async function loadStreaming(query = "") {
       const j = await (await fetch(url)).json();
       items = (j.response?.docs || []).map((d) => ({
         id: d.identifier,
+        source: "Archive.org",
         title: d.title || d.identifier,
         artist: Array.isArray(d.creator) ? d.creator[0] : (d.creator || "Archive.org"),
         album: "Archive.org",
@@ -538,7 +728,7 @@ async function loadStreaming(query = "") {
         isLive: false,
       }));
     }
-    state.streamItems = items;
+    state.streamItems = Array.isArray(items) ? items : [];
     renderStreaming();
   } catch (e) {
     el.innerHTML = streamHeaderHtml() + `<div class="error-txt">Error cargando streaming: ${esc(e.message)}</div>`;
@@ -546,24 +736,32 @@ async function loadStreaming(query = "") {
   }
 }
 
-async function openArchiveAlbum(album) {
+async function openRemoteAlbum(album) {
   const el = document.getElementById("view-streaming");
-  el.innerHTML = `<div class="empty">Cargando pistas de «${esc(album.title)}»…</div>`;
+  el.innerHTML = `<div class="empty">Cargando canciones de «${esc(album.title)}»…</div>`;
   try {
-    const j = await (await fetch(`https://archive.org/metadata/${encodeURIComponent(album.id)}`)).json();
-    const tracks = (j.files || [])
-      .filter((f) => /\.(mp3|ogg|flac|m4a|opus)$/i.test(f.name || ""))
-      .slice(0, 60)
-      .map((f) => ({
-        title: f.title || f.name.replace(/\.[^.]+$/, ""),
-        artist: f.artist || album.artist,
-        album: album.title,
-        art: album.art,
-        url: `https://archive.org/download/${encodeURIComponent(album.id)}/${encodeURIComponent(f.name)}`,
-        kind: "track",
-        isLive: false,
-      }));
-    state.remoteAlbum = { album, tracks };
+    let tracks = [];
+    if (album.source === "MusicMP3" && hasNativeSources()) {
+      tracks = await callNativeCatalog((id) =>
+        window.AinsucaAndroid.fetchMusicMp3Album(id, album.id, album.artist || "", album.title || "", album.art || "")
+      );
+    } else {
+      const j = await (await fetch(`https://archive.org/metadata/${encodeURIComponent(album.id)}`)).json();
+      tracks = (j.files || [])
+        .filter((f) => /\.(mp3|ogg|flac|m4a|opus)$/i.test(f.name || ""))
+        .slice(0, 60)
+        .map((f) => ({
+          title: f.title || f.name.replace(/\.[^.]+$/, ""),
+          artist: f.artist || album.artist,
+          album: album.title,
+          source: "Archive.org",
+          art: album.art,
+          url: `https://archive.org/download/${encodeURIComponent(album.id)}/${encodeURIComponent(f.name)}`,
+          kind: "track",
+          isLive: false,
+        }));
+    }
+    state.remoteAlbum = { album, tracks: Array.isArray(tracks) ? tracks : [] };
     renderStreaming();
   } catch (e) {
     toast(`Error abriendo álbum: ${e.message}`);
@@ -572,12 +770,26 @@ async function openArchiveAlbum(album) {
 }
 
 function streamHeaderHtml() {
-  const srcs = [["audius", "Audius"], ["hearthis", "HearThis"], ["archive", "Archive.org"]];
+  const srcs = hasNativeSources()
+    ? [["musicmp3", "MusicMP3", true], ["soundcloud", "SoundCloud", false], ["audius", "Audius", false], ["hearthis", "HearThis", false], ["archive", "Archive.org", false]]
+    : [["audius", "Audius", false], ["hearthis", "HearThis", false], ["archive", "Archive.org", false]];
+  const subtitle = hasNativeSources()
+    ? "MusicMP3 ★ · SoundCloud · Audius · HearThis.at · Archive.org"
+    : "Audius · HearThis.at · Archive.org (MusicMP3 y SoundCloud activos en APK Android / Linux)";
+  const subCats = state.streamSource === "musicmp3"
+    ? `<div class="pills">${MUSICMP3_CATS.map(([k, l]) =>
+        `<button class="pill-btn tonal ${state.musicMp3Cat === k ? "accent" : ""}" data-m3cat="${k}">${l}</button>`
+      ).join("")}</div>`
+    : "";
   return `
     <div class="view-header">
-      <div><h1>Streaming abierto</h1><div class="subtitle">Audius · HearThis.at · Archive.org (compatible con navegador y APK)</div></div>
+      <div><h1>Streaming</h1><div class="subtitle">${subtitle}</div></div>
+      <button class="pill-btn tonal" id="btn-reload-stream">Recargar</button>
     </div>
-    <div class="pills">${srcs.map(([k, l]) => `<button class="pill-btn ${state.streamSource === k ? "active" : ""}" data-ssrc="${k}">${l}</button>`).join("")}</div>
+    <div class="pills">${srcs.map(([k, l, star]) =>
+      `<button class="pill-btn ${star ? "star" : ""} ${state.streamSource === k ? "active" : ""}" data-ssrc="${k}">${l}</button>`
+    ).join("")}</div>
+    ${subCats}
   `;
 }
 function bindStreamFilters() {
@@ -587,6 +799,13 @@ function bindStreamFilters() {
       loadStreaming();
     })
   );
+  document.querySelectorAll("[data-m3cat]").forEach((b) =>
+    b.addEventListener("click", () => {
+      state.musicMp3Cat = b.dataset.m3cat;
+      loadStreaming();
+    })
+  );
+  document.getElementById("btn-reload-stream")?.addEventListener("click", () => loadStreaming());
 }
 function renderStreaming() {
   const el = document.getElementById("view-streaming");
@@ -594,14 +813,22 @@ function renderStreaming() {
     const { album, tracks } = state.remoteAlbum;
     el.innerHTML = `
       <div class="view-header">
-        <button class="pill-btn" id="btn-back-stream">← Volver</button>
-        <div style="flex:1"><h1 style="font-size:18px">${esc(album.title)}</h1><div class="subtitle">${esc(album.artist)} · ${tracks.length} canciones</div></div>
+        <button class="pill-btn tonal" id="btn-back-stream">← Volver a ${esc(album.source || "Stream")}</button>
       </div>
-      ${tracks.map((t, i) => `
-        <div class="list-row" data-aidx="${i}">
+      <div class="album-hero">
+        ${coverHtml(album.art, album.title)}
+        <div style="min-width:0;flex:1">
+          <div class="badge">${esc((album.source || "STREAM").toUpperCase())} · ÁLBUM</div>
+          <h1 style="margin:6px 0 3px;font-size:19px">${esc(album.title)}</h1>
+          <div class="subtitle">${esc(album.artist)} · ${tracks.length} canciones</div>
+        </div>
+      </div>
+      ${tracks.length ? tracks.map((t, i) => `
+        <div class="list-row ${state.now?.url === t.url ? "active" : ""}" data-aidx="${i}">
           <span class="idx">${i + 1}</span>
           <div class="grow"><div class="card-title">${esc(t.title)}</div><div class="card-sub">${esc(t.artist)}</div></div>
-        </div>`).join("")}
+          <span class="dur">${t.duration > 0 ? fmtTime(t.duration) : "MP3"}</span>
+        </div>`).join("") : `<div class="empty">No se encontraron canciones en este álbum.</div>`}
     `;
     document.getElementById("btn-back-stream").addEventListener("click", () => {
       state.remoteAlbum = null;
@@ -614,19 +841,24 @@ function renderStreaming() {
   }
   el.innerHTML =
     streamHeaderHtml() +
-    `<div class="grid">${state.streamItems.map((it, i) => `
-      <button class="card vertical ${state.now?.url === it.url ? "playing" : ""}" data-sidx="${i}">
-        ${coverHtml(it.art, it.title)}
-        <div class="card-title">${esc(it.title)}</div>
-        <div class="card-sub">${esc(it.artist)}</div>
-        <span class="badge">${it.kind === "album" ? "ÁLBUM" : "CANCIÓN"}</span>
-      </button>`).join("")}</div>`;
+    (state.streamItems.length
+      ? `<div class="grid">${state.streamItems.map((it, i) => `
+          <button class="card vertical ${state.now?.url === it.url ? "playing" : ""}" data-sidx="${i}">
+            ${coverHtml(it.art, it.title)}
+            <div class="card-title">${esc(it.title)}</div>
+            <div class="card-sub">${esc(it.artist)}${it.source ? " · " + esc(it.source) : ""}</div>
+            <span class="badge ${it.kind === "album" ? "" : "track"}">${it.kind === "album" ? "ÁLBUM" : "CANCIÓN"}</span>
+          </button>`).join("")}</div>`
+      : `<div class="empty">No se encontraron resultados. Prueba otra búsqueda o categoría.</div>`);
   bindStreamFilters();
   el.querySelectorAll("[data-sidx]").forEach((b) =>
     b.addEventListener("click", () => {
       const it = state.streamItems[Number(b.dataset.sidx)];
-      if (it.kind === "album") openArchiveAlbum(it);
-      else setQueueAndPlay(state.streamItems.filter((x) => x.kind === "track"), state.streamItems.filter((x) => x.kind === "track").indexOf(it));
+      if (it.kind === "album") openRemoteAlbum(it);
+      else {
+        const tracks = state.streamItems.filter((x) => x.kind === "track");
+        setQueueAndPlay(tracks, tracks.indexOf(it));
+      }
     })
   );
 }
@@ -940,7 +1172,7 @@ function startViz() {
         ? bins[i] / 255
         : (!playing ? 0.08 : 0.25 + 0.2 * Math.abs(Math.sin(t + i * 0.45)));
       const h = Math.max(8, val * (canvas.height - 24));
-      ctx.fillStyle = state.accent;
+      ctx.fillStyle = (ACCENTS[state.accentKey] || ACCENTS.amber).hex;
       ctx.globalAlpha = 0.4 + val * 0.6;
       ctx.fillRect(i * barW + 3, canvas.height - h - 10, barW - 6, h);
     }
@@ -1016,29 +1248,83 @@ function renderSettings() {
   el.innerHTML = `
     <div class="view-header"><h1>Ajustes y apariencia</h1></div>
     <div class="settings-card">
-      <strong>Color de acento</strong>
-      <div class="pills">${Object.entries(ACCENTS).map(([name, hex]) =>
-        `<button class="pill-btn ${state.accent === hex ? "active" : ""}" data-acc="${hex}">${name}</button>`
+      <div class="settings-label">Tema Obsidian</div>
+      <div class="pills">${Object.entries(THEMES).map(([k, l]) =>
+        `<button class="pill-btn ${state.themePreset === k ? "active" : "tonal"}" data-theme-p="${k}">${l}</button>`
       ).join("")}</div>
-      <strong>Oscuridad del fondo ambiental (${Math.round(state.darkness * 100)}%)</strong>
-      <input id="dark-slider" type="range" min="0.35" max="0.96" step="0.02" value="${state.darkness}" />
+      <div class="settings-label">Color de acento</div>
+      <div class="pills">${Object.entries(ACCENTS).map(([k, v]) =>
+        `<button class="pill-btn tonal ${state.accentKey === k ? "accent" : ""}" data-acc-k="${k}">${v.label}</button>`
+      ).join("")}</div>
+      <div class="settings-label">Estilo de superficies</div>
+      <div class="pills">${Object.entries(CARD_STYLES).map(([k, l]) =>
+        `<button class="pill-btn tonal ${state.cardStyle === k ? "accent" : ""}" data-card-s="${k}">${l}</button>`
+      ).join("")}</div>
+      <div class="settings-label">Esquinas</div>
+      <div class="pills">${Object.entries(RADIUS_PRESETS).map(([k, l]) =>
+        `<button class="pill-btn tonal ${state.radiusPreset === k ? "accent" : ""}" data-rad-p="${k}">${l}</button>`
+      ).join("")}</div>
+      <div class="settings-label">Fondo ambiental (<span id="dark-pct">${Math.round(state.darkness * 100)}</span>%)</div>
+      <div style="display:flex;align-items:center;gap:10px">
+        <input id="dark-slider" type="range" min="0.35" max="0.96" step="0.02" value="${state.darkness}" style="flex:1" />
+        <button class="pill-btn tonal ${state.backdropEnabled ? "accent" : ""}" id="btn-bg-toggle">${state.backdropEnabled ? "Fondo: Sí" : "Fondo: No"}</button>
+      </div>
+      <div class="settings-label">Intensidad de halos Obsidian (<span id="halo-pct">${Math.round(state.haloIntensity * 100)}</span>%)</div>
+      <input id="halo-slider" type="range" min="0" max="1" step="0.05" value="${state.haloIntensity}" />
     </div>
     <div class="settings-card">
-      <strong>Ainsuca PWA v0.1.0-alpha.0</strong>
-      <span class="subtitle">Licencia MIT · Funciona en PC, Android (Redmi 10), iOS y Smart TVs. En Android usa «Añadir a pantalla de inicio» o instala la APK nativa WebView.</span>
+      <strong>Ainsuca v0.1.0-alpha.0</strong>
+      <span class="subtitle">Licencia MIT · Diseño unificado Obsidian Glass para Linux, Android APK y PWA.</span>
     </div>
   `;
-  el.querySelectorAll("[data-acc]").forEach((b) =>
+  el.querySelectorAll("[data-theme-p]").forEach((b) =>
     b.addEventListener("click", () => {
-      state.accent = b.dataset.acc;
-      localStorage.setItem("ainsuca.accent", state.accent);
+      state.themePreset = b.dataset.themeP;
+      localStorage.setItem("ainsuca.theme", state.themePreset);
       applyPrefs();
       renderSettings();
     })
   );
+  el.querySelectorAll("[data-acc-k]").forEach((b) =>
+    b.addEventListener("click", () => {
+      state.accentKey = b.dataset.accK;
+      localStorage.setItem("ainsuca.accentKey", state.accentKey);
+      applyPrefs();
+      renderSettings();
+    })
+  );
+  el.querySelectorAll("[data-card-s]").forEach((b) =>
+    b.addEventListener("click", () => {
+      state.cardStyle = b.dataset.cardS;
+      localStorage.setItem("ainsuca.cardStyle", state.cardStyle);
+      applyPrefs();
+      renderSettings();
+    })
+  );
+  el.querySelectorAll("[data-rad-p]").forEach((b) =>
+    b.addEventListener("click", () => {
+      state.radiusPreset = b.dataset.radP;
+      localStorage.setItem("ainsuca.radius", state.radiusPreset);
+      applyPrefs();
+      renderSettings();
+    })
+  );
+  document.getElementById("btn-bg-toggle").addEventListener("click", () => {
+    state.backdropEnabled = !state.backdropEnabled;
+    localStorage.setItem("ainsuca.backdropEnabled", state.backdropEnabled ? "1" : "0");
+    applyPrefs();
+    renderSettings();
+  });
   document.getElementById("dark-slider").addEventListener("input", (e) => {
     state.darkness = Number(e.target.value);
+    document.getElementById("dark-pct").textContent = String(Math.round(state.darkness * 100));
     localStorage.setItem("ainsuca.darkness", String(state.darkness));
+    applyPrefs();
+  });
+  document.getElementById("halo-slider").addEventListener("input", (e) => {
+    state.haloIntensity = Number(e.target.value);
+    document.getElementById("halo-pct").textContent = String(Math.round(state.haloIntensity * 100));
+    localStorage.setItem("ainsuca.halo", String(state.haloIntensity));
     applyPrefs();
   });
 }
@@ -1049,10 +1335,13 @@ document.querySelectorAll(".nav-btn").forEach((b) =>
 );
 document.getElementById("btn-brand").addEventListener("click", () => navigate("local"));
 document.getElementById("btn-open-now").addEventListener("click", () => navigate("now"));
-document.getElementById("btn-lyrics-shortcut").addEventListener("click", () => {
+document.getElementById("btn-lyrics-shortcut")?.addEventListener("click", () => {
   state.stage = "lyrics";
   navigate("now");
 });
+document.getElementById("btn-expand")?.addEventListener("click", () => navigate("now"));
+document.getElementById("btn-eq-shortcut")?.addEventListener("click", () => navigate("eq"));
+document.getElementById("btn-repeat")?.addEventListener("click", cycleRepeat);
 document.getElementById("btn-play").addEventListener("click", () => {
   if (hasNativeAudio()) {
     if (state.isPlaying) {
@@ -1090,7 +1379,10 @@ document.getElementById("btn-mute").addEventListener("click", () => {
   toast(nextMuted ? "Silenciado" : "Sonido activo");
 });
 document.getElementById("vol-slider").addEventListener("input", (e) => {
-  const v = Number(e.target.value) / 100;
+  const pct = Number(e.target.value);
+  const v = pct / 100;
+  const pctEl = document.getElementById("vol-pct");
+  if (pctEl) pctEl.textContent = `${pct}%`;
   if (hasNativeAudio()) window.AinsucaAndroid.setVolume(v);
   else audio.volume = v;
 });
@@ -1128,7 +1420,7 @@ audio.addEventListener("error", () => {
 window.addEventListener("pagehide", saveSession);
 window.addEventListener("beforeunload", saveSession);
 audio.addEventListener("ended", () => {
-  if (!state.now?.isLive) nextTrack();
+  if (!state.now?.isLive) handleTrackEnded();
 });
 audio.addEventListener("timeupdate", () => {
   if (!hasNativeAudio()) {

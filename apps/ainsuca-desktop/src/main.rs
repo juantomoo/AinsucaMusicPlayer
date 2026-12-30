@@ -7496,10 +7496,16 @@ impl AinsucaApp {
 
     fn view_mobile_player(&self) -> Element<'_, Message> {
         let is_playing = self.snap.state == PlaybackState::Playing;
+        let shuffle_active = self.queue.is_shuffle();
+        let repeat_active = self.queue.repeat_mode() != RepeatMode::Off;
+        let repeat_icon = match self.queue.repeat_mode() {
+            RepeatMode::One => Icon::RepeatOne,
+            _ => Icon::Repeat,
+        };
         let (title, sub, cover_key, fallback) = if let Some(meta) = &self.now_playing {
             (
-                truncate(&meta.title, 20),
-                truncate(&meta.artist, 22),
+                truncate(&meta.title, 18),
+                truncate(&meta.artist, 20),
                 meta.cover_key.as_deref(),
                 meta.cover_fallback.clone(),
             )
@@ -7526,10 +7532,10 @@ impl AinsucaApp {
 
         let left_btn = button(
             row![
-                self.cover_element(cover_key, &fallback, 40.0, 9.0),
+                self.cover_element(cover_key, &fallback, 38.0, 9.0),
                 column![
-                    text(title).size(theme::fs(12.5)).color(theme::TEXT_PRIMARY),
-                    text(sub).size(theme::fs(10.5)).color(theme::TEXT_SECONDARY),
+                    text(title).size(theme::fs(12.0)).color(theme::TEXT_PRIMARY),
+                    text(sub).size(theme::fs(10.0)).color(theme::TEXT_SECONDARY),
                 ]
                 .spacing(1)
                 .width(Length::Fill),
@@ -7537,13 +7543,25 @@ impl AinsucaApp {
             .spacing(8)
             .align_y(Alignment::Center),
         )
-        .padding(3)
+        .padding(2)
         .width(Length::Fill)
         .style(theme::ghost_icon_button_style)
         .on_press(Message::OpenNowPlaying);
 
         let controls = row![
             left_btn,
+            button(icon(
+                Icon::Shuffle,
+                14.0,
+                if shuffle_active {
+                    theme::accent_light()
+                } else {
+                    theme::TEXT_SECONDARY
+                }
+            ))
+            .padding(5)
+            .style(theme::ghost_icon_button_style)
+            .on_press(Message::ToggleShuffle),
             button(icon(Icon::Prev, 15.0, theme::TEXT_PRIMARY))
                 .padding(5)
                 .style(theme::ghost_icon_button_style)
@@ -7561,8 +7579,20 @@ impl AinsucaApp {
                 .padding(5)
                 .style(theme::ghost_icon_button_style)
                 .on_press(Message::NextTrack),
+            button(icon(
+                repeat_icon,
+                14.0,
+                if repeat_active {
+                    theme::accent_light()
+                } else {
+                    theme::TEXT_SECONDARY
+                }
+            ))
+            .padding(5)
+            .style(theme::ghost_icon_button_style)
+            .on_press(Message::CycleRepeat),
         ]
-        .spacing(4)
+        .spacing(2)
         .align_y(Alignment::Center);
 
         container(column![seek_bar, controls].spacing(4))

@@ -67,13 +67,15 @@ ainsuca --json open lyrics
 ## 3. PWA (`apps/ainsuca-web/`) y Android APK (`packaging/android/`)
 
 - **PWA (GitHub Pages):** https://juantomoo.github.io/AinsucaMusicPlayer/
-  - Orden priorizado **Biblioteca → Stream → Radio** (tanto en PWA/APK como en el dock/barra móvil de `ainsuca-desktop`).
+  - Estética unificada **Ainsuca Obsidian** (mismos tokens de `theme.rs`: lienzo transparente sobre halos, 6 temas, 6 acentos, superficies, radios y barra flotante con `Shuffle`, `Prev`, `Play/Pause`, `Next`, `Repeat` y progreso tipo `MoodbarSeekBar` siempre visibles tanto en desktop como en móvil).
+  - Orden priorizado **Biblioteca → Stream → Radio** (tanto en PWA/APK como en el dock/barra móvil de `ainsuca-desktop`, cuya barra móvil también incluye `Shuffle` y `Repeat`).
   - **Carpetas locales explícitas** (`showDirectoryPicker` + persistencia en **IndexedDB** o `webkitdirectory`), **cola persistente** en `localStorage`, Radio Browser, SomaFM, Audius, HearThis.at, Archive.org, letras sincronizadas `LRCLIB`, visualizador y **Media Session API**. Sin interceptación `createMediaElementSource` sobre `<audio>` para evitar silencio por CORS en emisoras y streams.
-  - *Nota CORS:* `MusicMP3` requiere cabeceras HTTP (`Referer`) bloqueadas por navegadores; permanece exclusiva de `ainsuca-desktop` y `ainsuca` CLI.
+  - *Nota CORS:* `MusicMP3` y `SoundCloud` APIv2 requieren cabeceras/orígenes bloqueados por navegadores; corren de forma nativa en **`ainsuca-desktop`**, **`ainsuca` CLI** y la **APK Android**.
 - **Android APK (`org.ainsuca.player`, sin Gradle):**
   - No solicita `READ_MEDIA_AUDIO` ni `READ_EXTERNAL_STORAGE` y **no escanea todo el teléfono**.
+  - Incluye **MusicMP3 ★** (principal: 11 categorías, búsqueda canciones → álbumes, detalle de álbum y streaming con cabeceras `Referer`/`User-Agent` nativas) y **SoundCloud** (APIv2 `progressive`/`hls`), además de Audius, HearThis.at, Archive.org, Radio Browser y SomaFM.
   - Usa **Storage Access Framework (`ACTION_OPEN_DOCUMENT_TREE`)** con permisos persistentes y escaneo asíncrono cacheado (`tracks_cache.json`) para abrir al instante sin bloquear la UI.
-  - Motor de **audio nativo Android** (`MediaPlayer` + `AudioFocusRequest` + `MediaSession` + `Equalizer` de hardware/NXP) reproduciendo `content://` y streams HTTPS directamente (cero silencio por CORS en WebView), con fallback proxy `HTTP 206` y soporte para intents `open_tab` y `ACTION_VIEW`.
+  - Motor de **audio nativo Android** (`MediaPlayer` + `AudioFocusRequest` + `MediaSession` + `Equalizer` de hardware/NXP) reproduciendo `content://` y streams HTTPS directamente (cero silencio por CORS en WebView), con fallback proxy `HTTP 206` y soporte para intents `open_tab`, `open_stream_source` y `ACTION_VIEW`.
   - Compilar APK firmado:
     ```bash
     python3 scripts/build-android-apk.py

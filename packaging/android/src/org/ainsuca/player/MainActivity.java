@@ -40,13 +40,21 @@ import android.webkit.WebViewClient;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.io.BufferedReader;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.net.HttpURLConnection;
+import java.net.URL;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
+import java.util.HashSet;
+import java.util.Set;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.util.HashMap;
 import java.util.Locale;
 import java.util.Map;
@@ -59,6 +67,14 @@ public class MainActivity extends Activity {
     private static final String KEY_FOLDERS = "selected_folders_json";
     private static final String CACHE_FILE = "tracks_cache.json";
     private static final String LOCAL_HOST = "ainsuca-local.invalid";
+    private static final String MUSICMP3_REFERER = "https://musicmp3.ru/";
+    private static final String LISTEN_MP3_REFERER = "https://www.goldenmp3.ru/";
+    private static final String LISTEN_MP3_UA =
+            "Mozilla/5.0 (Windows NT 10.0; WOW64; rv:44.0) Gecko/20100101 Firefox/44.0";
+    private static final String BROWSER_UA =
+            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
+    private static final int MAX_HTTP_BYTES = 4 * 1024 * 1024;
+    private volatile String cachedScClientId = null;
 
     private WebView webView;
     private ValueCallback<Uri[]> filePathCallback;
@@ -122,12 +138,12 @@ public class MainActivity extends Activity {
         setupMediaSession();
 
         Window w = getWindow();
-        w.setStatusBarColor(Color.parseColor("#0A0907"));
-        w.setNavigationBarColor(Color.parseColor("#0A0907"));
+        w.setStatusBarColor(Color.parseColor("#060605"));
+        w.setNavigationBarColor(Color.parseColor("#060605"));
         w.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
 
         webView = new WebView(this);
-        webView.setBackgroundColor(Color.parseColor("#0A0907"));
+        webView.setBackgroundColor(Color.parseColor("#060605"));
         WebSettings settings = webView.getSettings();
         settings.setJavaScriptEnabled(true);
         settings.setDomStorageEnabled(true);
@@ -218,6 +234,14 @@ public class MainActivity extends Activity {
             }
             intent.removeExtra("open_tab");
         }
+        String src = intent.getStringExtra("open_stream_source");
+        if (src != null && !src.isEmpty()) {
+            String safeSrc = src.replaceAll("[^a-z0-9]", "");
+            if (!safeSrc.isEmpty() && webView != null) {
+                webView.evaluateJavascript("window.ainsucaOpenStreamSource && window.ainsucaOpenStreamSource('" + safeSrc + "');", null);
+            }
+            intent.removeExtra("open_stream_source");
+        }
         String action = intent.getAction();
         Uri data = intent.getData();
         if (Intent.ACTION_VIEW.equals(action) && data != null) {
@@ -227,8 +251,10 @@ public class MainActivity extends Activity {
                 if (name == null || name.isEmpty()) name = data.getLastPathSegment();
                 if (name == null) name = "Audio";
                 boolean isLive = intent.getBooleanExtra("is_live", false);
+                String ref = intent.getStringExtra("referer");
+                String ua = intent.getStringExtra("user_agent");
                 emitNativeMeta(name, "Ainsuca", "", isLive, data.toString());
-                startNativePlayback(data.toString(), name, "Ainsuca", "", isLive, 0);
+                startNativePlayback(data.toString(), name, "Ainsuca", "", isLive, 0, ref, ua);
             }
         }
     }
@@ -405,6 +431,10 @@ public class MainActivity extends Activity {
     }
 
     private void startNativePlayback(String src, String title, String artist, String album, boolean isLive, double startSec) {
+        startNativePlayback(src, title, artist, album, isLive, startSec, null, null);
+    }
+
+    private void startNativePlayback(String src, String title, String artist, String album, boolean isLive, double startSec, String referer, String userAgent) {
         mainHandler.post(() -> {
             Log.i(TAG, "playNative src=" + src + " live=" + isLive + " start=" + startSec);
             releasePlayer();
@@ -485,6 +515,15 @@ public class MainActivity extends Activity {
                         Log.w(TAG, "Fallback setDataSource(ctx, uri): " + fdErr.getMessage());
                         mp.setDataSource(getApplicationContext(), contentUri);
                     }
+                } else if ((referer != null && !referer.isEmpty()) || (userAgent != null && !userAgent.isEmpty())) {
+                    Map<String, String> hdrs = new HashMap<>();
+                    if (referer != null && !referer.isEmpty()) {
+                        hdrs.put("Referer", referer.replaceAll("[\\r\\n]", ""));
+                    }
+                    if (userAgent != null && !userAgent.isEmpty()) {
+                        hdrs.put("User-Agent", userAgent.replaceAll("[\\r\\n]", ""));
+                    }
+                    mp.setDataSource(getApplicationContext(), Uri.parse(currentSrc), hdrs);
                 } else {
                     mp.setDataSource(currentSrc);
                 }
@@ -740,6 +779,280 @@ public class MainActivity extends Activity {
         }, "ainsuca-saf-scan").start();
     }
 
+    // --- Fuentes nativas sin CORS: MusicMP3 (principal) & SoundCloud APIv2 ---
+    private String httpGetText(String urlStr, String referer, String userAgent) throws Exception {
+        String cur = urlStr;
+        for (int hop = 0; hop < 5; hop++) {
+            HttpURLConnection conn = (HttpURLConnection) new URL(cur).openConnection();
+            conn.setInstanceFollowRedirects(false);
+            conn.setConnectTimeout(12000);
+            conn.setReadTimeout(12000);
+            conn.setRequestProperty("Accept", "*/*");
+            conn.setRequestProperty("User-Agent", (userAgent != null && !userAgent.isEmpty()) ? userAgent : LISTEN_MP3_UA);
+            if (referer != null && !referer.isEmpty()) conn.setRequestProperty("Referer", referer);
+            int code = conn.getResponseCode();
+            if (code >= 300 && code < 400) {
+                String loc = conn.getHeaderField("Location");
+                conn.disconnect();
+                if (loc == null || loc.isEmpty()) throw new Exception("Redirección sin destino");
+                cur = new URL(new URL(cur), loc).toString();
+                continue;
+            }
+            if (code < 200 || code >= 300) {
+                conn.disconnect();
+                throw new Exception("HTTP " + code);
+            }
+            try (InputStream is = conn.getInputStream(); ByteArrayOutputStream bos = new ByteArrayOutputStream()) {
+                byte[] buf = new byte[8192];
+                int total = 0;
+                int n;
+                while ((n = is.read(buf)) > 0) {
+                    total += n;
+                    if (total > MAX_HTTP_BYTES) break;
+                    bos.write(buf, 0, n);
+                }
+                return bos.toString(StandardCharsets.UTF_8.name());
+            } finally {
+                conn.disconnect();
+            }
+        }
+        throw new Exception("Demasiadas redirecciones");
+    }
+
+    private static String extractBetween(String hay, String start, String end) {
+        int i = hay.indexOf(start);
+        if (i < 0) return null;
+        int from = i + start.length();
+        int j = hay.indexOf(end, from);
+        if (j < 0) return null;
+        return hay.substring(from, j);
+    }
+
+    private static String decodeHtml(String s) {
+        if (s == null) return "";
+        String out = s.replace("&amp;", "&")
+                .replace("&lt;", "<")
+                .replace("&gt;", ">")
+                .replace("&quot;", "\"")
+                .replace("&#39;", "'")
+                .replace("&apos;", "'")
+                .replace("&nbsp;", " ");
+        Matcher m = Pattern.compile("&#(\\d+);").matcher(out);
+        StringBuffer sb = new StringBuffer();
+        while (m.find()) {
+            try {
+                int cp = Integer.parseInt(m.group(1));
+                m.appendReplacement(sb, Matcher.quoteReplacement(new String(Character.toChars(cp))));
+            } catch (Exception ignored) { }
+        }
+        m.appendTail(sb);
+        return sb.toString();
+    }
+
+    private static String stripTags(String s) {
+        if (s == null) return "";
+        return s.replaceAll("<[^>]*>", "");
+    }
+
+    private static String sanitizeField(String raw) {
+        String s = stripTags(decodeHtml(raw));
+        int cut = s.indexOf("\" itemprop=");
+        if (cut >= 0) s = s.substring(0, cut);
+        return s.replaceAll("\\s+", " ").trim();
+    }
+
+    private static String upgradeCover(String raw) {
+        String u = decodeHtml(raw == null ? "" : raw.trim());
+        if (u.startsWith("//")) return "https:" + u;
+        if (u.startsWith("/")) return "https://files.musicmp3.ru" + u;
+        if (u.startsWith("http://")) return "https://" + u.substring(7);
+        return u;
+    }
+
+    private static boolean isValidRelHex(String s) {
+        if (s == null || s.length() < 8) return false;
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            boolean hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+            if (!hex) return false;
+        }
+        return true;
+    }
+
+    private static String extractMetaContent(String row, String itemprop) {
+        String needle = "itemprop=\"" + itemprop + "\"";
+        String[] segs = row.split("<meta ");
+        for (int i = 1; i < segs.length; i++) {
+            String seg = segs[i];
+            int end = seg.indexOf('>');
+            String tag = end >= 0 ? seg.substring(0, end) : seg;
+            if (!tag.contains(needle)) continue;
+            String val = extractBetween(tag, "content=\"", "\"");
+            if (val != null) {
+                String cleaned = stripTags(decodeHtml(val)).trim();
+                if (!cleaned.isEmpty() && !cleaned.contains("itemprop=")) {
+                    return cleaned;
+                }
+            }
+        }
+        return null;
+    }
+
+    private static String musicMp3PathForCategory(String cat) {
+        if ("top".equals(cat)) return "/genres.html";
+        if ("rock".equals(cat)) return "/genres/rock.html";
+        if ("post-punk".equals(cat)) return "/genres/post-punk.html";
+        if ("ambient".equals(cat)) return "/genres/ambient.html";
+        if ("electronic".equals(cat)) return "/genres/electronic.html";
+        if ("bolero".equals(cat)) return "/genres/bolero.html";
+        if ("salsa".equals(cat)) return "/genres/salsa.html";
+        if ("metal".equals(cat)) return "/genres/metal.html";
+        if ("jazz".equals(cat)) return "/genres/jazz.html";
+        if ("latin".equals(cat)) return "/genres/latin.html";
+        return "/new_albums.html";
+    }
+
+    private static void checkHtmlUsable(String html) throws Exception {
+        String head = html.substring(0, Math.min(4096, html.length())).toLowerCase(Locale.ROOT);
+        if (head.contains("just a moment") || head.contains("access denied")
+                || head.contains("cf-browser-verification") || head.contains("captcha")) {
+            throw new Exception("MusicMP3 solicitó verificación o bloqueó la solicitud");
+        }
+    }
+
+    private JSONArray parseMusicMp3Albums(String html, int limit) {
+        JSONArray out = new JSONArray();
+        Set<String> seen = new HashSet<>();
+        String[] blocks = html.split("<div class=\"album_report\">");
+        for (int i = 1; i < blocks.length && out.length() < limit; i++) {
+            String blk = blocks[i];
+            String href = extractBetween(blk, "class=\"album_report__link\" href=\"", "\"");
+            String name = extractBetween(blk, "class=\"album_report__name\">", "<");
+            if (href == null || name == null) continue;
+            href = decodeHtml(href);
+            if (!seen.add(href)) continue;
+            String title = decodeHtml(name).trim();
+            String artistRaw = extractBetween(blk, "album_report__artist\"", "<");
+            String artist = "MusicMP3";
+            if (artistRaw != null && artistRaw.indexOf('>') >= 0) {
+                String a = decodeHtml(artistRaw.substring(artistRaw.indexOf('>') + 1)).trim();
+                if (!a.isEmpty()) artist = a;
+            }
+            String yearRaw = extractBetween(blk, "album_report__date\">", "<");
+            String year = yearRaw == null ? "" : decodeHtml(yearRaw).trim();
+            String img = extractBetween(blk, "class=\"album_report__image\" src=\"", "\"");
+            if (img == null) img = extractBetween(blk, "<img src=\"", "\"");
+            String art = img == null ? "" : upgradeCover(img);
+            if (!art.startsWith("http://") && !art.startsWith("https://")) art = "";
+            try {
+                JSONObject it = new JSONObject();
+                it.put("id", href);
+                it.put("source", "MusicMP3");
+                it.put("kind", "album");
+                it.put("title", title);
+                it.put("artist", artist);
+                it.put("album", year.isEmpty() ? "Álbum MP3" : (year + " · Álbum MP3"));
+                it.put("art", art);
+                it.put("referer", LISTEN_MP3_REFERER);
+                it.put("userAgent", LISTEN_MP3_UA);
+                it.put("isLive", false);
+                out.put(it);
+            } catch (Exception ignored) { }
+        }
+        return out;
+    }
+
+    private JSONArray parseMusicMp3Songs(String html, String defaultPoster, String defaultAlbum, String defaultArtist, int limit) {
+        JSONArray out = new JSONArray();
+        Set<String> seen = new HashSet<>();
+        String[] rows = html.split("<tr class=\"song\"");
+        for (int i = 1; i < rows.length && out.length() < limit; i++) {
+            String row = rows[i];
+            String rel = extractBetween(row, "rel=\"", "\"");
+            if (!isValidRelHex(rel) || !seen.add(rel)) continue;
+            String title = extractBetween(row, "itemprop=\"name\">", "<");
+            if (title == null) {
+                String alt = extractBetween(row, "song__name--search", "</a>");
+                if (alt != null && alt.lastIndexOf('>') >= 0) title = alt.substring(alt.lastIndexOf('>') + 1);
+            }
+            title = sanitizeField(title);
+            if (title.isEmpty()) title = "Canción MP3";
+
+            String artist = extractMetaContent(row, "byArtist");
+            if (artist == null) {
+                String alt = extractBetween(row, "song__artist--search", "</a>");
+                if (alt != null && alt.lastIndexOf('>') >= 0) artist = sanitizeField(alt.substring(alt.lastIndexOf('>') + 1));
+            }
+            if (artist == null || artist.isEmpty()) artist = (defaultArtist == null || defaultArtist.isEmpty()) ? "Artista" : defaultArtist;
+
+            String album = extractMetaContent(row, "inAlbum");
+            if (album == null) {
+                String alt = extractBetween(row, "song__album--search", "</a>");
+                if (alt != null && alt.lastIndexOf('>') >= 0) album = sanitizeField(alt.substring(alt.lastIndexOf('>') + 1));
+            }
+            if (album == null || album.isEmpty()) album = defaultAlbum == null ? "MusicMP3" : defaultAlbum;
+
+            double durSec = 0.0;
+            String dt = extractBetween(row, "data-time=\"", "\"");
+            if (dt != null) {
+                try { durSec = Double.parseDouble(dt); } catch (Exception ignored) { }
+            }
+            try {
+                JSONObject it = new JSONObject();
+                it.put("id", "m3:" + rel);
+                it.put("source", "MusicMP3");
+                it.put("kind", "track");
+                it.put("title", title);
+                it.put("artist", artist);
+                it.put("album", album);
+                it.put("art", defaultPoster == null ? "" : defaultPoster);
+                it.put("url", "https://listen.musicmp3.ru/" + rel);
+                it.put("duration", durSec);
+                it.put("referer", LISTEN_MP3_REFERER);
+                it.put("userAgent", LISTEN_MP3_UA);
+                it.put("isLive", false);
+                out.put(it);
+            } catch (Exception ignored) { }
+        }
+        return out;
+    }
+
+    private String resolveSoundCloudClientId() throws Exception {
+        if (cachedScClientId != null && !cachedScClientId.isEmpty()) return cachedScClientId;
+        String page = httpGetText("https://soundcloud.com/discover", "https://soundcloud.com/", BROWSER_UA);
+        Matcher jsM = Pattern.compile("https://a-v2\\.sndcdn\\.com/assets/[0-9a-zA-Z_-]+\\.js").matcher(page);
+        java.util.List<String> scripts = new java.util.ArrayList<>();
+        while (jsM.find()) scripts.add(jsM.group());
+        for (int i = scripts.size() - 1; i >= Math.max(0, scripts.size() - 6); i--) {
+            try {
+                String js = httpGetText(scripts.get(i), "https://soundcloud.com/", BROWSER_UA);
+                Matcher cidM = Pattern.compile("client_id:\"([A-Za-z0-9]{20,40})\"").matcher(js);
+                if (cidM.find()) {
+                    cachedScClientId = cidM.group(1);
+                    return cachedScClientId;
+                }
+            } catch (Exception ignored) { }
+        }
+        throw new Exception("No se pudo obtener client_id público de SoundCloud");
+    }
+
+    private void emitJsJson(String fn, int reqId, String payloadJson, String err) {
+        if (webView == null) return;
+        try {
+            JSONObject wrap = new JSONObject();
+            wrap.put("reqId", reqId);
+            if (err != null) {
+                wrap.put("error", err);
+            } else {
+                wrap.put("data", payloadJson.startsWith("[") ? new JSONArray(payloadJson) : new JSONObject(payloadJson));
+            }
+            String js = "window." + fn + " && window." + fn + "(" + wrap.toString() + ");";
+            webView.post(() -> {
+                if (webView != null) webView.evaluateJavascript(js, null);
+            });
+        } catch (Exception ignored) { }
+    }
+
     private SharedPreferences prefs() {
         return getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
     }
@@ -839,8 +1152,168 @@ public class MainActivity extends Activity {
         }
 
         @JavascriptInterface
+        public boolean hasNativeSources() {
+            return true;
+        }
+
+        @JavascriptInterface
         public void playMedia(String src, String title, String artist, String album, boolean isLive, double startSec) {
-            startNativePlayback(src, title, artist, album, isLive, startSec);
+            startNativePlayback(src, title, artist, album, isLive, startSec, null, null);
+        }
+
+        @JavascriptInterface
+        public void playMediaWithHeaders(String src, String title, String artist, String album, boolean isLive, double startSec, String referer, String userAgent) {
+            startNativePlayback(src, title, artist, album, isLive, startSec, referer, userAgent);
+        }
+
+        @JavascriptInterface
+        public void fetchMusicMp3Catalog(int reqId, String category, String query, int limit) {
+            new Thread(() -> {
+                try {
+                    String q = query == null ? "" : query.trim();
+                    int lim = Math.max(1, Math.min(60, limit));
+                    JSONArray out;
+                    if (!q.isEmpty()) {
+                        String enc = URLEncoder.encode(q, "UTF-8");
+                        String html = httpGetText("https://musicmp3.ru/search.html?text=" + enc + "&all=songs", MUSICMP3_REFERER, LISTEN_MP3_UA);
+                        checkHtmlUsable(html);
+                        out = parseMusicMp3Songs(html, "", "", "", lim);
+                        if (out.length() == 0) {
+                            String ahtml = httpGetText("https://musicmp3.ru/search.html?text=" + enc + "&all=albums", MUSICMP3_REFERER, LISTEN_MP3_UA);
+                            checkHtmlUsable(ahtml);
+                            out = parseMusicMp3Albums(ahtml, lim);
+                        }
+                    } else {
+                        String path = musicMp3PathForCategory(category);
+                        String html = httpGetText("https://musicmp3.ru" + path, MUSICMP3_REFERER, LISTEN_MP3_UA);
+                        checkHtmlUsable(html);
+                        out = parseMusicMp3Albums(html, lim);
+                    }
+                    emitJsJson("onAinsucaNativeCatalog", reqId, out.toString(), null);
+                } catch (Exception e) {
+                    Log.e(TAG, "MusicMP3 catalog error: " + e.getMessage());
+                    emitJsJson("onAinsucaNativeCatalog", reqId, "[]", e.getMessage());
+                }
+            }, "ainsuca-m3-cat").start();
+        }
+
+        @JavascriptInterface
+        public void fetchMusicMp3Album(int reqId, String pathRel, String artist, String album, String poster) {
+            new Thread(() -> {
+                try {
+                    String trimmed = pathRel == null ? "" : pathRel.trim();
+                    String url;
+                    if (trimmed.startsWith("https://") || trimmed.startsWith("http://")) {
+                        String host = Uri.parse(trimmed).getHost();
+                        if (host == null || (!"musicmp3.ru".equalsIgnoreCase(host) && !"www.musicmp3.ru".equalsIgnoreCase(host))) {
+                            throw new Exception("Host no permitido para MusicMP3");
+                        }
+                        url = trimmed.replaceFirst("^http://", "https://");
+                    } else if (trimmed.startsWith("/")) {
+                        url = "https://musicmp3.ru" + trimmed;
+                    } else {
+                        throw new Exception("Ruta de álbum inválida");
+                    }
+                    String html = httpGetText(url, MUSICMP3_REFERER, LISTEN_MP3_UA);
+                    checkHtmlUsable(html);
+                    String tag = extractBetween(html, "class=\"album_report__image\"", ">");
+                    String img = tag == null ? null : extractBetween(tag, "src=\"", "\"");
+                    String cover = (img != null && !img.isEmpty()) ? upgradeCover(img) : (poster == null ? "" : poster);
+                    JSONArray tracks = parseMusicMp3Songs(html, cover, album, artist, 80);
+                    emitJsJson("onAinsucaNativeAlbum", reqId, tracks.toString(), null);
+                } catch (Exception e) {
+                    Log.e(TAG, "MusicMP3 album error: " + e.getMessage());
+                    emitJsJson("onAinsucaNativeAlbum", reqId, "[]", e.getMessage());
+                }
+            }, "ainsuca-m3-alb").start();
+        }
+
+        @JavascriptInterface
+        public void fetchSoundCloudCatalog(int reqId, String query, int limit) {
+            new Thread(() -> {
+                try {
+                    String cid = resolveSoundCloudClientId();
+                    String q = (query == null || query.trim().isEmpty()) ? "electronica indie" : query.trim();
+                    int lim = Math.max(1, Math.min(40, limit));
+                    String url = "https://api-v2.soundcloud.com/search/tracks?q=" + URLEncoder.encode(q, "UTF-8")
+                            + "&limit=" + lim + "&client_id=" + URLEncoder.encode(cid, "UTF-8");
+                    String raw;
+                    try {
+                        raw = httpGetText(url, "https://soundcloud.com/", BROWSER_UA);
+                    } catch (Exception firstErr) {
+                        cachedScClientId = null;
+                        cid = resolveSoundCloudClientId();
+                        url = "https://api-v2.soundcloud.com/search/tracks?q=" + URLEncoder.encode(q, "UTF-8")
+                                + "&limit=" + lim + "&client_id=" + URLEncoder.encode(cid, "UTF-8");
+                        raw = httpGetText(url, "https://soundcloud.com/", BROWSER_UA);
+                    }
+                    JSONObject root = new JSONObject(raw);
+                    JSONArray col = root.optJSONArray("collection");
+                    JSONArray out = new JSONArray();
+                    if (col != null) {
+                        for (int i = 0; i < col.length(); i++) {
+                            JSONObject t = col.optJSONObject(i);
+                            if (t == null) continue;
+                            JSONObject media = t.optJSONObject("media");
+                            JSONArray trans = media == null ? null : media.optJSONArray("transcodings");
+                            if (trans == null || trans.length() == 0) continue;
+                            String chosenUrl = null;
+                            String fallbackHls = null;
+                            for (int j = 0; j < trans.length(); j++) {
+                                JSONObject tr = trans.optJSONObject(j);
+                                if (tr == null) continue;
+                                String tu = tr.optString("url", "");
+                                JSONObject fmt = tr.optJSONObject("format");
+                                String proto = fmt == null ? "" : fmt.optString("protocol", "");
+                                if (tu.isEmpty()) continue;
+                                if ("progressive".equals(proto) && chosenUrl == null) chosenUrl = tu;
+                                else if ("hls".equals(proto) && fallbackHls == null) fallbackHls = tu;
+                            }
+                            String best = chosenUrl != null ? chosenUrl : fallbackHls;
+                            if (best == null) continue;
+                            JSONObject user = t.optJSONObject("user");
+                            String art = t.optString("artwork_url", "");
+                            if (art.isEmpty() && user != null) art = user.optString("avatar_url", "");
+                            if (!art.isEmpty()) art = art.replace("-large.", "-t500x500.");
+                            JSONObject it = new JSONObject();
+                            it.put("id", "sc:" + t.optLong("id"));
+                            it.put("source", "SoundCloud");
+                            it.put("kind", "track");
+                            it.put("title", t.optString("title", "SoundCloud"));
+                            it.put("artist", user == null ? "SoundCloud" : user.optString("username", "SoundCloud"));
+                            it.put("album", t.optString("genre", "SoundCloud"));
+                            it.put("art", art);
+                            it.put("scTranscoding", best);
+                            it.put("url", "sc://" + t.optLong("id"));
+                            it.put("duration", t.optDouble("duration", 0.0) / 1000.0);
+                            it.put("isLive", false);
+                            out.put(it);
+                        }
+                    }
+                    emitJsJson("onAinsucaNativeCatalog", reqId, out.toString(), null);
+                } catch (Exception e) {
+                    Log.e(TAG, "SoundCloud catalog error: " + e.getMessage());
+                    emitJsJson("onAinsucaNativeCatalog", reqId, "[]", e.getMessage());
+                }
+            }, "ainsuca-sc-cat").start();
+        }
+
+        @JavascriptInterface
+        public void playSoundCloud(String transcodingUrl, String title, String artist, String album) {
+            new Thread(() -> {
+                try {
+                    String cid = resolveSoundCloudClientId();
+                    String sep = transcodingUrl.contains("?") ? "&" : "?";
+                    String raw = httpGetText(transcodingUrl + sep + "client_id=" + URLEncoder.encode(cid, "UTF-8"),
+                            "https://soundcloud.com/", BROWSER_UA);
+                    String resolved = new JSONObject(raw).optString("url", "");
+                    if (resolved.isEmpty()) throw new Exception("Stream de SoundCloud vacío");
+                    startNativePlayback(resolved, title, artist, album, false, 0.0, "https://soundcloud.com/", BROWSER_UA);
+                } catch (Exception e) {
+                    Log.e(TAG, "SoundCloud play error: " + e.getMessage());
+                    emitNativeState("error", "SoundCloud: " + e.getMessage());
+                }
+            }, "ainsuca-sc-play").start();
         }
 
         @JavascriptInterface
