@@ -208,6 +208,9 @@ html, body {
   text-align: left;
   cursor: pointer;
   display: flex;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
   gap: 12px;
   align-items: center;
   transition: background 0.16s, transform 0.14s;
@@ -455,7 +458,7 @@ input[type="range"] { flex: 1; accent-color: var(--accent); cursor: pointer; }
   .nav-items { flex-direction: row; width: auto; gap: 2px; }
   .nav-btn { min-width: 56px; padding: 6px 8px; font-size: 10px; }
   .grid { grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); }
-  .radio-grid { grid-template-columns: 1fr; }
+  .radio-grid { grid-template-columns: minmax(0, 1fr); }
 
   .player-bar {
     left: 8px;
