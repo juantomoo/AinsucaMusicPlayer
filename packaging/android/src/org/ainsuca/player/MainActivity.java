@@ -1317,6 +1317,35 @@ public class MainActivity extends Activity {
         }
 
         @JavascriptInterface
+        public void fetchDeezerJson(int reqId, String pathAndQuery) {
+            new Thread(() -> {
+                try {
+                    String pq = pathAndQuery == null ? "" : pathAndQuery.trim();
+                    if (!pq.startsWith("/")) pq = "/" + pq;
+                    if (pq.contains("://") || pq.contains("\r") || pq.contains("\n")) {
+                        throw new Exception("Ruta Deezer inválida");
+                    }
+                    String raw = httpGetText("https://api.deezer.com" + pq, "https://www.deezer.com/", BROWSER_UA);
+                    emitJsJson("onAinsucaNativeCatalog", reqId, raw, null);
+                } catch (Exception e) {
+                    Log.e(TAG, "Deezer error: " + e.getMessage());
+                    emitJsJson("onAinsucaNativeCatalog", reqId, "{}", e.getMessage());
+                }
+            }, "ainsuca-deezer").start();
+        }
+
+        @JavascriptInterface
+        public boolean deleteDocumentUri(String docUriStr) {
+            try {
+                if (docUriStr == null || !docUriStr.startsWith("content://")) return false;
+                return DocumentsContract.deleteDocument(getContentResolver(), Uri.parse(docUriStr));
+            } catch (Exception e) {
+                Log.w(TAG, "No se pudo borrar documento SAF: " + e.getMessage());
+                return false;
+            }
+        }
+
+        @JavascriptInterface
         public void pauseMedia() {
             pauseNative();
         }

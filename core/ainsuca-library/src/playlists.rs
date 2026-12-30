@@ -107,6 +107,13 @@ pub fn import_playlist_file(path: &Path, library: &[Track]) -> Result<ImportedPl
         by_artist_title.entry(key).or_insert(t.id);
     }
 
+    if path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+    {
+        return import_json_playlist(&raw, library, name);
+    }
+
     let is_pls = path
         .extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("pls"));
@@ -208,6 +215,76 @@ pub fn import_playlist_file(path: &Path, library: &[Track]) -> Result<ImportedPl
         }
     }
 
+    Ok(ImportedPlaylist {
+        name,
+        track_ids,
+        skipped,
+    })
+}
+
+/// Importa una playlist en JSON (compatible con `PWA-MusicPlayer` y exportaciones de Ainsuca).
+pub fn import_json_playlist(
+    raw: &str,
+    library: &[Track],
+    fallback_name: String,
+) -> Result<ImportedPlaylist> {
+    let val: serde_json::Value = serde_json::from_str(raw).map_err(|e| LibraryError::Io {
+        path: std::path::PathBuf::from("playlist.json"),
+        source: std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()),
+    })?;
+    let name = val
+        .get("name")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or(fallback_name);
+
+    let items = val
+        .get("tracks")
+        .or_else(|| val.get("songs"))
+        .or_else(|| val.get("items"))
+        .and_then(|v| v.as_array())
+        .or_else(|| val.as_array());
+
+    let mut by_path: HashMap<&str, i64> = HashMap::with_capacity(library.len());
+    let mut by_artist_title: HashMap<String, i64> = HashMap::with_capacity(library.len());
+    for t in library {
+        by_path.insert(t.path.as_str(), t.id);
+        by_artist_title.entry(format!(
+            "{}::{}",
+            normalize_key_part(&t.artist),
+            normalize_key_part(&t.title)
+        )).or_insert(t.id);
+    }
+
+    let mut track_ids = Vec::new();
+    let mut skipped = 0usize;
+    if let Some(arr) = items {
+        for it in arr {
+            let p = it.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            let a = it.get("artist").and_then(|v| v.as_str()).unwrap_or("");
+            let ti = it.get("title").and_then(|v| v.as_str()).unwrap_or("");
+            let matched = if !p.is_empty() {
+                by_path.get(p).copied()
+            } else {
+                None
+            }
+            .or_else(|| {
+                if !a.is_empty() && !ti.is_empty() {
+                    let k = format!("{}::{}", normalize_key_part(a), normalize_key_part(ti));
+                    by_artist_title.get(&k).copied()
+                } else {
+                    None
+                }
+            });
+            if let Some(id) = matched {
+                track_ids.push(id);
+            } else {
+                skipped += 1;
+            }
+        }
+    }
     Ok(ImportedPlaylist {
         name,
         track_ids,

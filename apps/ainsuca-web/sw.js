@@ -1,9 +1,10 @@
-const CACHE_NAME = "ainsuca-pwa-v6";
+const CACHE_NAME = "ainsuca-pwa-v7";
 const SHELL = [
   "./",
   "./index.html",
   "./styles.css",
   "./app.js",
+  "./taste.js",
   "./manifest.json",
   "./icons/ainsuca.svg",
   "./icons/icon-192.png",

@@ -1,4 +1,5 @@
 mod covers;
+mod explore;
 mod icons;
 mod ipc;
 mod lyrics_layout;
@@ -9,7 +10,7 @@ mod theme;
 mod ui_types;
 mod widgets;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
@@ -21,18 +22,24 @@ use ainsuca_audio::{
     measure_file_loudness,
 };
 use ainsuca_library::{
-    AlbumSummary, ArtistSummary, DuplicateReport, LibraryDb, LibraryStats, Moodbar, Playlist,
-    SuggestedPlaylist, Track, export_playlist_m3u8, find_duplicates, import_playlist_file,
-    normalize_key_part, scan_directory, suggest_playlists,
+    AlbumSummary, ArtistSummary, DuplicateReport, LibraryDb, LibraryStats, Moodbar, PlaybackEvent,
+    Playlist, SuggestedPlaylist, TasteProfile, Track, TrackReaction, build_taste_profile,
+    current_unix_secs, event_weight, export_playlist_m3u8, find_duplicates, hour_bucket_from_unix,
+    import_playlist_file, make_track_uid, normalize_key_part, scan_directory, suggest_smart_mixes,
 };
 use ainsuca_online::{
-    ArchiveCategory, AudiusGenre, DiscoverySuggestions, LyricsResult, MUSICMP3_CATEGORIES,
-    MusicMp3Category, RADIO_CATEGORIES, RadioCategory, RadioStation, RichMediaInfo, StreamingItem,
-    StreamingKind, StreamingSource, download_file_with_headers, fetch_archive_albums,
-    fetch_archive_tracks, fetch_audius_tracks, fetch_discovery_suggestions, fetch_hearthis_tracks,
-    fetch_lrclib_candidates, fetch_lrclib_lyrics_with_duration, fetch_musicmp3_album_tracks,
-    fetch_musicmp3_catalog, fetch_radio_browser, fetch_rich_media_info, format_lrc, is_http_url,
-    lyrics_from_raw_text,
+    ArchiveCategory, ArtistDetail, AudiusGenre, CatalogAlbum, CatalogTrack, DiscoverySuggestions,
+    LyricsResult, MUSICMP3_CATEGORIES, MusicMp3Category, PlaylistDetail, PluginStatus,
+    RADIO_CATEGORIES, RadioCategory, RadioStation, RichMediaInfo, StreamingItem, StreamingKind,
+    StreamingSource, UniversalCatalog, download_file_with_headers, fetch_archive_albums,
+    fetch_archive_tracks, fetch_audius_tracks, fetch_deezer_album_tracks,
+    fetch_deezer_artist_detail, fetch_deezer_charts, fetch_deezer_playlist,
+    fetch_discovery_suggestions, fetch_hearthis_tracks, fetch_lrclib_candidates,
+    fetch_lrclib_lyrics_with_duration, fetch_musicmp3_album_tracks, fetch_musicmp3_catalog,
+    fetch_radio_browser, fetch_rich_media_info, format_lrc, is_http_url, is_plugin_active,
+    list_plugins, lyrics_from_raw_text, resolve_soundcloud_stream, resolve_streaming_audio,
+    resolve_ytdlp_stream, search_deezer_universal, search_soundcloud_tracks, search_ytmusic,
+    set_plugin_enabled,
 };
 use ainsuca_queue::{PlayQueue, RepeatMode};
 use iced::widget::{
@@ -211,6 +218,27 @@ enum BgEvent {
         indexed: bool,
         error: Option<String>,
     },
+    CatalogLoaded {
+        req_id: u64,
+        result: Result<UniversalCatalog, String>,
+    },
+    CatalogArtistLoaded {
+        req_id: u64,
+        result: Result<ArtistDetail, String>,
+    },
+    CatalogAlbumLoaded {
+        req_id: u64,
+        result: Result<(CatalogAlbum, Vec<CatalogTrack>), String>,
+    },
+    CatalogPlaylistLoaded {
+        req_id: u64,
+        result: Result<PlaylistDetail, String>,
+    },
+    ResolvedAudioReady {
+        title: String,
+        artist: String,
+        result: Result<StreamingItem, String>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -353,6 +381,29 @@ enum Message {
     OpenDownloadModal(StreamingItem),
     CloseDownloadModal,
     ConfirmDownload { organize_in_library: bool },
+    // Reacciones (Favorito, Me gusta, No me gusta), perfil de gustos y Modo fiesta
+    ReactCurrent(&'static str),
+    ClearReaction(String),
+    PlayReactionTrack(TrackReaction),
+    RequestDeleteDisliked(String),
+    CancelDeleteDisliked,
+    ConfirmDeleteDisliked(String),
+    ToggleSkipOnDislike,
+    TogglePartyModeMix,
+    ToggleSelectedPlaylistPartyMode,
+    ExportTasteProfile,
+    RefreshTaste,
+    // Plugins opcionales
+    TogglePlugin { id: String, enabled: bool },
+    // Explorador universal Deezer / SoundCloud / YouTube Music
+    OpenCatalogExplore,
+    OpenSoundCloudMode,
+    OpenYtMusicMode,
+    OpenCatalogArtist(u64),
+    OpenCatalogAlbum(u64),
+    OpenCatalogPlaylist(u64),
+    CloseCatalogDetail,
+    PlayCatalogTrack(CatalogTrack),
     KeyPressed(keyboard::Key, keyboard::Modifiers),
 }
 
@@ -526,6 +577,19 @@ struct AinsucaApp {
     mpris_track_seq: u64,
 
     toast: String,
+    // Reacciones, perfil propio de gustos, plugins y explorador de catálogo
+    reactions_map: HashMap<String, TrackReaction>,
+    taste_profile: TasteProfile,
+    confirm_delete_disliked_uid: Option<String>,
+    plugins_list: Vec<PluginStatus>,
+    extra_stream_mode: u8, // 0 = normal StreamingSource, 1 = Deezer Explorar, 2 = SoundCloud, 3 = YT Music
+    catalog_data: Option<UniversalCatalog>,
+    catalog_artist_detail: Option<ArtistDetail>,
+    catalog_album_detail: Option<(CatalogAlbum, Vec<CatalogTrack>)>,
+    catalog_playlist_detail: Option<PlaylistDetail>,
+    catalog_loading: bool,
+    catalog_error: Option<String>,
+    catalog_req_id: u64,
 }
 
 fn default_db_path() -> PathBuf {
@@ -863,10 +927,23 @@ impl AinsucaApp {
             mpris,
             _ipc: ipc_server,
             mpris_track_seq: 0,
+            reactions_map: HashMap::new(),
+            taste_profile: TasteProfile::default(),
+            confirm_delete_disliked_uid: None,
+            plugins_list: list_plugins(),
+            extra_stream_mode: 0,
+            catalog_data: None,
+            catalog_artist_detail: None,
+            catalog_album_detail: None,
+            catalog_playlist_detail: None,
+            catalog_loading: false,
+            catalog_error: None,
+            catalog_req_id: 0,
             toast: "Listo para reproducir".into(),
         };
 
         app.reload_library_views(true);
+        app.reload_taste_state();
         app.restore_saved_queue(&saved_map);
         app.reload_playlists(true);
         app.refresh_suggested_playlists();
@@ -1143,13 +1220,110 @@ impl AinsucaApp {
         self.suggested_req_id += 1;
         let req_id = self.suggested_req_id;
         let db_path = self.db_path.clone();
+        let party = self.ui_settings.party_mode_mix;
         let tx = self.bg_tx.clone();
         thread::spawn(move || {
+            let now_ts = current_unix_secs();
+            let bucket = hour_bucket_from_unix(now_ts, -5);
             let items = LibraryDb::open(&db_path)
-                .and_then(|db| db.list_tracks(None))
-                .map(|all| suggest_playlists(&all))
+                .map(|db| {
+                    let all = db.list_tracks(None).unwrap_or_default();
+                    let rx = db.list_reactions("all").unwrap_or_default();
+                    let ev = db.list_recent_events(5000).unwrap_or_default();
+                    suggest_smart_mixes(&all, &rx, &ev, now_ts, bucket, party)
+                })
                 .unwrap_or_default();
             let _ = tx.send(BgEvent::SuggestedPlaylistsReady { req_id, items });
+        });
+    }
+
+    fn reload_taste_state(&mut self) {
+        let rx_list = self.db.list_reactions("all").unwrap_or_default();
+        let ev_list = self.db.list_recent_events(5000).unwrap_or_default();
+        self.taste_profile = build_taste_profile(&rx_list, &ev_list, current_unix_secs());
+        self.reactions_map = rx_list
+            .into_iter()
+            .map(|r| (r.track_uid.clone(), r))
+            .collect();
+    }
+
+    fn current_track_uid(&self) -> Option<String> {
+        let meta = self.now_playing.as_ref()?;
+        let src = if meta.is_live {
+            "radio"
+        } else if meta.is_remote {
+            "streaming"
+        } else {
+            "local"
+        };
+        Some(make_track_uid(&meta.artist, &meta.title, src, &meta.title))
+    }
+
+    fn load_catalog_explore(&mut self) {
+        self.catalog_req_id += 1;
+        let req_id = self.catalog_req_id;
+        let q = self.streaming_query.trim().to_string();
+        self.catalog_loading = true;
+        self.catalog_error = None;
+        self.catalog_artist_detail = None;
+        self.catalog_album_detail = None;
+        self.catalog_playlist_detail = None;
+        let tx = self.bg_tx.clone();
+        thread::spawn(move || {
+            let res = if q.is_empty() {
+                fetch_deezer_charts(15)
+            } else {
+                search_deezer_universal(&q, 15)
+            }
+            .map_err(|e| e.to_string());
+            let _ = tx.send(BgEvent::CatalogLoaded { req_id, result: res });
+        });
+    }
+
+    fn load_extra_streaming(&mut self, mode: u8) {
+        self.streaming_req_id += 1;
+        let req_id = self.streaming_req_id;
+        let q = self.streaming_query.trim().to_string();
+        self.streaming_loading = true;
+        self.streaming_error = None;
+        self.streaming_loaded_once = true;
+        self.selected_remote_album = None;
+        let tx = self.bg_tx.clone();
+        thread::spawn(move || {
+            let res = if mode == 2 {
+                search_soundcloud_tracks(&q, 24)
+            } else {
+                let query = if q.is_empty() { "indie rock" } else { q.as_str() };
+                search_ytmusic(query, 24)
+            }
+            .map_err(|e| e.to_string());
+            let _ = tx.send(BgEvent::StreamingLoaded { req_id, result: res });
+        });
+    }
+
+    fn request_resolve_and_play(&mut self, artist: String, title: String, dur_ms: Option<u64>) {
+        // Primero revisa si ya existe en la biblioteca local para priorizar FLAC/local.
+        let na = normalize_key_part(&artist);
+        let nt = normalize_key_part(&title);
+        if let Some(local) = self
+            .tracks
+            .iter()
+            .find(|t| normalize_key_part(&t.artist) == na && normalize_key_part(&t.title) == nt)
+            .cloned()
+        {
+            self.play_collection(vec![local], 0);
+            self.set_toast(format!("Reproduciendo copia local: {artist} — {title}"));
+            return;
+        }
+        self.set_toast(format!("Buscando stream para {artist} — {title}…"));
+        let tx = self.bg_tx.clone();
+        thread::spawn(move || {
+            let res = resolve_streaming_audio(&artist, &title, dur_ms).map_err(|e| e.to_string());
+            let _ = tx.send(BgEvent::ResolvedAudioReady {
+                title,
+                artist,
+                result: res,
+            });
         });
     }
 
@@ -1981,9 +2155,42 @@ impl AinsucaApp {
     }
 
     fn play_streaming_track(&mut self, item: StreamingItem) {
-        let Some(url) = item.stream_url.clone() else {
+        let Some(raw_url) = item.stream_url.clone() else {
             return;
         };
+        if raw_url.starts_with("sc-transcode:") || raw_url.starts_with("ytdlp:") {
+            let mut item_clone = item.clone();
+            let title = item.title.clone();
+            let artist = item.artist.clone();
+            let tx = self.bg_tx.clone();
+            self.set_toast(format!("Resolviendo audio de {}…", item.source));
+            thread::spawn(move || {
+                let res = if raw_url.starts_with("sc-transcode:") {
+                    resolve_soundcloud_stream(&raw_url)
+                } else {
+                    resolve_ytdlp_stream(&raw_url)
+                };
+                match res {
+                    Ok(direct) => {
+                        item_clone.stream_url = Some(direct);
+                        let _ = tx.send(BgEvent::ResolvedAudioReady {
+                            title,
+                            artist,
+                            result: Ok(item_clone),
+                        });
+                    }
+                    Err(e) => {
+                        let _ = tx.send(BgEvent::ResolvedAudioReady {
+                            title,
+                            artist,
+                            result: Err(e.to_string()),
+                        });
+                    }
+                }
+            });
+            return;
+        }
+        let url = raw_url;
         self.playing_remote = true;
         let play = PlayItem::from_stream(
             url,
@@ -2439,6 +2646,92 @@ impl AinsucaApp {
                         }
                     }
                 }
+                BgEvent::CatalogLoaded { req_id, result } => {
+                    if req_id != self.catalog_req_id {
+                        continue;
+                    }
+                    self.catalog_loading = false;
+                    match result {
+                        Ok(data) => {
+                            for a in &data.artists {
+                                if let Some(ref u) = a.image_url {
+                                    self.covers.request_url(format!("dzart:{}", a.id), u.clone());
+                                }
+                            }
+                            for al in &data.albums {
+                                if let Some(ref u) = al.cover_url {
+                                    self.covers.request_url(format!("dzalb:{}", al.id), u.clone());
+                                }
+                            }
+                            for pl in &data.playlists {
+                                if let Some(ref u) = pl.cover_url {
+                                    self.covers.request_url(format!("dzpl:{}", pl.id), u.clone());
+                                }
+                            }
+                            self.catalog_data = Some(data);
+                            self.catalog_error = None;
+                        }
+                        Err(e) => self.catalog_error = Some(e),
+                    }
+                }
+                BgEvent::CatalogArtistLoaded { req_id, result } => {
+                    if req_id != self.catalog_req_id {
+                        continue;
+                    }
+                    self.catalog_loading = false;
+                    match result {
+                        Ok(detail) => {
+                            if let Some(ref u) = detail.artist.image_url {
+                                self.covers.request_url(format!("dzart:{}", detail.artist.id), u.clone());
+                            }
+                            for al in &detail.albums {
+                                if let Some(ref u) = al.cover_url {
+                                    self.covers.request_url(format!("dzalb:{}", al.id), u.clone());
+                                }
+                            }
+                            self.catalog_artist_detail = Some(detail);
+                            self.catalog_error = None;
+                        }
+                        Err(e) => self.catalog_error = Some(e),
+                    }
+                }
+                BgEvent::CatalogAlbumLoaded { req_id, result } => {
+                    if req_id != self.catalog_req_id {
+                        continue;
+                    }
+                    self.catalog_loading = false;
+                    match result {
+                        Ok((alb, tracks)) => {
+                            if let Some(ref u) = alb.cover_url {
+                                self.covers.request_url(format!("dzalb:{}", alb.id), u.clone());
+                            }
+                            self.catalog_album_detail = Some((alb, tracks));
+                            self.catalog_error = None;
+                        }
+                        Err(e) => self.catalog_error = Some(e),
+                    }
+                }
+                BgEvent::CatalogPlaylistLoaded { req_id, result } => {
+                    if req_id != self.catalog_req_id {
+                        continue;
+                    }
+                    self.catalog_loading = false;
+                    match result {
+                        Ok(detail) => {
+                            self.catalog_playlist_detail = Some(detail);
+                            self.catalog_error = None;
+                        }
+                        Err(e) => self.catalog_error = Some(e),
+                    }
+                }
+                BgEvent::ResolvedAudioReady {
+                    title,
+                    artist,
+                    result,
+                } => match result {
+                    Ok(item) => self.play_streaming_track(item),
+                    Err(e) => self.set_toast(format!("No se encontró audio para {artist} — {title}: {e}")),
+                },
             }
         }
         lyrics_changed
@@ -3197,7 +3490,11 @@ impl AinsucaApp {
             },
             Message::SubmitSearch => match self.page {
                 Page::Radio => self.load_radio(),
-                Page::Streaming => self.load_streaming(),
+                Page::Streaming => match self.extra_stream_mode {
+                    1 => self.load_catalog_explore(),
+                    2 | 3 => self.load_extra_streaming(self.extra_stream_mode),
+                    _ => self.load_streaming(),
+                },
                 _ => {
                     self.search_dirty_ticks = 0;
                     self.selected_album = None;
@@ -3374,6 +3671,7 @@ impl AinsucaApp {
             Message::ReloadRadio => self.load_radio(),
             Message::PlayRadio(st) => self.play_radio_station(st),
             Message::SelectStreamingSource(src) => {
+                self.extra_stream_mode = 0;
                 self.streaming_source = src;
                 self.load_streaming();
             }
@@ -3583,6 +3881,241 @@ impl AinsucaApp {
                 self.duplicates = None;
                 self.start_duplicates_scan();
             }
+            Message::ReactCurrent(mode) => {
+                let Some(meta) = self.now_playing.clone() else {
+                    return Task::none();
+                };
+                let src = if meta.is_live {
+                    "radio"
+                } else if meta.is_remote {
+                    self.current_streaming_item
+                        .as_ref()
+                        .map(|s| s.source.as_str())
+                        .unwrap_or("streaming")
+                } else {
+                    "local"
+                };
+                let uid = make_track_uid(&meta.artist, &meta.title, src, &meta.title);
+                let prev = self.reactions_map.get(&uid).cloned();
+                let (vote, is_fav, ev_type) = match mode {
+                    "fav" => {
+                        let next_fav = !prev.as_ref().is_some_and(|r| r.is_favorite);
+                        (if next_fav { 1 } else { 0 }, next_fav, if next_fav { "favorite" } else { "neutral" })
+                    }
+                    "like" => {
+                        let next_like = prev.as_ref().map(|r| r.vote).unwrap_or(0) != 1 || prev.as_ref().is_some_and(|r| r.is_favorite);
+                        (if next_like { 1 } else { 0 }, false, if next_like { "like" } else { "neutral" })
+                    }
+                    _ => {
+                        let next_dis = prev.as_ref().map(|r| r.vote).unwrap_or(0) != -1;
+                        (if next_dis { -1 } else { 0 }, false, if next_dis { "dislike" } else { "neutral" })
+                    }
+                };
+                let now_ts = current_unix_secs();
+                let rx = TrackReaction {
+                    track_uid: uid.clone(),
+                    artist: meta.artist.clone(),
+                    title: meta.title.clone(),
+                    album: meta.album.clone(),
+                    genre: None,
+                    year: None,
+                    source: src.into(),
+                    stream_url: self.current_streaming_item.as_ref().and_then(|s| s.stream_url.clone()),
+                    artwork_url: meta.art_url.clone(),
+                    duration_ms: self.snap.duration_ms.unwrap_or(0),
+                    vote,
+                    is_favorite: is_fav,
+                    updated_at: now_ts,
+                };
+                if vote == 0 && !is_fav {
+                    let _ = self.db.delete_reaction(&uid);
+                    self.set_toast(format!("Reacción quitada: {}", meta.title));
+                } else {
+                    let _ = self.db.set_reaction(&rx);
+                    let _ = self.db.record_playback_event(&PlaybackEvent {
+                        track_uid: uid.clone(),
+                        artist: meta.artist.clone(),
+                        genre: None,
+                        year: None,
+                        event_type: ev_type.into(),
+                        hour_bucket: hour_bucket_from_unix(now_ts, -5),
+                        weight: event_weight(ev_type),
+                        ts: now_ts,
+                    });
+                    if is_fav {
+                        self.set_toast(format!("Añadida a Favoritas: {}", meta.title));
+                    } else if vote > 0 {
+                        self.set_toast(format!("Me gusta: {}", meta.title));
+                    } else {
+                        self.set_toast(format!("En «No me gusta» (disponible para fiesta): {}", meta.title));
+                    }
+                }
+                self.reload_taste_state();
+                self.refresh_suggested_playlists();
+                if vote < 0 && self.ui_settings.skip_on_dislike && !self.ui_settings.party_mode_mix && !self.playing_remote {
+                    return self.update(Message::NextTrack);
+                }
+            }
+            Message::ClearReaction(uid) => {
+                let _ = self.db.delete_reaction(&uid);
+                self.confirm_delete_disliked_uid = None;
+                self.reload_taste_state();
+                self.refresh_suggested_playlists();
+                self.set_toast("Canción quitada de la lista");
+            }
+            Message::PlayReactionTrack(r) => {
+                self.request_resolve_and_play(r.artist, r.title, (r.duration_ms > 0).then_some(r.duration_ms));
+            }
+            Message::RequestDeleteDisliked(uid) => self.confirm_delete_disliked_uid = Some(uid),
+            Message::CancelDeleteDisliked => self.confirm_delete_disliked_uid = None,
+            Message::ConfirmDeleteDisliked(uid) => {
+                self.confirm_delete_disliked_uid = None;
+                if let Some(track) = self
+                    .tracks
+                    .iter()
+                    .find(|t| make_track_uid(&t.artist, &t.title, "local", &t.path) == uid)
+                    .cloned()
+                {
+                    let p = Path::new(&track.path);
+                    let allowed = self
+                        .ui_settings
+                        .music_dirs
+                        .iter()
+                        .any(|d| p.starts_with(Path::new(d)));
+                    if allowed {
+                        let _ = std::fs::remove_file(p);
+                        let _ = self.db.delete_track_by_id(track.id);
+                        let _ = self.db.delete_reaction(&uid);
+                        self.reload_library_views(false);
+                        self.reload_taste_state();
+                        self.refresh_suggested_playlists();
+                        self.set_toast(format!("Eliminada del dispositivo: {}", track.title));
+                    } else {
+                        self.set_toast("Solo se borran archivos dentro de tus carpetas locales configuradas");
+                    }
+                } else {
+                    let _ = self.db.delete_reaction(&uid);
+                    self.reload_taste_state();
+                    self.set_toast("Quitada de «No me gusta» (no había archivo local)");
+                }
+            }
+            Message::ToggleSkipOnDislike => {
+                self.ui_settings.skip_on_dislike = !self.ui_settings.skip_on_dislike;
+                self.ui_settings.save_to_db(&mut self.db);
+            }
+            Message::TogglePartyModeMix => {
+                self.ui_settings.party_mode_mix = !self.ui_settings.party_mode_mix;
+                self.ui_settings.save_to_db(&mut self.db);
+                self.refresh_suggested_playlists();
+                self.set_toast(if self.ui_settings.party_mode_mix {
+                    "Modo fiesta activo en mixes sugeridos"
+                } else {
+                    "Modo fiesta desactivado (se saltan «No me gusta»)"
+                });
+            }
+            Message::ToggleSelectedPlaylistPartyMode => {
+                if let Some(pid) = self.selected_playlist_id
+                    && let Some(pl) = self.playlists.iter().find(|p| p.id == pid)
+                {
+                    let next = !pl.party_mode;
+                    if self.db.set_playlist_party_mode(pid, next).is_ok() {
+                        self.reload_playlists(false);
+                        self.set_toast(if next {
+                            "Modo fiesta activado en esta playlist"
+                        } else {
+                            "Modo fiesta desactivado"
+                        });
+                    }
+                }
+            }
+            Message::ExportTasteProfile => {
+                if let Ok(exp) = self.db.export_taste()
+                    && let Ok(raw) = serde_json::to_string_pretty(&exp)
+                {
+                    let base = PathBuf::from(&self.ui_settings.downloads_dir);
+                    let dest = base.join("ainsuca-taste.json");
+                    if std::fs::write(&dest, raw).is_ok() {
+                        self.set_toast(format!("Perfil exportado en {}", dest.display()));
+                    } else {
+                        self.set_toast("No se pudo guardar ainsuca-taste.json");
+                    }
+                }
+            }
+            Message::RefreshTaste => {
+                self.reload_taste_state();
+                self.refresh_suggested_playlists();
+                self.set_toast("Perfil y mixes actualizados");
+            }
+            Message::TogglePlugin { id, enabled } => {
+                let _ = set_plugin_enabled(&id, enabled);
+                self.plugins_list = list_plugins();
+                if id == "yt-dlp" && !enabled && self.extra_stream_mode == 3 {
+                    self.extra_stream_mode = 0;
+                }
+                self.set_toast(format!(
+                    "Plugin «{id}»: {}",
+                    if enabled { "activado" } else { "desactivado" }
+                ));
+            }
+            Message::OpenCatalogExplore => {
+                self.extra_stream_mode = 1;
+                self.page = Page::Streaming;
+                self.load_catalog_explore();
+            }
+            Message::OpenSoundCloudMode => {
+                self.extra_stream_mode = 2;
+                self.page = Page::Streaming;
+                self.load_extra_streaming(2);
+            }
+            Message::OpenYtMusicMode => {
+                self.extra_stream_mode = 3;
+                self.page = Page::Streaming;
+                self.load_extra_streaming(3);
+            }
+            Message::OpenCatalogArtist(id) => {
+                self.catalog_req_id += 1;
+                let req_id = self.catalog_req_id;
+                self.catalog_loading = true;
+                self.catalog_album_detail = None;
+                self.catalog_playlist_detail = None;
+                let tx = self.bg_tx.clone();
+                thread::spawn(move || {
+                    let res = fetch_deezer_artist_detail(id).map_err(|e| e.to_string());
+                    let _ = tx.send(BgEvent::CatalogArtistLoaded { req_id, result: res });
+                });
+            }
+            Message::OpenCatalogAlbum(id) => {
+                self.catalog_req_id += 1;
+                let req_id = self.catalog_req_id;
+                self.catalog_loading = true;
+                self.catalog_artist_detail = None;
+                self.catalog_playlist_detail = None;
+                let tx = self.bg_tx.clone();
+                thread::spawn(move || {
+                    let res = fetch_deezer_album_tracks(id).map_err(|e| e.to_string());
+                    let _ = tx.send(BgEvent::CatalogAlbumLoaded { req_id, result: res });
+                });
+            }
+            Message::OpenCatalogPlaylist(id) => {
+                self.catalog_req_id += 1;
+                let req_id = self.catalog_req_id;
+                self.catalog_loading = true;
+                self.catalog_artist_detail = None;
+                self.catalog_album_detail = None;
+                let tx = self.bg_tx.clone();
+                thread::spawn(move || {
+                    let res = fetch_deezer_playlist(id).map_err(|e| e.to_string());
+                    let _ = tx.send(BgEvent::CatalogPlaylistLoaded { req_id, result: res });
+                });
+            }
+            Message::CloseCatalogDetail => {
+                self.catalog_artist_detail = None;
+                self.catalog_album_detail = None;
+                self.catalog_playlist_detail = None;
+            }
+            Message::PlayCatalogTrack(t) => {
+                self.request_resolve_and_play(t.artist, t.title, (t.duration_ms > 0).then_some(t.duration_ms));
+            }
             Message::KeyPressed(key, mods) => {
                 if matches!(key, keyboard::Key::Named(keyboard::key::Named::Escape)) {
                     if self.download_modal_item.take().is_some()
@@ -3650,6 +4183,7 @@ impl AinsucaApp {
             || self.active_downloads > 0
             || self.radio_loading
             || self.streaming_loading
+            || self.catalog_loading
             || self.remote_album_loading
             || self.lyrics_loading
             || self.lyrics_candidates_loading
@@ -4675,34 +5209,52 @@ impl AinsucaApp {
                 }
                 r.into()
             }
-            Page::Streaming => row![
-                button(text("MusicMP3").size(12))
-                    .padding([7, 14])
-                    .style(theme::filter_pill_style(
-                        self.streaming_source == StreamingSource::MusicMp3
-                    ))
-                    .on_press(Message::SelectStreamingSource(StreamingSource::MusicMp3)),
-                button(text("Audius").size(12))
-                    .padding([7, 14])
-                    .style(theme::filter_pill_style(
-                        self.streaming_source == StreamingSource::Audius
-                    ))
-                    .on_press(Message::SelectStreamingSource(StreamingSource::Audius)),
-                button(text("HearThis").size(12))
-                    .padding([7, 14])
-                    .style(theme::filter_pill_style(
-                        self.streaming_source == StreamingSource::HearThis
-                    ))
-                    .on_press(Message::SelectStreamingSource(StreamingSource::HearThis)),
-                button(text("Archive.org").size(12))
-                    .padding([7, 14])
-                    .style(theme::filter_pill_style(
-                        self.streaming_source == StreamingSource::Archive
-                    ))
-                    .on_press(Message::SelectStreamingSource(StreamingSource::Archive)),
-            ]
-            .spacing(6)
-            .into(),
+            Page::Streaming => {
+                let mut r = row![
+                    button(text("Explorar").size(12))
+                        .padding([7, 13])
+                        .style(theme::filter_pill_style(self.extra_stream_mode == 1))
+                        .on_press(Message::OpenCatalogExplore),
+                    button(text("MusicMP3").size(12))
+                        .padding([7, 13])
+                        .style(theme::filter_pill_style(
+                            self.extra_stream_mode == 0 && self.streaming_source == StreamingSource::MusicMp3
+                        ))
+                        .on_press(Message::SelectStreamingSource(StreamingSource::MusicMp3)),
+                    button(text("SoundCloud").size(12))
+                        .padding([7, 13])
+                        .style(theme::filter_pill_style(self.extra_stream_mode == 2))
+                        .on_press(Message::OpenSoundCloudMode),
+                    button(text("Audius").size(12))
+                        .padding([7, 13])
+                        .style(theme::filter_pill_style(
+                            self.extra_stream_mode == 0 && self.streaming_source == StreamingSource::Audius
+                        ))
+                        .on_press(Message::SelectStreamingSource(StreamingSource::Audius)),
+                    button(text("HearThis").size(12))
+                        .padding([7, 13])
+                        .style(theme::filter_pill_style(
+                            self.extra_stream_mode == 0 && self.streaming_source == StreamingSource::HearThis
+                        ))
+                        .on_press(Message::SelectStreamingSource(StreamingSource::HearThis)),
+                    button(text("Archive.org").size(12))
+                        .padding([7, 13])
+                        .style(theme::filter_pill_style(
+                            self.extra_stream_mode == 0 && self.streaming_source == StreamingSource::Archive
+                        ))
+                        .on_press(Message::SelectStreamingSource(StreamingSource::Archive)),
+                ]
+                .spacing(6);
+                if is_plugin_active("yt-dlp") {
+                    r = r.push(
+                        button(text("YT Music").size(12))
+                            .padding([7, 13])
+                            .style(theme::filter_pill_style(self.extra_stream_mode == 3))
+                            .on_press(Message::OpenYtMusicMode),
+                    );
+                }
+                r.into()
+            }
             Page::NowPlaying => row![
                 button(
                     row![
@@ -4945,6 +5497,16 @@ impl AinsucaApp {
         .spacing(14)
         .align_x(Alignment::Center)
         .width(Length::Fill);
+
+        if let Some(uid) = self.current_track_uid() {
+            layout_col = layout_col.push(self.view_reaction_buttons(
+                &uid,
+                false,
+                Message::ReactCurrent("fav"),
+                Message::ReactCurrent("like"),
+                Message::ReactCurrent("dislike"),
+            ));
+        }
 
         if let Some(ref st_item) = self.current_streaming_item {
             layout_col = layout_col.push(
@@ -6793,44 +7355,74 @@ impl AinsucaApp {
         }
 
         let source_row: Element<'_, Message> = if is_mobile {
-            scrollable(
-                row![
-                    button(text("MusicMP3").size(12))
+            let mut r = row![
+                button(text("Explorar").size(12))
+                    .padding([6, 12])
+                    .style(theme::filter_pill_style(self.extra_stream_mode == 1))
+                    .on_press(Message::OpenCatalogExplore),
+                button(text("MusicMP3").size(12))
+                    .padding([6, 12])
+                    .style(theme::filter_pill_style(
+                        self.extra_stream_mode == 0
+                            && self.streaming_source == StreamingSource::MusicMp3
+                    ))
+                    .on_press(Message::SelectStreamingSource(StreamingSource::MusicMp3)),
+                button(text("SoundCloud").size(12))
+                    .padding([6, 12])
+                    .style(theme::filter_pill_style(self.extra_stream_mode == 2))
+                    .on_press(Message::OpenSoundCloudMode),
+                button(text("Audius").size(12))
+                    .padding([6, 12])
+                    .style(theme::filter_pill_style(
+                        self.extra_stream_mode == 0
+                            && self.streaming_source == StreamingSource::Audius
+                    ))
+                    .on_press(Message::SelectStreamingSource(StreamingSource::Audius)),
+                button(text("HearThis").size(12))
+                    .padding([6, 12])
+                    .style(theme::filter_pill_style(
+                        self.extra_stream_mode == 0
+                            && self.streaming_source == StreamingSource::HearThis
+                    ))
+                    .on_press(Message::SelectStreamingSource(StreamingSource::HearThis)),
+                button(text("Archive.org").size(12))
+                    .padding([6, 12])
+                    .style(theme::filter_pill_style(
+                        self.extra_stream_mode == 0
+                            && self.streaming_source == StreamingSource::Archive
+                    ))
+                    .on_press(Message::SelectStreamingSource(StreamingSource::Archive)),
+            ]
+            .spacing(6);
+            if is_plugin_active("yt-dlp") {
+                r = r.push(
+                    button(text("YT Music").size(12))
                         .padding([6, 12])
-                        .style(theme::filter_pill_style(
-                            self.streaming_source == StreamingSource::MusicMp3
-                        ))
-                        .on_press(Message::SelectStreamingSource(StreamingSource::MusicMp3)),
-                    button(text("Audius").size(12))
-                        .padding([6, 12])
-                        .style(theme::filter_pill_style(
-                            self.streaming_source == StreamingSource::Audius
-                        ))
-                        .on_press(Message::SelectStreamingSource(StreamingSource::Audius)),
-                    button(text("HearThis").size(12))
-                        .padding([6, 12])
-                        .style(theme::filter_pill_style(
-                            self.streaming_source == StreamingSource::HearThis
-                        ))
-                        .on_press(Message::SelectStreamingSource(StreamingSource::HearThis)),
-                    button(text("Archive.org").size(12))
-                        .padding([6, 12])
-                        .style(theme::filter_pill_style(
-                            self.streaming_source == StreamingSource::Archive
-                        ))
-                        .on_press(Message::SelectStreamingSource(StreamingSource::Archive)),
-                ]
-                .spacing(6),
-            )
-            .direction(scrollable::Direction::Horizontal(
-                scrollable::Scrollbar::hidden(),
-            ))
-            .into()
+                        .style(theme::filter_pill_style(self.extra_stream_mode == 3))
+                        .on_press(Message::OpenYtMusicMode),
+                );
+            }
+            scrollable(r)
+                .direction(scrollable::Direction::Horizontal(
+                    scrollable::Scrollbar::hidden(),
+                ))
+                .into()
         } else {
             row![].into()
         };
 
-        let sub_filters: Element<'_, Message> = match self.streaming_source {
+        let sub_filters: Element<'_, Message> = if self.extra_stream_mode == 2 {
+            text("SoundCloud APIv2 — pistas, sets y mezclas independientes")
+                .size(12)
+                .color(theme::TEXT_MUTED)
+                .into()
+        } else if self.extra_stream_mode == 3 {
+            text("YouTube Music (InnerTube + plugin opcional yt-dlp)")
+                .size(12)
+                .color(theme::TEXT_MUTED)
+                .into()
+        } else {
+            match self.streaming_source {
             StreamingSource::MusicMp3 => {
                 let mut r = row![].spacing(6);
                 for c in MUSICMP3_CATEGORIES {
@@ -6883,6 +7475,7 @@ impl AinsucaApp {
                 .size(12)
                 .color(theme::TEXT_MUTED)
                 .into(),
+            }
         };
 
         let header = row![
@@ -6890,7 +7483,7 @@ impl AinsucaApp {
                 text("Streaming")
                     .size(if is_mobile { 18 } else { 22 })
                     .color(theme::TEXT_PRIMARY),
-                text("MusicMP3 ★ · Audius · HearThis.at · Archive.org")
+                text("Explorar (Deezer) · MusicMP3 ★ · SoundCloud · Audius · HearThis · Archive")
                     .size(12)
                     .color(theme::TEXT_SECONDARY),
             ]
@@ -6909,6 +7502,19 @@ impl AinsucaApp {
             .on_press(Message::ReloadStreaming),
         ]
         .align_y(Alignment::Center);
+
+        if self.extra_stream_mode == 1 {
+            return column![
+                header,
+                source_row,
+                scrollable(self.view_catalog_explore(is_mobile))
+                    .style(theme::clean_scrollable_style)
+                    .height(Length::Fill),
+            ]
+            .spacing(10)
+            .height(Length::Fill)
+            .into();
+        }
 
         let body: Element<'_, Message> = if self.streaming_loading || self.remote_album_loading {
             container(
@@ -7481,6 +8087,8 @@ impl AinsucaApp {
                     .color(theme::TEXT_PRIMARY),
                 kpis,
                 self.view_appearance_settings(is_mobile),
+                self.view_taste_settings_card(is_mobile),
+                self.view_plugins_settings_card(),
                 scan_card,
                 rg_card,
                 text(format!("Estado: {}", self.toast))
@@ -7649,11 +8257,29 @@ impl AinsucaApp {
             .into()
         };
 
-        let left = button(left_inner)
-            .padding(2)
-            .width(Length::FillPortion(3))
-            .style(theme::ghost_icon_button_style)
-            .on_press(Message::OpenNowPlaying);
+        let left_rx: Element<'_, Message> = if let Some(uid) = self.current_track_uid() {
+            self.view_reaction_buttons(
+                &uid,
+                true,
+                Message::ReactCurrent("fav"),
+                Message::ReactCurrent("like"),
+                Message::ReactCurrent("dislike"),
+            )
+        } else {
+            space::horizontal().width(0).into()
+        };
+
+        let left = row![
+            button(left_inner)
+                .padding(2)
+                .width(Length::Fill)
+                .style(theme::ghost_icon_button_style)
+                .on_press(Message::OpenNowPlaying),
+            left_rx,
+        ]
+        .spacing(4)
+        .align_y(Alignment::Center)
+        .width(Length::FillPortion(3));
 
         let is_playing = self.snap.state == PlaybackState::Playing;
         let repeat_icon = match self.queue.repeat_mode() {

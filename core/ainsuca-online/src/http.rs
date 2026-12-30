@@ -118,6 +118,66 @@ pub fn get_json<T: serde::de::DeserializeOwned>(url: &str) -> Result<T> {
     serde_json::from_slice(&buf).map_err(|e| OnlineError::Json(e.to_string()))
 }
 
+pub fn get_json_with_user_agent<T: serde::de::DeserializeOwned>(
+    url: &str,
+    user_agent: &str,
+) -> Result<T> {
+    if !is_http_url(url) {
+        return Err(OnlineError::Http("URL inválida o esquema no permitido".into()));
+    }
+    let ua = sanitize_header_value(user_agent).unwrap_or_else(|| USER_AGENT.to_string());
+    let resp = shared_agent()
+        .get(url)
+        .header("Accept", "application/json")
+        .header("User-Agent", &ua)
+        .call()
+        .map_err(|e| OnlineError::Http(e.to_string()))?;
+    let mut buf = Vec::new();
+    resp.into_body()
+        .into_reader()
+        .take((MAX_JSON_BYTES + 1) as u64)
+        .read_to_end(&mut buf)
+        .map_err(|e| OnlineError::Http(e.to_string()))?;
+    if buf.len() > MAX_JSON_BYTES {
+        return Err(OnlineError::Json("respuesta JSON excede límite seguro (8 MiB)".into()));
+    }
+    serde_json::from_slice(&buf).map_err(|e| OnlineError::Json(e.to_string()))
+}
+
+pub fn post_json_body<T: serde::de::DeserializeOwned>(
+    url: &str,
+    body_json: &str,
+    referer: Option<&str>,
+    user_agent: Option<&str>,
+) -> Result<T> {
+    if !is_http_url(url) {
+        return Err(OnlineError::Http("URL inválida o esquema no permitido".into()));
+    }
+    let mut req = shared_agent()
+        .post(url)
+        .header("Accept", "application/json")
+        .header("Content-Type", "application/json");
+    if let Some(r) = referer.and_then(sanitize_header_value) {
+        req = req.header("Referer", &r);
+    }
+    if let Some(ua) = user_agent.and_then(sanitize_header_value) {
+        req = req.header("User-Agent", &ua);
+    }
+    let resp = req
+        .send(body_json)
+        .map_err(|e| OnlineError::Http(e.to_string()))?;
+    let mut buf = Vec::new();
+    resp.into_body()
+        .into_reader()
+        .take((MAX_JSON_BYTES + 1) as u64)
+        .read_to_end(&mut buf)
+        .map_err(|e| OnlineError::Http(e.to_string()))?;
+    if buf.len() > MAX_JSON_BYTES {
+        return Err(OnlineError::Json("respuesta JSON excede límite seguro (8 MiB)".into()));
+    }
+    serde_json::from_slice(&buf).map_err(|e| OnlineError::Json(e.to_string()))
+}
+
 pub fn get_text_with_referer(url: &str, referer: Option<&str>) -> Result<String> {
     if !is_http_url(url) {
         return Err(OnlineError::Http("URL inválida o esquema no permitido".into()));

@@ -5,6 +5,13 @@ Todos los cambios relevantes de **Ainsuca** se documentan en este archivo.
 ## [0.1.0-alpha.0] — 2026-12-29
 
 ### Añadido
+- **Sistema de reacciones (`Favorito` / `Me gusta` / `No me gusta`), motor de gustos y `Modo fiesta`:**
+  - `core/ainsuca-library`: tablas `track_reactions` y `playback_events` (tope 20.000), columna `playlists.party_mode` con migración segura, `track_uid` normalizado compartido entre biblioteca local y streaming, exportación/importación `ainsuca-taste.json`, motor `taste.rs` (decaimiento de 90 días, peso por evento, Moodbar, exclusión dura de `No me gusta` salvo `party_mode = true`, mezclas dinámicas por franja/mood/redescubrimiento), importación `.json` en `playlists.rs` y enriquecimiento opcional de etiquetas vía `lofty 0.26` (`enrich.rs`).
+  - `ainsuca-desktop` y `apps/ainsuca-web`/APK: botones de reacción en `NowPlaying` y reproductor flotante, listas **`Favoritas`** y **`No me gusta`** (omitidas en automático, **nunca auto-eliminadas**, confirmación explícita en dos pasos para borrar archivos locales y **siempre disponibles para `Modo fiesta`**), toggle `Modo fiesta` y tarjeta de perfil de escucha con export/import JSON.
+- **Catálogo universal de streaming, `AudioResolver` y plugins modulares (`yt-dlp` opcional):**
+  - `core/ainsuca-online`: clientes `deezer.rs` (charts, búsqueda universal, artista/discografía/relacionados, álbum, playlists públicas), `musicbrainz.rs` (`1.1 s` rate-limit + Cover Art Archive + iTunes `1200×1200`), `soundcloud.rs` (APIv2), `resolver.rs` (cascada Local → MusicMP3 ★ → SoundCloud → Audius → HearThis → `yt-dlp` opcional), `plugins.rs` (registro JSON en `~/.config/ainsuca/plugins/` con verificación de compatibilidad por SO/binario) y `ytmusic.rs` (InnerTube `WEB_REMIX` sin Python + `yt-dlp` externo opcional en Linux; no incluido en APK Android).
+  - `ainsuca-cli`: nuevos subcomandos `like`, `dislike`, `fav`, `unreact`, `taste`, `catalog`, `plugins`, `yt`, `resolve` y `enrich`.
+  - `packaging/android`: puente `fetchDeezerJson` y `deleteDocumentUri` (SAF seguro bajo confirmación) + explorador Deezer y reacciones en `apps/ainsuca-web` (`ainsuca-pwa-v7`).
 - **Carpetas múltiples explícitas en todos los reproductores (cero escaneo global del dispositivo):**
   - **Escritorio (`ainsuca-desktop`) y CLI (`ainsuca folders list|add|remove|scan`):** lista `paths.music_dirs` en SQLite; permite agregar varias carpetas o quitar cualquiera limpiando solo sus referencias en DB (archivos intactos).
   - **PWA (`apps/ainsuca-web/`):** selector de carpetas múltiples con persistencia en **IndexedDB** (`showDirectoryPicker`) y fallback `webkitdirectory`.

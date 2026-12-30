@@ -1,4 +1,5 @@
 mod agent_cli;
+mod extra_cli;
 mod tui;
 
 use std::path::{Path, PathBuf};
@@ -11,6 +12,10 @@ use agent_cli::{
     FoldersCmd, LyricsCmd, PlaylistCmd, QueueCmd, RadioCmd, StreamCmd, default_socket_path,
     handle_discover, handle_folders, handle_info, handle_lyrics, handle_playlist, handle_queue,
     handle_radio, handle_stream, ipc_call, parse_seek_arg, parse_toggle_arg, print_val,
+};
+use extra_cli::{
+    CatalogCmd, PluginsCmd, TasteCmd, YtCmd, handle_catalog, handle_enrich, handle_plugins,
+    handle_react, handle_resolve, handle_taste, handle_yt,
 };
 use ainsuca_audio::{
     EQ_BAND_COUNT, EngineCommand, EngineHandle, PlayItem, PlaybackState, measure_file_loudness,
@@ -222,6 +227,59 @@ enum Commands {
     },
     /// Descubrimiento de artistas, álbumes y canciones similares.
     Discover { seeds: Vec<String> },
+    /// Marca como Me gusta (actual o indicando artista y título).
+    Like {
+        artist: Option<String>,
+        title: Option<String>,
+    },
+    /// Marca como No me gusta (exclusión de mixes; disponible en modo fiesta).
+    Dislike {
+        artist: Option<String>,
+        title: Option<String>,
+    },
+    /// Marca como Favorita (actual o indicando artista y título).
+    Fav {
+        artist: Option<String>,
+        title: Option<String>,
+    },
+    /// Quita la reacción de una canción.
+    Unreact {
+        artist: Option<String>,
+        title: Option<String>,
+    },
+    /// Perfil propio de gustos, Favoritas, No me gusta, mixes y sincronización JSON.
+    Taste {
+        #[command(subcommand)]
+        sub: TasteCmd,
+    },
+    /// Catálogo universal estilo Spotify/Deezer (charts, artistas, álbumes, playlists).
+    Catalog {
+        #[command(subcommand)]
+        sub: CatalogCmd,
+    },
+    /// Gestión modular de plugins opcionales (ej. `yt-dlp`).
+    Plugins {
+        #[command(subcommand)]
+        sub: PluginsCmd,
+    },
+    /// Búsqueda/playlists/streams de YouTube Music (requiere plugin `yt-dlp`).
+    Yt {
+        #[command(subcommand)]
+        sub: YtCmd,
+    },
+    /// Resuelve el mejor stream real para una canción (MusicMP3 → SoundCloud → Audius → yt-dlp).
+    Resolve {
+        artist: String,
+        title: String,
+        #[arg(long)]
+        duration_ms: Option<u64>,
+    },
+    /// Enriquece metadatos y portada de un archivo local vía MusicBrainz + CAA + iTunes.
+    Enrich {
+        target: String,
+        #[arg(long)]
+        overwrite: bool,
+    },
 }
 
 fn default_db_path() -> PathBuf {
@@ -885,6 +943,16 @@ fn main() -> Result<()> {
         Commands::Lyrics { sub } => handle_lyrics(&db_path, &socket, sub, as_json)?,
         Commands::Info { artist, album } => handle_info(&artist, &album, as_json)?,
         Commands::Discover { seeds } => handle_discover(&seeds, as_json)?,
+        Commands::Like { artist, title } => handle_react(&db_path, &socket, "like", artist, title, as_json)?,
+        Commands::Dislike { artist, title } => handle_react(&db_path, &socket, "dislike", artist, title, as_json)?,
+        Commands::Fav { artist, title } => handle_react(&db_path, &socket, "favorite", artist, title, as_json)?,
+        Commands::Unreact { artist, title } => handle_react(&db_path, &socket, "neutral", artist, title, as_json)?,
+        Commands::Taste { sub } => handle_taste(&db_path, sub, as_json)?,
+        Commands::Catalog { sub } => handle_catalog(sub, as_json)?,
+        Commands::Plugins { sub } => handle_plugins(sub, as_json)?,
+        Commands::Yt { sub } => handle_yt(sub, as_json)?,
+        Commands::Resolve { artist, title, duration_ms } => handle_resolve(&artist, &title, duration_ms, as_json)?,
+        Commands::Enrich { target, overwrite } => handle_enrich(&db_path, &target, overwrite, as_json)?,
     }
 
     Ok(())

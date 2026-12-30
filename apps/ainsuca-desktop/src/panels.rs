@@ -284,9 +284,17 @@ impl AinsucaApp {
                         row![
                             column![
                                 text(truncate(&pl.name, 22)).size(theme::fs(13.0)),
-                                text(format!("{} canciones", pl.track_count))
+                                text(if pl.party_mode {
+                                    format!("{} canciones · Fiesta", pl.track_count)
+                                } else {
+                                    format!("{} canciones", pl.track_count)
+                                })
                                     .size(theme::fs(10.5))
-                                    .color(theme::TEXT_MUTED),
+                                    .color(if pl.party_mode {
+                                        theme::accent_light()
+                                    } else {
+                                        theme::TEXT_MUTED
+                                    }),
                             ]
                             .spacing(1)
                             .width(Length::Fill),
@@ -376,6 +384,17 @@ impl AinsucaApp {
                     .padding([7, 12])
                     .style(theme::toggle_pill_style(false))
                     .on_press(Message::EnqueueSelectedPlaylist),
+                    button(
+                        row![
+                            icon(Icon::Sparkles, 13.0, if pl.party_mode { theme::INK_ON_LIGHT } else { theme::TEXT_SECONDARY }),
+                            text(if pl.party_mode { "Fiesta: Sí" } else { "Modo fiesta" }).size(theme::fs(11.5)),
+                        ]
+                        .spacing(5)
+                        .align_y(Alignment::Center),
+                    )
+                    .padding([7, 12])
+                    .style(theme::toggle_pill_style(pl.party_mode))
+                    .on_press(Message::ToggleSelectedPlaylistPartyMode),
                     text(format!("{} canciones", pl.track_count))
                         .size(theme::fs(11.5))
                         .color(theme::TEXT_MUTED),
@@ -572,14 +591,23 @@ impl AinsucaApp {
             .into()
         };
 
+        let body_split: Element<'_, Message> = if is_mobile {
+            column![left_panel, right_panel].spacing(12).into()
+        } else {
+            row![left_panel, right_panel]
+                .spacing(14)
+                .height(Length::Fill)
+                .into()
+        };
+
         if is_mobile {
-            scrollable(column![left_panel, right_panel].spacing(12))
+            scrollable(column![self.view_reaction_lists_panel(true), body_split].spacing(12))
                 .style(theme::clean_scrollable_style)
                 .height(Length::Fill)
                 .into()
         } else {
-            row![left_panel, right_panel]
-                .spacing(14)
+            column![self.view_reaction_lists_panel(false), body_split]
+                .spacing(12)
                 .height(Length::Fill)
                 .into()
         }

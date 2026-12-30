@@ -1,3 +1,15 @@
+import {
+  loadTaste,
+  getReaction,
+  toggleReaction,
+  clearReactionByUid,
+  isDisliked,
+  summarizeTaste,
+  exportTasteJson,
+  mergeTasteJson,
+  normKey,
+} from "./taste.js";
+
 const RADIO_MIRRORS = [
   "https://de1.api.radio-browser.info",
   "https://at1.api.radio-browser.info",
@@ -88,6 +100,15 @@ const state = {
   backdropEnabled: localStorage.getItem("ainsuca.backdropEnabled") !== "0",
   haloIntensity: parseFloat(localStorage.getItem("ainsuca.halo") || "0.9"),
   darkness: parseFloat(localStorage.getItem("ainsuca.darkness") || "0.78"),
+  tasteData: loadTaste(),
+  skipOnDislike: localStorage.getItem("ainsuca.skipOnDislike") !== "0",
+  partyMode: localStorage.getItem("ainsuca.partyMode") === "1",
+  confirmDeleteDislikedUid: null,
+  exploreData: null,
+  exploreQuery: "",
+  exploreArtist: null,
+  exploreAlbum: null,
+  explorePlaylist: null,
 };
 
 const AUDIO_EXT_RE = /\.(mp3|flac|ogg|opus|m4a|aac|wav|alac|aiff)$/i;
@@ -365,11 +386,15 @@ window.onAinsucaNativeAlbum = settleNativeReq;
 
 window.ainsucaNavigate = (page) => navigate(page);
 window.ainsucaOpenStreamSource = (src) => {
-  if (["musicmp3", "soundcloud", "audius", "hearthis", "archive"].includes(src)) {
+  if (["explore", "musicmp3", "soundcloud", "audius", "hearthis", "archive"].includes(src)) {
     state.streamSource = src;
     state.remoteAlbum = null;
+    state.exploreArtist = null;
+    state.exploreAlbum = null;
+    state.explorePlaylist = null;
     navigate("streaming");
-    loadStreaming();
+    if (src === "explore") loadExplore(state.exploreQuery || "");
+    else loadStreaming();
   }
 };
 
@@ -525,10 +550,146 @@ function prevTrack() {
 
 function nextTrack() {
   if (state.queue.length === 0) return;
-  state.queueIdx = state.shuffle
-    ? Math.floor(Math.random() * state.queue.length)
-    : (state.queueIdx + 1) % state.queue.length;
+  if (state.shuffle) {
+    const candidates = state.partyMode
+      ? state.queue.map((_, i) => i)
+      : state.queue.map((t, i) => (!isDisliked(state.tasteData, t) ? i : -1)).filter((i) => i >= 0);
+    const pool = candidates.length ? candidates : state.queue.map((_, i) => i);
+    state.queueIdx = pool[Math.floor(Math.random() * pool.length)];
+    playItem(state.queue[state.queueIdx]);
+    return;
+  }
+  let idx = state.queueIdx;
+  for (let step = 0; step < state.queue.length; step++) {
+    idx = (idx + 1) % state.queue.length;
+    if (state.partyMode || !isDisliked(state.tasteData, state.queue[idx])) {
+      state.queueIdx = idx;
+      playItem(state.queue[state.queueIdx]);
+      return;
+    }
+  }
+  state.queueIdx = (state.queueIdx + 1) % state.queue.length;
   playItem(state.queue[state.queueIdx]);
+}
+
+function findLocalMatch(artist, title) {
+  const na = normKey(artist);
+  const nt = normKey(title);
+  if (!na || !nt) return null;
+  return state.localTracks.find((t) => normKey(t.artist) === na && normKey(t.title) === nt) || null;
+}
+
+function rxToMetaItem(rx) {
+  return {
+    title: rx.title || "",
+    artist: rx.artist || "",
+    album: rx.album || "",
+    art: rx.artwork_url || "",
+    url: rx.stream_url || "",
+    source: rx.source || "stream",
+    duration: Math.round((rx.duration_ms || 0) / 1000),
+    isLocal: rx.source === "local",
+    isLive: rx.source === "radio",
+  };
+}
+
+async function resolveAndPlayMeta(meta) {
+  const local = findLocalMatch(meta.artist, meta.title);
+  if (local) {
+    toast(`Reproduciendo local: ${local.title}`);
+    setQueueAndPlay([local], 0);
+    return;
+  }
+  if (meta.url && !meta.url.startsWith("blob:") && (meta.url.startsWith("http://") || meta.url.startsWith("https://"))) {
+    setQueueAndPlay([meta], 0);
+    return;
+  }
+  const q = `${meta.artist || ""} ${meta.title || ""}`.trim();
+  if (!q) return;
+  toast(`Resolviendo audio para «${meta.title}»…`);
+  try {
+    if (hasNativeSources()) {
+      const m3 = await callNativeCatalog((id) =>
+        window.AinsucaAndroid.fetchMusicMp3Catalog(id, "top", q, 12)
+      );
+      const trackHit = (Array.isArray(m3) ? m3 : []).find((x) => x.kind === "track" && x.url);
+      if (trackHit) {
+        setQueueAndPlay([{ ...trackHit, art: trackHit.art || meta.art || "" }], 0);
+        return;
+      }
+      const albumHit = (Array.isArray(m3) ? m3 : []).find((x) => x.kind === "album" && x.id);
+      if (albumHit) {
+        const tracks = await callNativeCatalog((id) =>
+          window.AinsucaAndroid.fetchMusicMp3Album(id, albumHit.id, albumHit.artist || "", albumHit.title || "", albumHit.art || "")
+        );
+        const nt = normKey(meta.title);
+        const chosen = (Array.isArray(tracks) ? tracks : []).find((x) => normKey(x.title).includes(nt) || nt.includes(normKey(x.title))) || (Array.isArray(tracks) ? tracks[0] : null);
+        if (chosen?.url) {
+          setQueueAndPlay([{ ...chosen, art: chosen.art || meta.art || "" }], 0);
+          return;
+        }
+      }
+      const sc = await callNativeCatalog((id) =>
+        window.AinsucaAndroid.fetchSoundCloudCatalog(id, q, 6)
+      );
+      const scHit = (Array.isArray(sc) ? sc : []).find((x) => x.url);
+      if (scHit) {
+        setQueueAndPlay([{ ...scHit, art: scHit.art || meta.art || "" }], 0);
+        return;
+      }
+    }
+    const aud = await (await fetch(`https://discoveryprovider.audius.co/v1/tracks/search?query=${encodeURIComponent(q)}&app_name=ainsuca`)).json();
+    const first = (aud.data || [])[0];
+    if (first?.id) {
+      setQueueAndPlay([{
+        title: first.title || meta.title,
+        artist: first.user?.name || meta.artist,
+        album: first.genre || meta.album || "Audius",
+        source: "Audius",
+        art: first.artwork?.["480x480"] || meta.art || "",
+        url: `https://discoveryprovider.audius.co/v1/tracks/${first.id}/stream?app_name=ainsuca`,
+        duration: first.duration || 0,
+        kind: "track",
+        isLive: false,
+      }], 0);
+      return;
+    }
+    const ht = await (await fetch(`https://api-v2.hearthis.at/search/?t=${encodeURIComponent(q)}&count=5`)).json();
+    const hHit = (Array.isArray(ht) ? ht : []).find((x) => x.stream_url);
+    if (hHit) {
+      setQueueAndPlay([{
+        title: hHit.title || meta.title,
+        artist: hHit.user?.username || meta.artist,
+        album: hHit.genre || meta.album || "HearThis",
+        source: "HearThis",
+        art: hHit.artwork_url || meta.art || "",
+        url: hHit.stream_url,
+        duration: Number(hHit.duration || 0),
+        kind: "track",
+        isLive: false,
+      }], 0);
+      return;
+    }
+    toast(`No se encontró fuente directa para «${meta.title}»`);
+  } catch (e) {
+    toast(`Error resolviendo audio: ${e.message}`);
+  }
+}
+
+function toggleNowReaction(mode) {
+  if (!state.now) return;
+  const entry = toggleReaction(state.tasteData, state.now, mode);
+  if (mode === "fav") toast(entry?.is_favorite ? "Añadida a Favoritas" : "Quitada de Favoritas");
+  else if (mode === "like") toast(entry?.vote > 0 ? "Me gusta guardado" : "Reacción eliminada");
+  else if (mode === "dislike") {
+    toast(entry?.vote < 0 ? "Marcada como No me gusta (disponible para Modo fiesta)" : "Quitada de No me gusta");
+    if (entry?.vote < 0 && state.skipOnDislike && !state.partyMode && !state.now.isLive && state.queue.length > 1) {
+      nextTrack();
+      return;
+    }
+  }
+  renderNow();
+  if (state.page === "queue") renderQueue();
 }
 
 function setQueueAndPlay(list, idx = 0) {
@@ -544,7 +705,14 @@ function navigate(page) {
   document.querySelectorAll(".nav-btn").forEach((b) => b.classList.toggle("active", b.dataset.page === page));
   document.querySelectorAll(".view").forEach((v) => v.classList.toggle("active", v.id === `view-${page}`));
   if (page === "radio" && !state.radioItems.length) loadRadio();
-  if (page === "streaming" && !state.streamItems.length) loadStreaming();
+  if (page === "streaming") {
+    if (state.streamSource === "explore") {
+      if (!state.exploreData) loadExplore(state.exploreQuery || "");
+      else renderExplore();
+    } else if (!state.streamItems.length) {
+      loadStreaming();
+    }
+  }
   if (page === "local") renderLocal();
   if (page === "now") renderNow();
   if (page === "queue") renderQueue();
@@ -771,11 +939,11 @@ async function openRemoteAlbum(album) {
 
 function streamHeaderHtml() {
   const srcs = hasNativeSources()
-    ? [["musicmp3", "MusicMP3", true], ["soundcloud", "SoundCloud", false], ["audius", "Audius", false], ["hearthis", "HearThis", false], ["archive", "Archive.org", false]]
+    ? [["explore", "Explorar", false], ["musicmp3", "MusicMP3", true], ["soundcloud", "SoundCloud", false], ["audius", "Audius", false], ["hearthis", "HearThis", false], ["archive", "Archive.org", false]]
     : [["audius", "Audius", false], ["hearthis", "HearThis", false], ["archive", "Archive.org", false]];
   const subtitle = hasNativeSources()
-    ? "MusicMP3 ★ · SoundCloud · Audius · HearThis.at · Archive.org"
-    : "Audius · HearThis.at · Archive.org (MusicMP3 y SoundCloud activos en APK Android / Linux)";
+    ? "Explorar (Deezer) · MusicMP3 ★ · SoundCloud · Audius · HearThis · Archive"
+    : "Audius · HearThis.at · Archive.org (Explorar, MusicMP3 y SoundCloud activos en APK Android / Linux)";
   const subCats = state.streamSource === "musicmp3"
     ? `<div class="pills">${MUSICMP3_CATS.map(([k, l]) =>
         `<button class="pill-btn tonal ${state.musicMp3Cat === k ? "accent" : ""}" data-m3cat="${k}">${l}</button>`
@@ -796,7 +964,12 @@ function bindStreamFilters() {
   document.querySelectorAll("[data-ssrc]").forEach((b) =>
     b.addEventListener("click", () => {
       state.streamSource = b.dataset.ssrc;
-      loadStreaming();
+      state.remoteAlbum = null;
+      state.exploreArtist = null;
+      state.exploreAlbum = null;
+      state.explorePlaylist = null;
+      if (state.streamSource === "explore") loadExplore(state.exploreQuery || "");
+      else loadStreaming();
     })
   );
   document.querySelectorAll("[data-m3cat]").forEach((b) =>
@@ -805,7 +978,241 @@ function bindStreamFilters() {
       loadStreaming();
     })
   );
-  document.getElementById("btn-reload-stream")?.addEventListener("click", () => loadStreaming());
+  document.getElementById("btn-reload-stream")?.addEventListener("click", () => {
+    if (state.streamSource === "explore") loadExplore(state.exploreQuery || "");
+    else loadStreaming();
+  });
+}
+
+async function deezerGet(pathAndQuery) {
+  if (!hasAndroidBridge() || typeof window.AinsucaAndroid.fetchDeezerJson !== "function") {
+    throw new Error("El explorador Deezer requiere la APK Android o Ainsuca Linux.");
+  }
+  const data = await callNativeCatalog((id) => window.AinsucaAndroid.fetchDeezerJson(id, pathAndQuery));
+  if (data && data.error) throw new Error(data.error.message || "Error de Deezer");
+  return data || {};
+}
+
+async function loadExplore(query = "") {
+  state.exploreQuery = query.trim();
+  state.exploreArtist = null;
+  state.exploreAlbum = null;
+  state.explorePlaylist = null;
+  const el = document.getElementById("view-streaming");
+  el.innerHTML = streamHeaderHtml() + `<div class="empty">${state.exploreQuery ? `Buscando «${esc(state.exploreQuery)}» en catálogo…` : "Cargando listas y novedades…"}</div>`;
+  bindStreamFilters();
+  try {
+    if (!state.exploreQuery) {
+      const d = await deezerGet("/chart/0?limit=12");
+      state.exploreData = {
+        mode: "charts",
+        tracks: d.tracks?.data || [],
+        albums: d.albums?.data || [],
+        artists: d.artists?.data || [],
+        playlists: d.playlists?.data || [],
+      };
+    } else {
+      const q = encodeURIComponent(state.exploreQuery);
+      const [tr, al, ar, pl] = await Promise.all([
+        deezerGet(`/search/track?q=${q}&limit=12`),
+        deezerGet(`/search/album?q=${q}&limit=8`),
+        deezerGet(`/search/artist?q=${q}&limit=8`),
+        deezerGet(`/search/playlist?q=${q}&limit=8`),
+      ]);
+      state.exploreData = {
+        mode: "search",
+        tracks: tr.data || [],
+        albums: al.data || [],
+        artists: ar.data || [],
+        playlists: pl.data || [],
+      };
+    }
+    renderExplore();
+  } catch (e) {
+    el.innerHTML = streamHeaderHtml() + `<div class="error-txt">Error en Explorar: ${esc(e.message)}</div>`;
+    bindStreamFilters();
+  }
+}
+
+async function openDeezerArtist(id) {
+  const el = document.getElementById("view-streaming");
+  el.innerHTML = streamHeaderHtml() + `<div class="empty">Cargando artista…</div>`;
+  bindStreamFilters();
+  try {
+    const [info, top, albums, related] = await Promise.all([
+      deezerGet(`/artist/${id}`),
+      deezerGet(`/artist/${id}/top?limit=15`),
+      deezerGet(`/artist/${id}/albums?limit=16`),
+      deezerGet(`/artist/${id}/related?limit=10`),
+    ]);
+    state.exploreArtist = { info, top: top.data || [], albums: albums.data || [], related: related.data || [] };
+    state.exploreAlbum = null;
+    state.explorePlaylist = null;
+    renderExplore();
+  } catch (e) {
+    toast(`Error cargando artista: ${e.message}`);
+    renderExplore();
+  }
+}
+
+async function openDeezerAlbum(id) {
+  const el = document.getElementById("view-streaming");
+  el.innerHTML = streamHeaderHtml() + `<div class="empty">Cargando álbum…</div>`;
+  bindStreamFilters();
+  try {
+    const d = await deezerGet(`/album/${id}`);
+    state.exploreAlbum = d;
+    state.exploreArtist = null;
+    state.explorePlaylist = null;
+    renderExplore();
+  } catch (e) {
+    toast(`Error cargando álbum: ${e.message}`);
+    renderExplore();
+  }
+}
+
+async function openDeezerPlaylist(id) {
+  const el = document.getElementById("view-streaming");
+  el.innerHTML = streamHeaderHtml() + `<div class="empty">Cargando playlist pública…</div>`;
+  bindStreamFilters();
+  try {
+    const d = await deezerGet(`/playlist/${id}`);
+    state.explorePlaylist = d;
+    state.exploreArtist = null;
+    state.exploreAlbum = null;
+    renderExplore();
+  } catch (e) {
+    toast(`Error cargando playlist: ${e.message}`);
+    renderExplore();
+  }
+}
+
+function renderExplore() {
+  const el = document.getElementById("view-streaming");
+  if (state.exploreArtist) {
+    const { info, top, albums, related } = state.exploreArtist;
+    el.innerHTML = `
+      ${streamHeaderHtml()}
+      <div style="margin:8px 0"><button class="pill-btn tonal" id="btn-exp-back">← Volver a Explorar</button></div>
+      <div class="album-hero">
+        ${coverHtml(info.picture_medium || info.picture_big || "", info.name)}
+        <div style="min-width:0;flex:1">
+          <div class="badge">ARTISTA · DEEZER</div>
+          <h1 style="margin:6px 0 3px;font-size:19px">${esc(info.name || "")}</h1>
+          <div class="subtitle">${info.nb_album || albums.length} álbumes · ${(info.nb_fan || 0).toLocaleString()} fans</div>
+        </div>
+      </div>
+      <div class="explore-section-title">Canciones populares</div>
+      ${top.map((t, i) => `
+        <div class="list-row" data-exptr="${i}">
+          <span class="idx">${i + 1}</span>
+          <div class="grow"><div class="card-title">${esc(t.title)}</div><div class="card-sub">${esc(t.album?.title || info.name || "")}</div></div>
+          <span class="dur">${t.duration ? fmtTime(t.duration) : "▶"}</span>
+        </div>`).join("")}
+      ${albums.length ? `<div class="explore-section-title">Discografía</div><div class="grid">${albums.map((a) => `
+        <button class="card vertical" data-dz-alb="${a.id}">
+          ${coverHtml(a.cover_medium || a.cover_big || "", a.title)}
+          <div class="card-title">${esc(a.title)}</div>
+          <div class="card-sub">${esc((a.release_date || "").slice(0, 4))} · ${esc(a.record_type || "álbum")}</div>
+        </button>`).join("")}</div>` : ""}
+      ${related.length ? `<div class="explore-section-title">Artistas relacionados</div><div class="grid">${related.map((r) => `
+        <button class="card vertical" data-dz-art="${r.id}">
+          ${coverHtml(r.picture_medium || "", r.name)}
+          <div class="card-title">${esc(r.name)}</div>
+          <span class="badge">ARTISTA</span>
+        </button>`).join("")}</div>` : ""}
+    `;
+    bindStreamFilters();
+    document.getElementById("btn-exp-back").addEventListener("click", () => { state.exploreArtist = null; renderExplore(); });
+    el.querySelectorAll("[data-exptr]").forEach((r) => r.addEventListener("click", () => {
+      const t = top[Number(r.dataset.exptr)];
+      resolveAndPlayMeta({ title: t.title, artist: t.artist?.name || info.name, album: t.album?.title || "", art: t.album?.cover_big || info.picture_medium || "" });
+    }));
+    el.querySelectorAll("[data-dz-alb]").forEach((b) => b.addEventListener("click", () => openDeezerAlbum(b.dataset.dzAlb)));
+    el.querySelectorAll("[data-dz-art]").forEach((b) => b.addEventListener("click", () => openDeezerArtist(b.dataset.dzArt)));
+    return;
+  }
+  if (state.exploreAlbum || state.explorePlaylist) {
+    const isPl = Boolean(state.explorePlaylist);
+    const obj = isPl ? state.explorePlaylist : state.exploreAlbum;
+    const tracks = obj.tracks?.data || [];
+    const art = isPl ? (obj.picture_big || obj.picture_medium || "") : (obj.cover_big || obj.cover_medium || "");
+    const owner = isPl ? (obj.creator?.name || "Deezer") : (obj.artist?.name || "");
+    el.innerHTML = `
+      ${streamHeaderHtml()}
+      <div style="margin:8px 0"><button class="pill-btn tonal" id="btn-exp-back">← Volver a Explorar</button></div>
+      <div class="album-hero">
+        ${coverHtml(art, obj.title)}
+        <div style="min-width:0;flex:1">
+          <div class="badge">${isPl ? "PLAYLIST · DEEZER" : "ÁLBUM · DEEZER"}</div>
+          <h1 style="margin:6px 0 3px;font-size:19px">${esc(obj.title || "")}</h1>
+          <div class="subtitle">${esc(owner)} · ${tracks.length} canciones</div>
+        </div>
+      </div>
+      ${tracks.map((t, i) => `
+        <div class="list-row" data-exptr="${i}">
+          <span class="idx">${i + 1}</span>
+          <div class="grow"><div class="card-title">${esc(t.title)}</div><div class="card-sub">${esc(t.artist?.name || owner)}</div></div>
+          <span class="dur">${t.duration ? fmtTime(t.duration) : "▶"}</span>
+        </div>`).join("")}
+    `;
+    bindStreamFilters();
+    document.getElementById("btn-exp-back").addEventListener("click", () => { state.exploreAlbum = null; state.explorePlaylist = null; renderExplore(); });
+    el.querySelectorAll("[data-exptr]").forEach((r) => r.addEventListener("click", () => {
+      const t = tracks[Number(r.dataset.exptr)];
+      resolveAndPlayMeta({ title: t.title, artist: t.artist?.name || owner, album: isPl ? (t.album?.title || "") : (obj.title || ""), art: t.album?.cover_big || art });
+    }));
+    return;
+  }
+  const d = state.exploreData;
+  if (!d) {
+    el.innerHTML = streamHeaderHtml() + `<div class="empty">Pulsa Recargar o busca un artista, álbum o canción.</div>`;
+    bindStreamFilters();
+    return;
+  }
+  el.innerHTML = `
+    ${streamHeaderHtml()}
+    <div style="display:flex;gap:8px;margin-top:6px">
+      <input id="explore-q" type="search" placeholder="Buscar artista, álbum, canción o playlist…" value="${esc(state.exploreQuery)}" style="flex:1;background:var(--surface-tonal);border:0.75px solid var(--hairline);color:var(--text);padding:8px 12px;border-radius:999px;font-size:12.5px" />
+      <button class="pill-btn accent" id="btn-explore-go">Buscar</button>
+    </div>
+    ${d.tracks.length ? `<div class="explore-section-title">${d.mode === "charts" ? "Tendencias" : "Canciones"}</div>
+      ${d.tracks.map((t, i) => `
+        <div class="list-row" data-exptr="${i}">
+          <span class="idx">${i + 1}</span>
+          <div class="grow"><div class="card-title">${esc(t.title)}</div><div class="card-sub">${esc(t.artist?.name || "")} · ${esc(t.album?.title || "")}</div></div>
+          <span class="dur">${t.duration ? fmtTime(t.duration) : "▶"}</span>
+        </div>`).join("")}` : ""}
+    ${d.artists.length ? `<div class="explore-section-title">Artistas</div><div class="grid">${d.artists.map((a) => `
+      <button class="card vertical" data-dz-art="${a.id}">
+        ${coverHtml(a.picture_medium || a.picture_big || "", a.name)}
+        <div class="card-title">${esc(a.name)}</div>
+        <span class="badge">ARTISTA</span>
+      </button>`).join("")}</div>` : ""}
+    ${d.albums.length ? `<div class="explore-section-title">Álbumes</div><div class="grid">${d.albums.map((a) => `
+      <button class="card vertical" data-dz-alb="${a.id}">
+        ${coverHtml(a.cover_medium || a.cover_big || "", a.title)}
+        <div class="card-title">${esc(a.title)}</div>
+        <div class="card-sub">${esc(a.artist?.name || "")}</div>
+      </button>`).join("")}</div>` : ""}
+    ${d.playlists.length ? `<div class="explore-section-title">Playlists</div><div class="grid">${d.playlists.map((p) => `
+      <button class="card vertical" data-dz-pl="${p.id}">
+        ${coverHtml(p.picture_medium || p.picture_big || "", p.title)}
+        <div class="card-title">${esc(p.title)}</div>
+        <div class="card-sub">${p.nb_tracks || 0} canciones</div>
+      </button>`).join("")}</div>` : ""}
+  `;
+  bindStreamFilters();
+  const qInp = document.getElementById("explore-q");
+  document.getElementById("btn-explore-go").addEventListener("click", () => loadExplore(qInp.value));
+  qInp.addEventListener("keydown", (e) => { if (e.key === "Enter") loadExplore(qInp.value); });
+  el.querySelectorAll("[data-exptr]").forEach((r) => r.addEventListener("click", () => {
+    const t = d.tracks[Number(r.dataset.exptr)];
+    resolveAndPlayMeta({ title: t.title, artist: t.artist?.name || "", album: t.album?.title || "", art: t.album?.cover_big || t.album?.cover_medium || "" });
+  }));
+  el.querySelectorAll("[data-dz-art]").forEach((b) => b.addEventListener("click", () => openDeezerArtist(b.dataset.dzArt)));
+  el.querySelectorAll("[data-dz-alb]").forEach((b) => b.addEventListener("click", () => openDeezerAlbum(b.dataset.dzAlb)));
+  el.querySelectorAll("[data-dz-pl]").forEach((b) => b.addEventListener("click", () => openDeezerPlaylist(b.dataset.dzPl)));
 }
 function renderStreaming() {
   const el = document.getElementById("view-streaming");
@@ -1124,6 +1531,25 @@ function renderNow() {
       body = `<div class="empty">${state.now.isLive ? "Las emisoras en vivo no tienen letra sincronizada." : "No se encontró letra para esta canción."}</div>`;
     }
   }
+  const rx = getReaction(state.tasteData, state.now);
+  const favOn = Boolean(rx?.is_favorite);
+  const likeOn = Boolean(rx && rx.vote > 0 && !rx.is_favorite);
+  const dislikeOn = Boolean(rx && rx.vote < 0);
+  const rxRow = `
+    <div class="rx-row">
+      <button class="rx-btn ${favOn ? "fav-on" : ""}" id="btn-rx-fav" title="Favorito">
+        <svg viewBox="0 0 24 24"><path d="M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78L12 21.23l8.84-8.84a5.5 5.5 0 0 0 0-7.78z"/></svg>
+        <span>${favOn ? "Favorita" : "Favorito"}</span>
+      </button>
+      <button class="rx-btn ${likeOn ? "like-on" : ""}" id="btn-rx-like" title="Me gusta">
+        <svg viewBox="0 0 24 24"><path d="M14 9V5a3 3 0 0 0-3-3l-4 9v11h11.28a2 2 0 0 0 2-1.7l1.38-9a2 2 0 0 0-2-2.3H14z"/><path d="M7 22H4a2 2 0 0 1-2-2v-7a2 2 0 0 1 2-2h3"/></svg>
+        <span>Me gusta</span>
+      </button>
+      <button class="rx-btn ${dislikeOn ? "dislike-on" : ""}" id="btn-rx-dislike" title="No me gusta (se omite en mezclas automáticas; sigue disponible para Modo fiesta)">
+        <svg viewBox="0 0 24 24"><path d="M10 15v4a3 3 0 0 0 3 3l4-9V2H5.72a2 2 0 0 0-2 1.7l-1.38 9a2 2 0 0 0 2 2.3H10z"/><path d="M17 2h2.67A2.31 2.31 0 0 1 22 4v7a2.31 2.31 0 0 1-2.33 2H17"/></svg>
+        <span>No me gusta</span>
+      </button>
+    </div>`;
   el.innerHTML = `
     <div class="now-stage">
       ${modeBtns}
@@ -1131,9 +1557,13 @@ function renderNow() {
       <div>
         <h2 style="margin:6px 0 4px">${esc(state.now.title)}</h2>
         <div class="subtitle">${esc(state.now.artist)}${state.now.album ? " · " + esc(state.now.album) : ""}</div>
+        ${rxRow}
       </div>
     </div>`;
   bindStageBtns();
+  document.getElementById("btn-rx-fav")?.addEventListener("click", () => toggleNowReaction("fav"));
+  document.getElementById("btn-rx-like")?.addEventListener("click", () => toggleNowReaction("like"));
+  document.getElementById("btn-rx-dislike")?.addEventListener("click", () => toggleNowReaction("dislike"));
   el.querySelectorAll("[data-ltime]").forEach((b) =>
     b.addEventListener("click", () => {
       if (!state.now?.isLive) {
@@ -1184,23 +1614,128 @@ function startViz() {
 
 function renderQueue() {
   const el = document.getElementById("view-queue");
+  const summary = summarizeTaste(state.tasteData);
+  const canSafDelete = hasAndroidBridge() && typeof window.AinsucaAndroid.deleteDocumentUri === "function";
+
+  const favHtml = summary.favorites.length ? summary.favorites.slice(0, 40).map((r) => `
+    <div class="list-row">
+      <div class="grow" data-rxplay="${esc(r.track_uid)}" style="cursor:pointer">
+        <div class="card-title">${esc(r.title)}</div>
+        <div class="card-sub">${esc(r.artist)}${r.source ? " · " + esc(r.source) : ""}</div>
+      </div>
+      <div class="rx-item-actions">
+        <button class="rx-mini-btn" data-rxplay="${esc(r.track_uid)}">▶</button>
+        <button class="rx-mini-btn" data-rxrm="${esc(r.track_uid)}">Quitar</button>
+      </div>
+    </div>`).join("") : `<div class="subtitle">Marca canciones con ♥ Favorito desde «Sonar» para reunir locales y streaming aquí.</div>`;
+
+  const disHtml = summary.disliked.length ? summary.disliked.slice(0, 40).map((r) => {
+    const localMatch = findLocalMatch(r.artist, r.title);
+    const isConfirming = state.confirmDeleteDislikedUid === r.track_uid;
+    const delBtn = (localMatch && canSafDelete && String(localMatch.url || "").includes("local.ainsuca"))
+      ? (isConfirming
+        ? `<button class="rx-mini-btn danger-confirm" data-rxdel-confirm="${esc(r.track_uid)}">¿Confirmar borrado?</button>`
+        : `<button class="rx-mini-btn danger" data-rxdel="${esc(r.track_uid)}">Eliminar archivo</button>`)
+      : "";
+    return `
+      <div class="list-row">
+        <div class="grow" data-rxplay="${esc(r.track_uid)}" style="cursor:pointer">
+          <div class="card-title">${esc(r.title)}</div>
+          <div class="card-sub">${esc(r.artist)}${localMatch ? " · Local (disponible para fiesta)" : " · Streaming"}</div>
+        </div>
+        <div class="rx-item-actions">
+          <button class="rx-mini-btn" data-rxplay="${esc(r.track_uid)}" title="Reproducir (ej. en fiesta)">▶</button>
+          <button class="rx-mini-btn" data-rxrm="${esc(r.track_uid)}">Quitar</button>
+          ${delBtn}
+        </div>
+      </div>`;
+  }).join("") : `<div class="subtitle">No tienes canciones en «No me gusta». Se omiten en automático pero siguen disponibles para «Modo fiesta».</div>`;
+
   el.innerHTML = `
     <div class="view-header">
       <h1>Cola (${state.queue.length})</h1>
-      <button class="pill-btn" id="btn-clear-q">Vaciar</button>
+      <div style="display:flex;gap:6px;flex-wrap:wrap">
+        <button class="pill-btn tonal ${state.partyMode ? "accent" : ""}" id="btn-party-mode">${state.partyMode ? "Modo fiesta: Sí" : "Modo fiesta"}</button>
+        <button class="pill-btn" id="btn-clear-q">Vaciar</button>
+      </div>
+    </div>
+    <div class="rx-section">
+      <header>
+        <h2>♥ Favoritas (${summary.favorites.length})</h2>
+      </header>
+      ${favHtml}
+    </div>
+    <div class="rx-section">
+      <header>
+        <h2>👎 No me gusta (${summary.disliked.length})</h2>
+        <span class="subtitle" style="font-size:11px">Omitidas en automático · disponibles en Modo fiesta</span>
+      </header>
+      ${disHtml}
     </div>
     ${state.queue.length ? state.queue.map((t, i) => `
       <div class="list-row ${i === state.queueIdx ? "active" : ""}" data-qidx="${i}">
         <span class="idx">${i + 1}</span>
-        <div class="grow"><div class="card-title">${esc(t.title)}</div><div class="card-sub">${esc(t.artist)}</div></div>
+        <div class="grow">
+          <div class="card-title">${esc(t.title)}</div>
+          <div class="card-sub">${esc(t.artist)}${isDisliked(state.tasteData, t) ? " · No me gusta (solo fiesta)" : ""}</div>
+        </div>
       </div>`).join("") : `<div class="empty">La cola está vacía.</div>`}
   `;
+  document.getElementById("btn-party-mode").addEventListener("click", () => {
+    state.partyMode = !state.partyMode;
+    localStorage.setItem("ainsuca.partyMode", state.partyMode ? "1" : "0");
+    toast(state.partyMode ? "Modo fiesta activo: incluye «No me gusta»" : "Modo fiesta desactivado: omite «No me gusta»");
+    renderQueue();
+  });
   document.getElementById("btn-clear-q").addEventListener("click", () => {
     state.queue = [];
     state.queueIdx = -1;
     saveSession();
     renderQueue();
   });
+  el.querySelectorAll("[data-rxplay]").forEach((b) =>
+    b.addEventListener("click", () => {
+      const r = state.tasteData.reactions.find((x) => x.track_uid === b.dataset.rxplay);
+      if (r) resolveAndPlayMeta(rxToMetaItem(r));
+    })
+  );
+  el.querySelectorAll("[data-rxrm]").forEach((b) =>
+    b.addEventListener("click", () => {
+      clearReactionByUid(state.tasteData, b.dataset.rxrm);
+      state.confirmDeleteDislikedUid = null;
+      toast("Quitada de la lista");
+      renderQueue();
+    })
+  );
+  el.querySelectorAll("[data-rxdel]").forEach((b) =>
+    b.addEventListener("click", () => {
+      state.confirmDeleteDislikedUid = b.dataset.rxdel;
+      renderQueue();
+    })
+  );
+  el.querySelectorAll("[data-rxdel-confirm]").forEach((b) =>
+    b.addEventListener("click", () => {
+      const uid = b.dataset.rxdelConfirm;
+      const r = state.tasteData.reactions.find((x) => x.track_uid === uid);
+      const localMatch = r ? findLocalMatch(r.artist, r.title) : null;
+      let docUri = null;
+      if (localMatch?.url) {
+        try {
+          const parsed = new URL(localMatch.url);
+          docUri = parsed.searchParams.get("uri");
+        } catch { /* ignore */ }
+      }
+      if (docUri && canSafDelete && window.AinsucaAndroid.deleteDocumentUri(docUri)) {
+        state.localTracks = state.localTracks.filter((t) => t.url !== localMatch.url);
+        clearReactionByUid(state.tasteData, uid);
+        toast(`Archivo eliminado: ${r?.title || ""}`);
+      } else {
+        toast("No se pudo eliminar el archivo del dispositivo (verifica permisos de la carpeta).");
+      }
+      state.confirmDeleteDislikedUid = null;
+      renderQueue();
+    })
+  );
   el.querySelectorAll("[data-qidx]").forEach((r) =>
     r.addEventListener("click", () => {
       state.queueIdx = Number(r.dataset.qidx);
@@ -1273,10 +1808,67 @@ function renderSettings() {
       <input id="halo-slider" type="range" min="0" max="1" step="0.05" value="${state.haloIntensity}" />
     </div>
     <div class="settings-card">
+      <div class="settings-label">Tu perfil de escucha</div>
+      ${(() => {
+        const s = summarizeTaste(state.tasteData);
+        return `
+          <div class="subtitle" style="margin-bottom:8px">
+            ${s.favorites.length} favoritas · ${s.liked.length} me gusta · ${s.disliked.length} no me gusta · ${s.eventsCount} eventos
+          </div>
+          ${s.topArtists.length ? `<div class="pills" style="margin-bottom:8px">${s.topArtists.map((a) => `<span class="pill-btn tonal">${esc(a)}</span>`).join("")}</div>` : ""}
+        `;
+      })()}
+      <div class="pills">
+        <button class="pill-btn tonal ${state.skipOnDislike ? "accent" : ""}" id="btn-skip-dislike">${state.skipOnDislike ? "Saltar «No me gusta»: Sí" : "Saltar «No me gusta»: No"}</button>
+        <button class="pill-btn tonal ${state.partyMode ? "accent" : ""}" id="btn-settings-party">${state.partyMode ? "Modo fiesta: Sí" : "Modo fiesta: No"}</button>
+      </div>
+      <div class="pills" style="margin-top:8px">
+        <button class="pill-btn tonal" id="btn-export-taste">Exportar JSON</button>
+        <button class="pill-btn tonal" id="btn-import-taste">Importar JSON</button>
+        <input id="taste-file-input" type="file" accept=".json,application/json" class="hidden" />
+      </div>
+    </div>
+    <div class="settings-card">
+      <div class="settings-label">Plugins y fuentes modulares</div>
+      <div class="plugin-row"><div><div class="card-title">Catálogo Deezer</div><div class="card-sub">Listas, artistas, discografías y playlists públicas</div></div><span class="badge">${hasNativeSources() ? "Activo" : "Solo APK/Linux"}</span></div>
+      <div class="plugin-row"><div><div class="card-title">SoundCloud APIv2</div><div class="card-sub">Búsqueda y audio directo</div></div><span class="badge">${hasNativeSources() ? "Activo" : "Solo APK/Linux"}</span></div>
+      <div class="plugin-row"><div><div class="card-title">MusicBrainz / Cover Art</div><div class="card-sub">Metadatos y portadas HD (1 req/s)</div></div><span class="badge">CLI / Linux</span></div>
+      <div class="plugin-row"><div><div class="card-title">YouTube Music (yt-dlp)</div><div class="card-sub">Opcional · no se empaqueta en Android para mantener la APK ligera</div></div><span class="badge">Solo Linux</span></div>
+    </div>
+    <div class="settings-card">
       <strong>Ainsuca v0.1.0-alpha.0</strong>
       <span class="subtitle">Licencia MIT · Diseño unificado Obsidian Glass para Linux, Android APK y PWA.</span>
     </div>
   `;
+  document.getElementById("btn-skip-dislike")?.addEventListener("click", () => {
+    state.skipOnDislike = !state.skipOnDislike;
+    localStorage.setItem("ainsuca.skipOnDislike", state.skipOnDislike ? "1" : "0");
+    renderSettings();
+  });
+  document.getElementById("btn-settings-party")?.addEventListener("click", () => {
+    state.partyMode = !state.partyMode;
+    localStorage.setItem("ainsuca.partyMode", state.partyMode ? "1" : "0");
+    renderSettings();
+  });
+  document.getElementById("btn-export-taste")?.addEventListener("click", () => {
+    exportTasteJson(state.tasteData);
+    toast("Exportado ainsuca-taste.json");
+  });
+  const tasteInput = document.getElementById("taste-file-input");
+  document.getElementById("btn-import-taste")?.addEventListener("click", () => tasteInput?.click());
+  tasteInput?.addEventListener("change", async (ev) => {
+    const f = ev.target.files?.[0];
+    if (!f) return;
+    try {
+      const incoming = JSON.parse(await f.text());
+      const res = mergeTasteJson(state.tasteData, incoming);
+      toast(`Importadas ${res.rxCount} reacciones y ${res.evCount} eventos`);
+      renderSettings();
+    } catch (e) {
+      toast(`JSON inválido: ${e.message}`);
+    }
+    ev.target.value = "";
+  });
   el.querySelectorAll("[data-theme-p]").forEach((b) =>
     b.addEventListener("click", () => {
       state.themePreset = b.dataset.themeP;
@@ -1398,6 +1990,8 @@ document.getElementById("global-search").addEventListener("keydown", (e) => {
   const q = e.target.value.trim();
   if (state.page === "radio") {
     loadRadio(q);
+  } else if (state.page === "streaming" && state.streamSource === "explore") {
+    loadExplore(q);
   } else {
     navigate("streaming");
     loadStreaming(q);

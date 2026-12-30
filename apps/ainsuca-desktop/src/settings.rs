@@ -204,6 +204,8 @@ pub struct UiSettings {
     pub music_dir: String,
     pub music_dirs: Vec<String>,
     pub downloads_dir: String,
+    pub skip_on_dislike: bool,
+    pub party_mode_mix: bool,
 }
 
 pub fn default_music_dir() -> String {
@@ -264,6 +266,8 @@ impl Default for UiSettings {
             music_dir: def_dir,
             music_dirs,
             downloads_dir: default_downloads_dir(),
+            skip_on_dislike: true,
+            party_mode_mix: false,
         }
     }
 }
@@ -324,6 +328,12 @@ impl UiSettings {
         if let Some(v) = map.get("paths.downloads_dir").filter(|x| !x.trim().is_empty()) {
             s.downloads_dir = v.clone();
         }
+        if let Some(v) = map.get("taste.skip_on_dislike") {
+            s.skip_on_dislike = v != "0" && v != "false";
+        }
+        if let Some(v) = map.get("taste.party_mode_mix") {
+            s.party_mode_mix = v == "1" || v == "true";
+        }
         s
     }
 
@@ -345,6 +355,14 @@ impl UiSettings {
             ("paths.music_dir", primary_dir),
             ("paths.music_dirs", dirs_json),
             ("paths.downloads_dir", self.downloads_dir.clone()),
+            (
+                "taste.skip_on_dislike",
+                if self.skip_on_dislike { "1" } else { "0" }.to_string(),
+            ),
+            (
+                "taste.party_mode_mix",
+                if self.party_mode_mix { "1" } else { "0" }.to_string(),
+            ),
         ];
         let _ = db.set_settings_batch(&pairs);
     }

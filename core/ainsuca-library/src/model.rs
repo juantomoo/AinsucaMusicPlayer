@@ -63,6 +63,47 @@ pub struct Playlist {
     pub name: String,
     pub description: Option<String>,
     pub track_count: u64,
+    #[serde(default)]
+    pub party_mode: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TrackReaction {
+    pub track_uid: String,
+    pub artist: String,
+    pub title: String,
+    pub album: String,
+    pub genre: Option<String>,
+    pub year: Option<i32>,
+    pub source: String,
+    pub stream_url: Option<String>,
+    pub artwork_url: Option<String>,
+    pub duration_ms: u64,
+    /// -1 = No me gusta, 0 = Neutral, 1 = Me gusta
+    pub vote: i32,
+    pub is_favorite: bool,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlaybackEvent {
+    pub track_uid: String,
+    pub artist: String,
+    pub genre: Option<String>,
+    pub year: Option<i32>,
+    /// favorite | like | dislike | download | play_complete | playlist_add | repeat | early_skip
+    pub event_type: String,
+    /// 0 = madrugada (0-5), 1 = mañana (6-11), 2 = tarde (12-17), 3 = noche (18-23)
+    pub hour_bucket: i32,
+    pub weight: f64,
+    pub ts: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TasteExport {
+    pub version: u32,
+    pub reactions: Vec<TrackReaction>,
+    pub events: Vec<PlaybackEvent>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

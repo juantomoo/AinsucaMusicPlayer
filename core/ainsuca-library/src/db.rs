@@ -4,8 +4,12 @@ use std::path::Path;
 
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
+use crate::duplicates::normalize_key_part;
 use crate::error::{LibraryError, Result};
-use crate::model::{AlbumSummary, ArtistSummary, FormatCount, LibraryStats, Playlist, Track, TrackInput};
+use crate::model::{
+    AlbumSummary, ArtistSummary, FormatCount, LibraryStats, PlaybackEvent, Playlist, TasteExport,
+    Track, TrackInput, TrackReaction,
+};
 
 const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS tracks (
@@ -72,7 +76,8 @@ END;
 CREATE TABLE IF NOT EXISTS playlists (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
     name        TEXT    NOT NULL UNIQUE,
-    description TEXT
+    description TEXT,
+    party_mode  INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS playlist_tracks (
@@ -90,6 +95,40 @@ CREATE TABLE IF NOT EXISTS saved_lyrics (
     offset_ms  INTEGER NOT NULL DEFAULT 0,
     source     TEXT    NOT NULL DEFAULT 'user'
 );
+
+CREATE TABLE IF NOT EXISTS track_reactions (
+    track_uid   TEXT    PRIMARY KEY,
+    artist      TEXT    NOT NULL,
+    title       TEXT    NOT NULL,
+    album       TEXT    NOT NULL DEFAULT '',
+    genre       TEXT,
+    year        INTEGER,
+    source      TEXT    NOT NULL DEFAULT 'local',
+    stream_url  TEXT,
+    artwork_url TEXT,
+    duration_ms INTEGER NOT NULL DEFAULT 0,
+    vote        INTEGER NOT NULL DEFAULT 0,
+    is_favorite INTEGER NOT NULL DEFAULT 0,
+    updated_at  INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE INDEX IF NOT EXISTS idx_reactions_vote ON track_reactions(vote);
+CREATE INDEX IF NOT EXISTS idx_reactions_fav  ON track_reactions(is_favorite);
+
+CREATE TABLE IF NOT EXISTS playback_events (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    track_uid   TEXT    NOT NULL,
+    artist      TEXT    NOT NULL DEFAULT '',
+    genre       TEXT,
+    year        INTEGER,
+    event_type  TEXT    NOT NULL,
+    hour_bucket INTEGER NOT NULL DEFAULT 0,
+    weight      REAL    NOT NULL DEFAULT 0.0,
+    ts          INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_events_ts   ON playback_events(ts);
+CREATE INDEX IF NOT EXISTS idx_events_uid  ON playback_events(track_uid);
 
 CREATE TABLE IF NOT EXISTS app_settings (
     key   TEXT PRIMARY KEY,
@@ -141,6 +180,11 @@ impl LibraryDb {
         let _ = conn.execute(
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_playlist_tracks_unique \
              ON playlist_tracks(playlist_id, track_id)",
+            [],
+        );
+        // Migración segura para bases previas sin columna `party_mode`.
+        let _ = conn.execute(
+            "ALTER TABLE playlists ADD COLUMN party_mode INTEGER NOT NULL DEFAULT 0",
             [],
         );
         Ok(Self { conn })
@@ -791,7 +835,7 @@ impl LibraryDb {
 
     pub fn list_playlists(&self) -> Result<Vec<Playlist>> {
         let mut stmt = self.conn.prepare(
-            "SELECT p.id, p.name, p.description, COUNT(pt.track_id) \
+            "SELECT p.id, p.name, p.description, COUNT(pt.track_id), COALESCE(p.party_mode, 0) \
              FROM playlists p LEFT JOIN playlist_tracks pt ON pt.playlist_id = p.id \
              GROUP BY p.id ORDER BY p.name COLLATE NOCASE ASC",
         )?;
@@ -801,11 +845,263 @@ impl LibraryDb {
                 name: r.get(1)?,
                 description: r.get(2)?,
                 track_count: r.get::<_, i64>(3)? as u64,
+                party_mode: r.get::<_, i64>(4)? != 0,
             })
         })?;
         rows.collect::<std::result::Result<Vec<_>, _>>()
             .map_err(Into::into)
     }
+
+    pub fn set_playlist_party_mode(&self, playlist_id: i64, enabled: bool) -> Result<()> {
+        self.conn.execute(
+            "UPDATE playlists SET party_mode = ?1 WHERE id = ?2",
+            params![if enabled { 1i64 } else { 0i64 }, playlist_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_track_by_id(&self, track_id: i64) -> Result<usize> {
+        let n = self
+            .conn
+            .execute("DELETE FROM tracks WHERE id = ?1", params![track_id])?;
+        Ok(n)
+    }
+
+    pub fn set_reaction(&self, reaction: &TrackReaction) -> Result<()> {
+        let mut vote = reaction.vote.clamp(-1, 1);
+        let is_fav = if reaction.is_favorite {
+            vote = 1;
+            true
+        } else {
+            false
+        };
+        self.conn.execute(
+            "INSERT INTO track_reactions \
+                (track_uid, artist, title, album, genre, year, source, stream_url, artwork_url, duration_ms, vote, is_favorite, updated_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13) \
+             ON CONFLICT(track_uid) DO UPDATE SET \
+                artist = excluded.artist, \
+                title = excluded.title, \
+                album = CASE WHEN excluded.album != '' THEN excluded.album ELSE track_reactions.album END, \
+                genre = COALESCE(excluded.genre, track_reactions.genre), \
+                year = COALESCE(excluded.year, track_reactions.year), \
+                source = excluded.source, \
+                stream_url = COALESCE(excluded.stream_url, track_reactions.stream_url), \
+                artwork_url = COALESCE(excluded.artwork_url, track_reactions.artwork_url), \
+                duration_ms = CASE WHEN excluded.duration_ms > 0 THEN excluded.duration_ms ELSE track_reactions.duration_ms END, \
+                vote = excluded.vote, \
+                is_favorite = excluded.is_favorite, \
+                updated_at = excluded.updated_at",
+            params![
+                reaction.track_uid,
+                reaction.artist,
+                reaction.title,
+                reaction.album,
+                reaction.genre,
+                reaction.year,
+                reaction.source,
+                reaction.stream_url,
+                reaction.artwork_url,
+                reaction.duration_ms as i64,
+                vote,
+                if is_fav { 1i64 } else { 0i64 },
+                reaction.updated_at,
+            ],
+        )?;
+        // Sincroniza `tracks.rating` (-1, 0, 1, 2) en pistas locales que coincidan por artista + título.
+        let rating = if is_fav { 2 } else { vote };
+        let norm_a = normalize_key_part(&reaction.artist);
+        let norm_t = normalize_key_part(&reaction.title);
+        if !norm_a.is_empty() && !norm_t.is_empty() {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT id, artist, title FROM tracks WHERE lower(title) = lower(?1) OR lower(artist) = lower(?2)")?;
+            let matching_ids: Vec<i64> = stmt
+                .query_map(params![reaction.title, reaction.artist], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                })?
+                .filter_map(|res| res.ok())
+                .filter(|(_, a, t)| {
+                    normalize_key_part(a) == norm_a && normalize_key_part(t) == norm_t
+                })
+                .map(|(id, _, _)| id)
+                .collect();
+            drop(stmt);
+            for tid in matching_ids {
+                let _ = self.conn.execute(
+                    "UPDATE tracks SET rating = ?1 WHERE id = ?2",
+                    params![rating, tid],
+                );
+            }
+        }
+        Ok(())
+    }
+
+    pub fn get_reaction(&self, track_uid: &str) -> Result<Option<TrackReaction>> {
+        self.conn
+            .query_row(
+                "SELECT track_uid, artist, title, album, genre, year, source, stream_url, \
+                        artwork_url, duration_ms, vote, is_favorite, updated_at \
+                 FROM track_reactions WHERE track_uid = ?1",
+                params![track_uid],
+                row_to_reaction,
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub fn delete_reaction(&self, track_uid: &str) -> Result<()> {
+        if let Some(prev) = self.get_reaction(track_uid)? {
+            let mut neutral = prev;
+            neutral.vote = 0;
+            neutral.is_favorite = false;
+            self.set_reaction(&neutral)?;
+        }
+        self.conn.execute(
+            "DELETE FROM track_reactions WHERE track_uid = ?1",
+            params![track_uid],
+        )?;
+        Ok(())
+    }
+
+    /// Lista reacciones según filtro: `"favorites"`, `"liked"`, `"disliked"` o `"all"`.
+    pub fn list_reactions(&self, filter: &str) -> Result<Vec<TrackReaction>> {
+        let where_clause = match filter {
+            "favorites" | "fav" => "WHERE is_favorite = 1",
+            "liked" | "like" => "WHERE vote = 1",
+            "disliked" | "dislike" => "WHERE vote = -1",
+            _ => "",
+        };
+        let sql = format!(
+            "SELECT track_uid, artist, title, album, genre, year, source, stream_url, \
+                    artwork_url, duration_ms, vote, is_favorite, updated_at \
+             FROM track_reactions {where_clause} \
+             ORDER BY updated_at DESC, artist COLLATE NOCASE ASC, title COLLATE NOCASE ASC"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map([], row_to_reaction)?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into)
+    }
+
+    pub fn record_playback_event(&self, ev: &PlaybackEvent) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO playback_events \
+                (track_uid, artist, genre, year, event_type, hour_bucket, weight, ts) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                ev.track_uid,
+                ev.artist,
+                ev.genre,
+                ev.year,
+                ev.event_type,
+                ev.hour_bucket.clamp(0, 3),
+                ev.weight,
+                ev.ts,
+            ],
+        )?;
+        // Mantiene acotado el histórico a los últimos 20.000 eventos.
+        let _ = self.conn.execute(
+            "DELETE FROM playback_events WHERE id NOT IN \
+             (SELECT id FROM playback_events ORDER BY id DESC LIMIT 20000)",
+            [],
+        );
+        Ok(())
+    }
+
+    pub fn list_recent_events(&self, limit: usize) -> Result<Vec<PlaybackEvent>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT track_uid, artist, genre, year, event_type, hour_bucket, weight, ts \
+             FROM playback_events ORDER BY ts DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit.max(1) as i64], |r| {
+            Ok(PlaybackEvent {
+                track_uid: r.get(0)?,
+                artist: r.get(1)?,
+                genre: r.get(2)?,
+                year: r.get(3)?,
+                event_type: r.get(4)?,
+                hour_bucket: r.get(5)?,
+                weight: r.get(6)?,
+                ts: r.get(7)?,
+            })
+        })?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into)
+    }
+
+    pub fn export_taste(&self) -> Result<TasteExport> {
+        Ok(TasteExport {
+            version: 1,
+            reactions: self.list_reactions("all")?,
+            events: self.list_recent_events(5000)?,
+        })
+    }
+
+    pub fn import_taste(&mut self, export: &TasteExport) -> Result<(usize, usize)> {
+        let mut imported_reactions = 0usize;
+        for r in &export.reactions {
+            let should_apply = match self.get_reaction(&r.track_uid)? {
+                Some(existing) => r.updated_at >= existing.updated_at,
+                None => true,
+            };
+            if should_apply {
+                self.set_reaction(r)?;
+                imported_reactions += 1;
+            }
+        }
+        let mut existing_keys = std::collections::HashSet::new();
+        for ev in self.list_recent_events(5000)? {
+            existing_keys.insert((ev.track_uid, ev.event_type, ev.ts));
+        }
+        let mut imported_events = 0usize;
+        for ev in &export.events {
+            let k = (ev.track_uid.clone(), ev.event_type.clone(), ev.ts);
+            if existing_keys.insert(k) {
+                self.record_playback_event(ev)?;
+                imported_events += 1;
+            }
+        }
+        Ok((imported_reactions, imported_events))
+    }
+}
+
+/// Construye un identificador universal normalizado compartido entre biblioteca local,
+/// descargas y streaming para que los votos/favoritos viajen con la canción.
+pub fn make_track_uid(artist: &str, title: &str, fallback_source: &str, fallback_id: &str) -> String {
+    let a = normalize_key_part(artist);
+    let t = normalize_key_part(title);
+    if !a.is_empty() && !t.is_empty() {
+        format!("meta:{a}::{t}")
+    } else {
+        format!(
+            "src:{}:{}",
+            normalize_key_part(fallback_source),
+            fallback_id.trim().to_lowercase()
+        )
+    }
+}
+
+fn row_to_reaction(r: &Row<'_>) -> rusqlite::Result<TrackReaction> {
+    Ok(TrackReaction {
+        track_uid: r.get(0)?,
+        artist: r.get(1)?,
+        title: r.get(2)?,
+        album: r.get(3)?,
+        genre: r.get(4)?,
+        year: r.get(5)?,
+        source: r.get(6)?,
+        stream_url: r.get(7)?,
+        artwork_url: r.get(8)?,
+        duration_ms: r.get::<_, i64>(9)?.max(0) as u64,
+        vote: r.get(10)?,
+        is_favorite: r.get::<_, i64>(11)? != 0,
+        updated_at: r.get(12)?,
+    })
 }
 
 fn row_to_track(row: &Row<'_>) -> rusqlite::Result<Track> {
@@ -944,5 +1240,41 @@ mod tests {
 
         db.delete_playlist(pid).unwrap();
         assert!(db.list_playlists().unwrap().is_empty());
+    }
+
+    #[test]
+    fn reactions_events_party_mode_and_taste_roundtrip() {
+        let mut db = LibraryDb::open_in_memory().unwrap();
+        let t = sample_track("/party.flac", "Fiesta", "Invitado", "Hits");
+        db.upsert_tracks(&[t]).unwrap();
+        let uid = make_track_uid("Invitado", "Fiesta", "local", "/party.flac");
+        let r = TrackReaction {
+            track_uid: uid.clone(),
+            artist: "Invitado".into(),
+            title: "Fiesta".into(),
+            album: "Hits".into(),
+            genre: Some("Pop".into()),
+            year: Some(2020),
+            source: "streaming".into(),
+            stream_url: Some("https://example.com/a.mp3".into()),
+            artwork_url: None,
+            duration_ms: 215_000,
+            vote: -1,
+            is_favorite: false,
+            updated_at: 100,
+        };
+        db.set_reaction(&r).unwrap();
+        assert_eq!(db.get_track_by_path("/party.flac").unwrap().unwrap().rating, -1);
+        assert_eq!(db.list_reactions("disliked").unwrap().len(), 1);
+
+        let pid = db.create_playlist("Fiesta de amigos", None).unwrap();
+        db.set_playlist_party_mode(pid, true).unwrap();
+        assert!(db.list_playlists().unwrap().iter().any(|p| p.id == pid && p.party_mode));
+
+        let exported = db.export_taste().unwrap();
+        let mut db2 = LibraryDb::open_in_memory().unwrap();
+        let (rx, _ev) = db2.import_taste(&exported).unwrap();
+        assert_eq!(rx, 1);
+        assert_eq!(db2.list_reactions("disliked").unwrap()[0].track_uid, uid);
     }
 }
