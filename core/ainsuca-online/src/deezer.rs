@@ -335,6 +335,179 @@ pub fn fetch_deezer_playlist(playlist_id: u64) -> Result<PlaylistDetail> {
     })
 }
 
+pub fn norm_catalog_key(s: &str) -> String {
+    s.to_lowercase()
+        .chars()
+        .map(|c| if c.is_alphanumeric() { c } else { ' ' })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Construye un catálogo personalizado en Deezer a partir de los artistas semilla
+/// derivados de la biblioteca local y los niveles de preferencia (`taste_profile`).
+/// Si `seed_artists` está vacío, devuelve únicamente los charts globales sin personalizar.
+pub fn fetch_deezer_personalized(
+    seed_artists: &[String],
+    disliked_artist_keys: &[String],
+    disliked_track_keys: &[String],
+    limit: usize,
+) -> Result<(UniversalCatalog, Vec<String>)> {
+    let clean_seeds: Vec<String> = seed_artists
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| {
+            let k = norm_catalog_key(s);
+            !k.is_empty()
+                && k != "various artists"
+                && k != "artista desconocido"
+                && k != "desconocido"
+                && !disliked_artist_keys.iter().any(|d| d == &k)
+        })
+        .take(4)
+        .collect();
+
+    if clean_seeds.is_empty() {
+        return Ok((fetch_deezer_charts(limit)?, Vec::new()));
+    }
+
+    let mut artists = Vec::new();
+    let mut albums = Vec::new();
+    let mut tracks = Vec::new();
+    let mut playlists = Vec::new();
+    let mut used_seeds = Vec::new();
+
+    let mut seen_art = std::collections::HashSet::new();
+    let mut seen_alb = std::collections::HashSet::new();
+    let mut seen_tr = std::collections::HashSet::new();
+    let mut seen_pl = std::collections::HashSet::new();
+
+    let is_disliked = |artist: &str, title: &str| -> bool {
+        let ak = norm_catalog_key(artist);
+        let tk = norm_catalog_key(title);
+        disliked_track_keys.iter().any(|d| d == &format!("{ak}::{tk}"))
+    };
+
+    for seed in &clean_seeds {
+        let enc = url_encode(seed);
+        let s_val: Value = get_json(&format!("https://api.deezer.com/search/artist?q={enc}&limit=1"))
+            .unwrap_or(Value::Null);
+        let Some(first) = s_val
+            .get("data")
+            .and_then(|d| d.as_array())
+            .and_then(|a| a.first())
+        else {
+            continue;
+        };
+        let Some(artist_obj) = parse_artist(first) else {
+            continue;
+        };
+        let aid = artist_obj.id;
+        used_seeds.push(artist_obj.name.clone());
+
+        // Relacionados para descubrir música afín
+        let rel_v: Value =
+            get_json(&format!("https://api.deezer.com/artist/{aid}/related?limit=6"))
+                .unwrap_or(Value::Null);
+        if let Some(arr) = rel_v.get("data").and_then(|x| x.as_array()) {
+            for r in arr.iter().filter_map(parse_artist) {
+                if !disliked_artist_keys.iter().any(|d| d == &norm_catalog_key(&r.name))
+                    && seen_art.insert(r.id)
+                {
+                    artists.push(r);
+                }
+            }
+        }
+        if seen_art.insert(artist_obj.id) {
+            artists.push(artist_obj.clone());
+        }
+
+        // Álbumes del artista semilla (prioriza lanzamientos recientes)
+        let alb_v: Value =
+            get_json(&format!("https://api.deezer.com/artist/{aid}/albums?limit=6"))
+                .unwrap_or(Value::Null);
+        if let Some(arr) = alb_v.get("data").and_then(|x| x.as_array()) {
+            for al in arr
+                .iter()
+                .filter_map(|x| parse_album(x, Some((&artist_obj.name, aid))))
+            {
+                if seen_alb.insert(al.id) {
+                    albums.push(al);
+                }
+            }
+        }
+
+        // Canciones top del artista semilla
+        let top_v: Value =
+            get_json(&format!("https://api.deezer.com/artist/{aid}/top?limit=6"))
+                .unwrap_or(Value::Null);
+        if let Some(arr) = top_v.get("data").and_then(|x| x.as_array()) {
+            for tr in arr.iter().filter_map(|x| parse_track(x, None)) {
+                if !is_disliked(&tr.artist, &tr.title) && seen_tr.insert(tr.id) {
+                    tracks.push(tr);
+                }
+            }
+        }
+
+        // Playlists públicas relacionadas
+        let pl_v: Value =
+            get_json(&format!("https://api.deezer.com/search/playlist?q={enc}&limit=3"))
+                .unwrap_or(Value::Null);
+        if let Some(arr) = pl_v.get("data").and_then(|x| x.as_array()) {
+            for pl in arr.iter().filter_map(parse_playlist) {
+                if seen_pl.insert(pl.id) {
+                    playlists.push(pl);
+                }
+            }
+        }
+    }
+
+    // Ordenar álbumes por fecha más reciente primero
+    albums.sort_by(|a, b| b.release_date.cmp(&a.release_date));
+
+    // Completar con charts globales para descubrimiento equilibrado
+    if let Ok(charts) = fetch_deezer_charts(limit) {
+        for a in charts.artists {
+            if !disliked_artist_keys.iter().any(|d| d == &norm_catalog_key(&a.name))
+                && seen_art.insert(a.id)
+            {
+                artists.push(a);
+            }
+        }
+        for al in charts.albums {
+            if seen_alb.insert(al.id) {
+                albums.push(al);
+            }
+        }
+        for tr in charts.tracks {
+            if !is_disliked(&tr.artist, &tr.title) && seen_tr.insert(tr.id) {
+                tracks.push(tr);
+            }
+        }
+        for pl in charts.playlists {
+            if seen_pl.insert(pl.id) {
+                playlists.push(pl);
+            }
+        }
+    }
+
+    artists.truncate(limit.max(12));
+    albums.truncate(limit.max(12));
+    tracks.truncate(limit.max(18));
+    playlists.truncate(limit.max(12));
+
+    Ok((
+        UniversalCatalog {
+            artists,
+            albums,
+            tracks,
+            playlists,
+        },
+        used_seeds,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -347,5 +520,10 @@ mod tests {
         );
         assert_eq!(parse_deezer_playlist_id("123456"), Some(123456));
         assert_eq!(parse_deezer_playlist_id("https://open.spotify.com/playlist/abc"), None);
+    }
+
+    #[test]
+    fn norm_catalog_key_strips_punctuation() {
+        assert_eq!(norm_catalog_key("Depeche Mode — Live!"), "depeche mode live");
     }
 }

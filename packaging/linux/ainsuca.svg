@@ -1,17 +1,13 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
-  <defs>
-    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#171C26"/>
-      <stop offset="100%" stop-color="#0B0E14"/>
-    </linearGradient>
-    <linearGradient id="gold" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#F6C56B"/>
-      <stop offset="100%" stop-color="#D98B2B"/>
-    </linearGradient>
-  </defs>
-  <rect x="4" y="4" width="120" height="120" rx="28" fill="url(#bg)" stroke="#2B3445" stroke-width="2.5"/>
-  <!-- Stylized bird wing / sound wave ("Ainsuca" = bird song in Muisca) -->
-  <path d="M26 74 C36 42, 62 28, 96 32 C76 42, 64 56, 56 76 C48 64, 38 62, 26 74 Z" fill="url(#gold)"/>
-  <path d="M36 86 C52 72, 74 68, 102 72 C84 82, 66 94, 46 98 C50 92, 46 86, 36 86 Z" fill="#39C5A9" opacity="0.9"/>
-  <circle cx="88" cy="48" r="4" fill="#F2F4F8"/>
+  <circle cx="64" cy="64" r="61" fill="#13100E"/>
+  <circle cx="64" cy="64" r="58" fill="none" stroke="#F59E0B" stroke-opacity="0.80" stroke-width="4"/>
+  <path d="M45 72 C39 86, 35 96, 34 105 C42 101, 48 93, 55 80 Z" fill="#9E6506"/>
+  <path d="M51 74 C46 86, 43 96, 43 103 C50 98, 56 89, 61 78 Z" fill="#F59E0B"/>
+  <path d="M52 84 C39 78, 36 58, 43 41 C47 31, 53 26, 60 24 C55 20, 49 19, 44 23 C52 19, 64 19, 73 25 C79 29, 83 35, 83 43 C82 62, 72 81, 52 84 Z" fill="#F59E0B"/>
+  <path d="M45 64 C48 50, 60 47, 67 56 C63 71, 53 80, 42 85 C42 77, 43 70, 45 64 Z" fill="#FCCD5E"/>
+  <path d="M79 33 C94 32, 102 41, 97 58 C93 50, 87 46, 78 47 Z" fill="#F7F4EF"/>
+  <path d="M79 47 C86 46, 90 49, 88 54 C84 56, 79 54, 77 50 Z" fill="#9E6506"/>
+  <circle cx="69.5" cy="39.5" r="8.6" fill="#F7F4EF" fill-opacity="0.92"/>
+  <circle cx="71" cy="39.3" r="4.5" fill="#100D0B"/>
+  <circle cx="72.5" cy="37.8" r="1.6" fill="#F7F4EF"/>
 </svg>

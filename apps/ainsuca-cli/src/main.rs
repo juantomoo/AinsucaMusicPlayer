@@ -14,8 +14,8 @@ use agent_cli::{
     handle_radio, handle_stream, ipc_call, parse_seek_arg, parse_toggle_arg, print_val,
 };
 use extra_cli::{
-    CatalogCmd, PluginsCmd, TasteCmd, YtCmd, handle_catalog, handle_enrich, handle_plugins,
-    handle_react, handle_resolve, handle_taste, handle_yt,
+    CatalogCmd, PluginsCmd, TasteCmd, UpdateCmd, YtCmd, handle_catalog, handle_enrich,
+    handle_plugins, handle_react, handle_resolve, handle_taste, handle_update, handle_yt,
 };
 use ainsuca_audio::{
     EQ_BAND_COUNT, EngineCommand, EngineHandle, PlayItem, PlaybackState, measure_file_loudness,
@@ -273,6 +273,11 @@ enum Commands {
         title: String,
         #[arg(long)]
         duration_ms: Option<u64>,
+    },
+    /// Comprueba o instala actualizaciones remotas desde GitHub Releases (SHA-256).
+    Update {
+        #[command(subcommand)]
+        sub: UpdateCmd,
     },
     /// Enriquece metadatos y portada de un archivo local vía MusicBrainz + CAA + iTunes.
     Enrich {
@@ -952,6 +957,7 @@ fn main() -> Result<()> {
         Commands::Plugins { sub } => handle_plugins(sub, as_json)?,
         Commands::Yt { sub } => handle_yt(sub, as_json)?,
         Commands::Resolve { artist, title, duration_ms } => handle_resolve(&artist, &title, duration_ms, as_json)?,
+        Commands::Update { sub } => handle_update(sub, as_json)?,
         Commands::Enrich { target, overwrite } => handle_enrich(&db_path, &target, overwrite, as_json)?,
     }
 

@@ -29,18 +29,19 @@ use ainsuca_library::{
     import_playlist_file, make_track_uid, normalize_key_part, scan_directory, suggest_smart_mixes,
 };
 use ainsuca_online::{
-    ArchiveCategory, ArtistDetail, AudiusGenre, CatalogAlbum, CatalogTrack, DiscoverySuggestions,
-    LyricsResult, MUSICMP3_CATEGORIES, MusicMp3Category, PlaylistDetail, PluginStatus,
-    RADIO_CATEGORIES, RadioCategory, RadioStation, ReleaseCategory, RichMediaInfo, StreamingItem,
-    StreamingKind, StreamingSource, UniversalCatalog, classify_streaming_item,
-    download_file_with_progress, extract_item_year, fetch_archive_albums, fetch_archive_tracks,
-    fetch_audius_tracks, fetch_deezer_album_tracks, fetch_deezer_artist_detail,
-    fetch_deezer_charts, fetch_deezer_playlist, fetch_discovery_suggestions, fetch_hearthis_tracks,
+    ArchiveCategory, ArtistDetail, AudiusGenre, CURRENT_VERSION, CatalogAlbum, CatalogTrack,
+    DEFAULT_GITHUB_REPO, DiscoverySuggestions, LyricsResult, MUSICMP3_CATEGORIES, MusicMp3Category,
+    PlaylistDetail, PluginStatus, RADIO_CATEGORIES, RadioCategory, RadioStation, ReleaseCategory,
+    RichMediaInfo, StreamingItem, StreamingKind, StreamingSource, UniversalCatalog, UpdateInfo,
+    apply_linux_update, check_latest_release, classify_streaming_item, download_file_with_progress,
+    extract_item_year, fetch_archive_albums, fetch_archive_tracks, fetch_audius_tracks,
+    fetch_deezer_album_tracks, fetch_deezer_artist_detail, fetch_deezer_personalized,
+    fetch_deezer_playlist, fetch_discovery_suggestions, fetch_hearthis_tracks,
     fetch_lrclib_candidates, fetch_lrclib_lyrics_with_duration, fetch_musicmp3_album_tracks,
     fetch_musicmp3_catalog_full, fetch_radio_browser, fetch_rich_media_info, format_lrc,
-    is_http_url, is_plugin_active, list_plugins, lyrics_from_raw_text, resolve_soundcloud_stream,
-    resolve_streaming_audio, resolve_ytdlp_stream, search_deezer_universal,
-    search_soundcloud_tracks, search_ytmusic, set_plugin_enabled,
+    is_http_url, is_plugin_active, list_plugins, lyrics_from_raw_text, norm_catalog_key,
+    resolve_soundcloud_stream, resolve_streaming_audio, resolve_ytdlp_stream,
+    search_deezer_universal, search_soundcloud_tracks, search_ytmusic, set_plugin_enabled,
 };
 use ainsuca_queue::{PlayQueue, RepeatMode};
 use iced::widget::{
@@ -160,6 +161,16 @@ struct NowPlayingMeta {
     is_remote: bool,
 }
 
+#[derive(Debug, Clone)]
+pub(crate) enum PendingCatalogDownload {
+    Track(CatalogTrack),
+    Album(CatalogAlbum),
+    Tracks {
+        label: String,
+        tracks: Vec<CatalogTrack>,
+    },
+}
+
 enum BgEvent {
     ScanDone {
         added: u64,
@@ -236,7 +247,20 @@ enum BgEvent {
     },
     CatalogLoaded {
         req_id: u64,
+        seeds: Vec<String>,
         result: Result<UniversalCatalog, String>,
+    },
+    CatalogTracksResolved {
+        tracks: Vec<StreamingItem>,
+        failed: usize,
+        organize_in_library: bool,
+    },
+    UpdateCheckFinished {
+        result: Result<UpdateInfo, String>,
+    },
+    UpdateInstallFinished {
+        version: String,
+        result: Result<PathBuf, String>,
     },
     CatalogArtistLoaded {
         req_id: u64,
@@ -434,6 +458,14 @@ enum Message {
     OpenCatalogPlaylist(u64),
     CloseCatalogDetail,
     PlayCatalogTrack(CatalogTrack),
+    OpenCatalogTrackDownloadModal(CatalogTrack),
+    OpenCatalogAlbumDownloadModal(CatalogAlbum),
+    OpenCatalogTracksDownloadModal {
+        label: String,
+        tracks: Vec<CatalogTrack>,
+    },
+    CheckForUpdates,
+    InstallUpdate,
     KeyPressed(keyboard::Key, keyboard::Modifiers),
 }
 
@@ -525,6 +557,7 @@ struct AinsucaApp {
     // Descarga de streaming (cola visible con progreso e importación)
     current_streaming_item: Option<StreamingItem>,
     download_modal_items: Vec<StreamingItem>,
+    pending_catalog_download: Option<PendingCatalogDownload>,
     stream_select_mode: bool,
     selected_stream_ids: HashSet<String>,
     downloads: Vec<DownloadEntry>,
@@ -616,12 +649,17 @@ struct AinsucaApp {
     plugins_list: Vec<PluginStatus>,
     extra_stream_mode: u8, // 0 = normal StreamingSource, 1 = Deezer Explorar, 2 = SoundCloud, 3 = YT Music
     catalog_data: Option<UniversalCatalog>,
+    catalog_rec_seeds: Vec<String>,
     catalog_artist_detail: Option<ArtistDetail>,
     catalog_album_detail: Option<(CatalogAlbum, Vec<CatalogTrack>)>,
     catalog_playlist_detail: Option<PlaylistDetail>,
     catalog_loading: bool,
     catalog_error: Option<String>,
     catalog_req_id: u64,
+    update_checking: bool,
+    update_installing: bool,
+    update_info: Option<UpdateInfo>,
+    update_status_msg: String,
 }
 
 fn default_db_path() -> PathBuf {
@@ -891,6 +929,7 @@ impl AinsucaApp {
             discovery_req_id: 0,
             current_streaming_item: None,
             download_modal_items: Vec::new(),
+            pending_catalog_download: None,
             stream_select_mode: false,
             selected_stream_ids: HashSet::new(),
             downloads: Vec::new(),
@@ -967,12 +1006,17 @@ impl AinsucaApp {
             plugins_list: list_plugins(),
             extra_stream_mode: 0,
             catalog_data: None,
+            catalog_rec_seeds: Vec::new(),
             catalog_artist_detail: None,
             catalog_album_detail: None,
             catalog_playlist_detail: None,
             catalog_loading: false,
             catalog_error: None,
             catalog_req_id: 0,
+            update_checking: false,
+            update_installing: false,
+            update_info: None,
+            update_status_msg: String::new(),
             toast: "Listo para reproducir".into(),
         };
 
@@ -1324,10 +1368,71 @@ impl AinsucaApp {
         Some(make_track_uid(&meta.artist, &meta.title, src, &meta.title))
     }
 
+    fn compute_explore_seeds(&self) -> (Vec<String>, Vec<String>, Vec<String>) {
+        // Si no hay biblioteca local ni reacciones, no se activa personalización.
+        if self.tracks.is_empty() && self.reactions_map.is_empty() {
+            return (Vec::new(), Vec::new(), Vec::new());
+        }
+        let mut disliked_tracks = Vec::new();
+        let mut artist_scores: HashMap<String, (f64, String)> = HashMap::new();
+
+        for rx in self.reactions_map.values() {
+            let ak = norm_catalog_key(&rx.artist);
+            let tk = norm_catalog_key(&rx.title);
+            if rx.vote < 0 && !self.ui_settings.party_mode_mix {
+                disliked_tracks.push(format!("{ak}::{tk}"));
+                artist_scores
+                    .entry(ak.clone())
+                    .and_modify(|(s, _)| *s -= 5.0)
+                    .or_insert((-5.0, rx.artist.clone()));
+            } else if rx.is_favorite {
+                artist_scores
+                    .entry(ak)
+                    .and_modify(|(s, _)| *s += 8.0)
+                    .or_insert((8.0, rx.artist.clone()));
+            } else if rx.vote > 0 {
+                artist_scores
+                    .entry(ak)
+                    .and_modify(|(s, _)| *s += 4.0)
+                    .or_insert((4.0, rx.artist.clone()));
+            }
+        }
+        // Incorporar frecuencias de biblioteca local (con peso adicional por reproducciones).
+        for t in &self.tracks {
+            let ak = norm_catalog_key(&t.artist);
+            if ak.is_empty() || ak == "various artists" || ak == "artista desconocido" {
+                continue;
+            }
+            let boost = 1.0 + (t.play_count as f64 * 0.6).min(6.0);
+            artist_scores
+                .entry(ak)
+                .and_modify(|(s, _)| *s += boost)
+                .or_insert((boost, t.artist.clone()));
+        }
+
+        let mut disliked_artists = Vec::new();
+        let mut positives = Vec::new();
+        for (k, (score, label)) in artist_scores {
+            if score < -1.0 {
+                disliked_artists.push(k);
+            } else if score > 0.0 {
+                positives.push((score, label));
+            }
+        }
+        positives.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+        let seeds: Vec<String> = positives.into_iter().take(4).map(|(_, l)| l).collect();
+        (seeds, disliked_artists, disliked_tracks)
+    }
+
     fn load_catalog_explore(&mut self) {
         self.catalog_req_id += 1;
         let req_id = self.catalog_req_id;
         let q = self.streaming_query.trim().to_string();
+        let (seeds, dis_art, dis_tr) = if q.is_empty() {
+            self.compute_explore_seeds()
+        } else {
+            (Vec::new(), Vec::new(), Vec::new())
+        };
         self.catalog_loading = true;
         self.catalog_error = None;
         self.catalog_artist_detail = None;
@@ -1335,13 +1440,19 @@ impl AinsucaApp {
         self.catalog_playlist_detail = None;
         let tx = self.bg_tx.clone();
         thread::spawn(move || {
-            let res = if q.is_empty() {
-                fetch_deezer_charts(15)
+            let (res, used_seeds) = if q.is_empty() {
+                match fetch_deezer_personalized(&seeds, &dis_art, &dis_tr, 15) {
+                    Ok((cat, used)) => (Ok(cat), used),
+                    Err(e) => (Err(e.to_string()), Vec::new()),
+                }
             } else {
-                search_deezer_universal(&q, 15)
-            }
-            .map_err(|e| e.to_string());
-            let _ = tx.send(BgEvent::CatalogLoaded { req_id, result: res });
+                (search_deezer_universal(&q, 15).map_err(|e| e.to_string()), Vec::new())
+            };
+            let _ = tx.send(BgEvent::CatalogLoaded {
+                req_id,
+                seeds: used_seeds,
+                result: res,
+            });
         });
     }
 
@@ -1686,8 +1797,54 @@ impl AinsucaApp {
         });
     }
 
-    fn start_download(&mut self, item: StreamingItem, organize_in_library: bool) {
-        self.start_download_batch(vec![item], organize_in_library);
+    fn start_catalog_download(
+        &mut self,
+        pending: PendingCatalogDownload,
+        organize_in_library: bool,
+    ) {
+        if organize_in_library && self.primary_music_dir().is_none() {
+            self.set_toast("Configura tu carpeta de música en Ajustes");
+            return;
+        }
+        if !organize_in_library && self.ui_settings.downloads_dir.trim().is_empty() {
+            self.set_toast("Configura tu carpeta de descargas en Ajustes");
+            return;
+        }
+        self.set_toast("Resolviendo fuentes de audio para descargar…");
+        let tx = self.bg_tx.clone();
+        thread::spawn(move || {
+            let targets: Vec<CatalogTrack> = match pending {
+                PendingCatalogDownload::Track(t) => vec![t],
+                PendingCatalogDownload::Album(al) => fetch_deezer_album_tracks(al.id)
+                    .map(|(_, trs)| trs)
+                    .unwrap_or_default(),
+                PendingCatalogDownload::Tracks { tracks, .. } => tracks,
+            };
+            let mut resolved = Vec::new();
+            let mut failed = 0usize;
+            for t in targets {
+                let dur = (t.duration_ms > 0).then_some(t.duration_ms);
+                match resolve_streaming_audio(&t.artist, &t.title, dur) {
+                    Ok(mut item) => {
+                        if item.artwork_url.is_none() {
+                            item.artwork_url = t.cover_url.clone();
+                        }
+                        if !t.album.trim().is_empty()
+                            && (item.meta.trim().is_empty() || item.meta.eq_ignore_ascii_case("MP3"))
+                        {
+                            item.meta = t.album.clone();
+                        }
+                        resolved.push(item);
+                    }
+                    Err(_) => failed += 1,
+                }
+            }
+            let _ = tx.send(BgEvent::CatalogTracksResolved {
+                tracks: resolved,
+                failed,
+                organize_in_library,
+            });
+        });
     }
 
     fn reload_library_views(&mut self, reset_visible: bool) {
@@ -2933,11 +3090,16 @@ impl AinsucaApp {
                         ));
                     }
                 }
-                BgEvent::CatalogLoaded { req_id, result } => {
+                BgEvent::CatalogLoaded {
+                    req_id,
+                    seeds,
+                    result,
+                } => {
                     if req_id != self.catalog_req_id {
                         continue;
                     }
                     self.catalog_loading = false;
+                    self.catalog_rec_seeds = seeds;
                     match result {
                         Ok(data) => {
                             for a in &data.artists {
@@ -2959,6 +3121,71 @@ impl AinsucaApp {
                             self.catalog_error = None;
                         }
                         Err(e) => self.catalog_error = Some(e),
+                    }
+                }
+                BgEvent::CatalogTracksResolved {
+                    tracks,
+                    failed,
+                    organize_in_library,
+                } => {
+                    let count = tracks.len();
+                    for t in tracks {
+                        self.enqueue_download_silent(t, organize_in_library);
+                    }
+                    self.pump_download_queue();
+                    if count == 0 {
+                        self.set_toast("No se encontraron fuentes descargables para esta selección");
+                    } else if failed > 0 {
+                        self.set_toast(format!(
+                            "En cola: {count} canciones ({failed} sin fuente directa)"
+                        ));
+                    } else {
+                        self.set_toast(format!("En cola: {count} canciones desde Explorar"));
+                    }
+                }
+                BgEvent::UpdateCheckFinished { result } => {
+                    self.update_checking = false;
+                    match result {
+                        Ok(info) => {
+                            if info.update_available {
+                                self.update_status_msg = format!(
+                                    "Nueva versión disponible: {} (actual: v{}).",
+                                    info.tag, info.current_version
+                                );
+                                self.set_toast(format!("Actualización disponible: {}", info.tag));
+                            } else {
+                                self.update_status_msg = format!(
+                                    "Ainsuca está al día (v{}). {}",
+                                    info.current_version,
+                                    if info.notes.trim().is_empty() {
+                                        ""
+                                    } else {
+                                        info.notes.trim()
+                                    }
+                                );
+                                self.set_toast("Ainsuca está al día");
+                            }
+                            self.update_info = Some(info);
+                        }
+                        Err(e) => {
+                            self.update_status_msg = format!("Sin conexión o error consultando releases: {e}");
+                        }
+                    }
+                }
+                BgEvent::UpdateInstallFinished { version, result } => {
+                    self.update_installing = false;
+                    match result {
+                        Ok(dir) => {
+                            self.update_status_msg = format!(
+                                "Actualizado a v{version} en {}. Reinicia Ainsuca para usar la nueva versión.",
+                                dir.display()
+                            );
+                            self.set_toast(format!("Actualizado a v{version}. Reinicia la app."));
+                        }
+                        Err(e) => {
+                            self.update_status_msg = format!("Error instalando actualización: {e}");
+                            self.set_toast(format!("Error al actualizar: {e}"));
+                        }
                     }
                 }
                 BgEvent::CatalogArtistLoaded { req_id, result } => {
@@ -3752,24 +3979,32 @@ impl AinsucaApp {
                 self.load_streaming();
             }
             Message::OpenDownloadModal(item) => {
+                self.pending_catalog_download = None;
                 self.download_modal_items = vec![item];
             }
             Message::OpenBatchDownloadModal(items) => {
                 if !items.is_empty() {
+                    self.pending_catalog_download = None;
                     self.download_modal_items = items;
                 }
             }
             Message::CloseDownloadModal => {
                 self.download_modal_items.clear();
+                self.pending_catalog_download = None;
             }
             Message::ConfirmDownload {
                 organize_in_library,
             } => {
-                let items = std::mem::take(&mut self.download_modal_items);
-                if !items.is_empty() {
-                    self.start_download_batch(items, organize_in_library);
-                    self.stream_select_mode = false;
-                    self.selected_stream_ids.clear();
+                if let Some(pending) = self.pending_catalog_download.take() {
+                    self.download_modal_items.clear();
+                    self.start_catalog_download(pending, organize_in_library);
+                } else {
+                    let items = std::mem::take(&mut self.download_modal_items);
+                    if !items.is_empty() {
+                        self.start_download_batch(items, organize_in_library);
+                        self.stream_select_mode = false;
+                        self.selected_stream_ids.clear();
+                    }
                 }
             }
             Message::ToggleStreamSelectMode => {
@@ -4590,9 +4825,55 @@ impl AinsucaApp {
             Message::PlayCatalogTrack(t) => {
                 self.request_resolve_and_play(t.artist, t.title, (t.duration_ms > 0).then_some(t.duration_ms));
             }
+            Message::OpenCatalogTrackDownloadModal(t) => {
+                self.download_modal_items.clear();
+                self.pending_catalog_download = Some(PendingCatalogDownload::Track(t));
+            }
+            Message::OpenCatalogAlbumDownloadModal(al) => {
+                self.download_modal_items.clear();
+                self.pending_catalog_download = Some(PendingCatalogDownload::Album(al));
+            }
+            Message::OpenCatalogTracksDownloadModal { label, tracks } => {
+                if !tracks.is_empty() {
+                    self.download_modal_items.clear();
+                    self.pending_catalog_download = Some(PendingCatalogDownload::Tracks { label, tracks });
+                }
+            }
+            Message::CheckForUpdates => {
+                if !self.update_checking {
+                    self.update_checking = true;
+                    self.update_status_msg = "Consultando GitHub Releases…".into();
+                    let tx = self.bg_tx.clone();
+                    thread::spawn(move || {
+                        let result = check_latest_release(DEFAULT_GITHUB_REPO, CURRENT_VERSION)
+                            .map_err(|e| e.to_string());
+                        let _ = tx.send(BgEvent::UpdateCheckFinished { result });
+                    });
+                }
+            }
+            Message::InstallUpdate => {
+                if !self.update_installing
+                    && let Some(info) = self.update_info.clone()
+                    && info.update_available
+                {
+                    self.update_installing = true;
+                    self.update_status_msg = format!("Descargando y verificando {}…", info.tag);
+                    let version = info.latest_version.clone();
+                    let tx = self.bg_tx.clone();
+                    thread::spawn(move || {
+                        let install_dir = std::env::var("HOME")
+                            .map(|h| PathBuf::from(h).join(".local/bin"))
+                            .unwrap_or_else(|_| PathBuf::from("."));
+                        let result = apply_linux_update(&info, &install_dir)
+                            .map_err(|e| e.to_string());
+                        let _ = tx.send(BgEvent::UpdateInstallFinished { version, result });
+                    });
+                }
+            }
             Message::KeyPressed(key, mods) => {
                 if matches!(key, keyboard::Key::Named(keyboard::key::Named::Escape)) {
                     if !self.download_modal_items.is_empty()
+                        || self.pending_catalog_download.take().is_some()
                         || self.playlist_picker_track.take().is_some()
                     {
                         self.download_modal_items.clear();
@@ -8794,6 +9075,7 @@ impl AinsucaApp {
                 self.view_appearance_settings(is_mobile),
                 self.view_taste_settings_card(is_mobile),
                 self.view_plugins_settings_card(),
+                self.view_updater_settings_card(),
                 scan_card,
                 rg_card,
                 text(format!("Estado: {}", self.toast))

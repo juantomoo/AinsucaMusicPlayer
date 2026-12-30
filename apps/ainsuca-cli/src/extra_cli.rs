@@ -541,3 +541,63 @@ pub fn handle_enrich(db_path: &Path, target: &str, overwrite: bool, as_json: boo
     }
     Ok(())
 }
+
+#[derive(Subcommand)]
+pub enum UpdateCmd {
+    /// Consulta GitHub Releases para comprobar si hay una nueva versión.
+    Check {
+        #[arg(long, default_value = ainsuca_online::DEFAULT_GITHUB_REPO)]
+        repo: String,
+    },
+    /// Descarga, verifica SHA-256 e instala la última versión en ~/.local/bin.
+    Apply {
+        #[arg(long, default_value = ainsuca_online::DEFAULT_GITHUB_REPO)]
+        repo: String,
+        #[arg(long)]
+        dir: Option<PathBuf>,
+    },
+}
+
+pub fn handle_update(sub: UpdateCmd, as_json: bool) -> Result<()> {
+    match sub {
+        UpdateCmd::Check { repo } => {
+            let info = ainsuca_online::check_latest_release(&repo, ainsuca_online::CURRENT_VERSION)?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&info)?);
+            } else if info.update_available {
+                println!(
+                    "Actualización disponible: v{} → {} ({})",
+                    info.current_version, info.tag, info.release_url
+                );
+            } else {
+                println!(
+                    "Ainsuca está al día (v{}). {}",
+                    info.current_version, info.notes
+                );
+            }
+        }
+        UpdateCmd::Apply { repo, dir } => {
+            let info = ainsuca_online::check_latest_release(&repo, ainsuca_online::CURRENT_VERSION)?;
+            if !info.update_available {
+                if as_json {
+                    println!("{}", json!({ "updated": false, "current_version": info.current_version }));
+                } else {
+                    println!("Ya tienes la última versión (v{}).", info.current_version);
+                }
+                return Ok(());
+            }
+            let install_dir = dir.unwrap_or_else(|| {
+                std::env::var("HOME")
+                    .map(|h| PathBuf::from(h).join(".local/bin"))
+                    .unwrap_or_else(|_| PathBuf::from("."))
+            });
+            let out = ainsuca_online::apply_linux_update(&info, &install_dir)?;
+            if as_json {
+                println!("{}", json!({ "updated": true, "version": info.latest_version, "dir": out }));
+            } else {
+                println!("Actualizado a {} en {}", info.tag, out.display());
+            }
+        }
+    }
+    Ok(())
+}

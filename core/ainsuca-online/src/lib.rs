@@ -9,12 +9,14 @@ pub mod radio;
 pub mod resolver;
 pub mod soundcloud;
 pub mod streaming;
+pub mod updater;
 pub mod ytmusic;
 
 pub use deezer::{
     ArtistDetail, CatalogAlbum, CatalogArtist, CatalogPlaylist, CatalogTrack, PlaylistDetail,
     UniversalCatalog, fetch_deezer_album_tracks, fetch_deezer_artist_detail, fetch_deezer_charts,
-    fetch_deezer_playlist, parse_deezer_playlist_id, search_deezer_universal,
+    fetch_deezer_personalized, fetch_deezer_playlist, norm_catalog_key, parse_deezer_playlist_id,
+    search_deezer_universal,
 };
 pub use http::{
     OnlineError, Result, download_bytes, download_file_with_headers, download_file_with_progress,
@@ -49,5 +51,9 @@ pub use soundcloud::{resolve_soundcloud_stream, search_soundcloud_tracks};
 pub use streaming::{
     ArchiveCategory, AudiusGenre, StreamingItem, StreamingKind, StreamingSource,
     fetch_archive_albums, fetch_archive_tracks, fetch_audius_tracks, fetch_hearthis_tracks,
+};
+pub use updater::{
+    CURRENT_VERSION, DEFAULT_GITHUB_REPO, UpdateInfo, apply_linux_update, check_latest_release,
+    is_newer_version,
 };
 pub use ytmusic::{fetch_ytdlp_playlist, resolve_ytdlp_stream, search_ytmusic};

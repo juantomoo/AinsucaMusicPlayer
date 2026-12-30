@@ -1076,24 +1076,77 @@ impl AinsucaApp {
             .into()
     }
 
-    /// Overlay limpio para elegir destino al descargar una canción, un álbum o un lote desde Streaming.
+    /// Overlay limpio para elegir destino al descargar una canción, un álbum, un lote o contenido de Explorar.
     pub(crate) fn view_download_modal(&self) -> Option<Element<'_, Message>> {
-        if self.download_modal_items.is_empty() {
+        if self.download_modal_items.is_empty() && self.pending_catalog_download.is_none() {
             return None;
         }
-        let first = &self.download_modal_items[0];
-        let count = self.download_modal_items.len();
-        let albums_n = self
-            .download_modal_items
-            .iter()
-            .filter(|i| i.kind == ainsuca_online::StreamingKind::Album)
-            .count();
-        let tracks_n = count - albums_n;
-        let album_label = if count == 1 {
-            crate::downloads::album_folder_for_item(first)
-        } else {
-            "Artista / Álbum".to_string()
-        };
+        let (modal_title, modal_sub, modal_prompt, album_label, artist_label) =
+            if let Some(ref cat_dl) = self.pending_catalog_download {
+                match cat_dl {
+                    crate::PendingCatalogDownload::Track(t) => (
+                        "Descargar canción (Explorar)".to_string(),
+                        format!("{} — {}", t.artist, t.title),
+                        "Se resolverá automáticamente vía MusicMP3 / SoundCloud / Audius / yt-dlp.".to_string(),
+                        if t.album.trim().is_empty() {
+                            "Singles".to_string()
+                        } else {
+                            t.album.clone()
+                        },
+                        t.artist.clone(),
+                    ),
+                    crate::PendingCatalogDownload::Album(al) => (
+                        "Descargar álbum completo (Explorar)".to_string(),
+                        format!("{} — {}", al.artist, al.title),
+                        "Se buscarán y encolarán todas las pistas automáticamente.".to_string(),
+                        al.title.clone(),
+                        al.artist.clone(),
+                    ),
+                    crate::PendingCatalogDownload::Tracks { label, tracks } => (
+                        format!("Descargar selección ({})", tracks.len()),
+                        label.clone(),
+                        "Cada canción se resolverá y añadirá a la cola de descargas.".to_string(),
+                        "Artista / Álbum".to_string(),
+                        label.clone(),
+                    ),
+                }
+            } else {
+                let first = &self.download_modal_items[0];
+                let count = self.download_modal_items.len();
+                let albums_n = self
+                    .download_modal_items
+                    .iter()
+                    .filter(|i| i.kind == ainsuca_online::StreamingKind::Album)
+                    .count();
+                let tracks_n = count - albums_n;
+                let alb_lbl = if count == 1 {
+                    crate::downloads::album_folder_for_item(first)
+                } else {
+                    "Artista / Álbum".to_string()
+                };
+                if count == 1 {
+                    let t = if albums_n == 1 {
+                        "Descargar álbum completo"
+                    } else {
+                        "Descargar canción"
+                    };
+                    (
+                        t.to_string(),
+                        format!("{} — {}", first.artist, first.title),
+                        format!("¿Dónde deseas guardar este contenido de {}?", first.source),
+                        alb_lbl,
+                        first.artist.clone(),
+                    )
+                } else {
+                    (
+                        format!("Descargar lote ({count})"),
+                        format!("{albums_n} álbumes · {tracks_n} canciones seleccionados"),
+                        "Las pistas se añadirán a la cola de descargas.".to_string(),
+                        alb_lbl,
+                        String::new(),
+                    )
+                }
+            };
         let has_downloads_dir = !self.ui_settings.downloads_dir.trim().is_empty();
         let has_music_dir = self.primary_music_dir().is_some();
 
@@ -1132,10 +1185,10 @@ impl AinsucaApp {
                     text("Organizar en Biblioteca (Artista / Álbum)")
                         .size(theme::fs(13.0))
                         .color(theme::INK_ON_LIGHT),
-                    text(if count == 1 {
+                    text(if !artist_label.is_empty() {
                         format!(
                             "{} / {}",
-                            truncate(&first.artist, 22),
+                            truncate(&artist_label, 22),
                             truncate(&album_label, 22)
                         )
                     } else {
@@ -1165,24 +1218,6 @@ impl AinsucaApp {
             .into()
         };
 
-        let (modal_title, modal_sub, modal_prompt) = if count == 1 {
-            let t = if albums_n == 1 {
-                "Descargar álbum completo"
-            } else {
-                "Descargar canción"
-            };
-            (
-                t.to_string(),
-                format!("{} — {}", first.artist, first.title),
-                format!("¿Dónde deseas guardar este contenido de {}?", first.source),
-            )
-        } else {
-            (
-                format!("Descargar lote ({count})"),
-                format!("{albums_n} álbumes · {tracks_n} canciones seleccionados"),
-                "Las pistas se añadirán a la cola de descargas.".to_string(),
-            )
-        };
         let card = container(
             column![
                 row![

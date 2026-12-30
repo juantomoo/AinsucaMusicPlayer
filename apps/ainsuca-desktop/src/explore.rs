@@ -499,26 +499,34 @@ impl AinsucaApp {
             );
             for (i, t) in art.top_tracks.iter().take(15).enumerate() {
                 out = out.push(
-                    button(
-                        row![
-                            text(format!("{:>2}", i + 1))
-                                .size(11.5)
-                                .width(24)
-                                .color(theme::TEXT_MUTED),
-                            text(truncate(&t.title, if is_mobile { 22 } else { 46 }))
-                                .size(theme::fs(13.0))
-                                .width(Length::Fill),
-                            text(format_ms(t.duration_ms))
-                                .size(11.5)
-                                .color(theme::TEXT_SECONDARY),
-                        ]
-                        .spacing(8)
-                        .align_y(Alignment::Center),
-                    )
-                    .padding([8, 10])
-                    .width(Length::Fill)
-                    .style(theme::row_button_style(false))
-                    .on_press(Message::PlayCatalogTrack(t.clone())),
+                    row![
+                        button(
+                            row![
+                                text(format!("{:>2}", i + 1))
+                                    .size(11.5)
+                                    .width(24)
+                                    .color(theme::TEXT_MUTED),
+                                text(truncate(&t.title, if is_mobile { 22 } else { 46 }))
+                                    .size(theme::fs(13.0))
+                                    .width(Length::Fill),
+                                text(format_ms(t.duration_ms))
+                                    .size(11.5)
+                                    .color(theme::TEXT_SECONDARY),
+                            ]
+                            .spacing(8)
+                            .align_y(Alignment::Center),
+                        )
+                        .padding([8, 10])
+                        .width(Length::Fill)
+                        .style(theme::row_button_style(false))
+                        .on_press(Message::PlayCatalogTrack(t.clone())),
+                        button(icon(Icon::Download, 14.0, theme::TEXT_SECONDARY))
+                            .padding(7)
+                            .style(theme::ghost_icon_button_style)
+                            .on_press(Message::OpenCatalogTrackDownloadModal(t.clone())),
+                    ]
+                    .spacing(4)
+                    .align_y(Alignment::Center),
                 );
             }
             if !art.albums.is_empty() {
@@ -542,9 +550,17 @@ impl AinsucaApp {
                                 text(truncate(&al.title, 16))
                                     .size(11.5)
                                     .color(theme::TEXT_PRIMARY),
-                                text(al.release_date.as_deref().unwrap_or(&al.record_type))
-                                    .size(10)
-                                    .color(theme::TEXT_MUTED),
+                                row![
+                                    text(al.release_date.as_deref().unwrap_or(&al.record_type))
+                                        .size(10)
+                                        .color(theme::TEXT_MUTED)
+                                        .width(Length::Fill),
+                                    button(icon(Icon::Download, 12.5, theme::TEXT_SECONDARY))
+                                        .padding(3)
+                                        .style(theme::ghost_icon_button_style)
+                                        .on_press(Message::OpenCatalogAlbumDownloadModal(al.clone())),
+                                ]
+                                .align_y(Alignment::Center),
                             ]
                             .spacing(4)
                             .width(110),
@@ -582,17 +598,37 @@ impl AinsucaApp {
 
         if let Some((ref alb, ref tracks)) = self.catalog_album_detail {
             out = out.push(
-                button(
-                    row![
-                        icon(Icon::ArrowLeft, 14.0, theme::TEXT_PRIMARY),
-                        text("Volver al catálogo").size(theme::fs(12.0)),
-                    ]
-                    .spacing(6)
-                    .align_y(Alignment::Center),
-                )
-                .padding([6, 12])
-                .style(theme::toggle_pill_style(false))
-                .on_press(Message::CloseCatalogDetail),
+                row![
+                    button(
+                        row![
+                            icon(Icon::ArrowLeft, 14.0, theme::TEXT_PRIMARY),
+                            text("Volver al catálogo").size(theme::fs(12.0)),
+                        ]
+                        .spacing(6)
+                        .align_y(Alignment::Center),
+                    )
+                    .padding([6, 12])
+                    .style(theme::toggle_pill_style(false))
+                    .on_press(Message::CloseCatalogDetail),
+                    space::horizontal().width(Length::Fill),
+                    button(
+                        row![
+                            icon(Icon::Download, 13.5, theme::INK_ON_LIGHT),
+                            text(format!("Descargar álbum ({})", tracks.len()))
+                                .size(theme::fs(11.5))
+                                .color(theme::INK_ON_LIGHT),
+                        ]
+                        .spacing(5)
+                        .align_y(Alignment::Center),
+                    )
+                    .padding([6, 12])
+                    .style(theme::hero_cta_button_style)
+                    .on_press(Message::OpenCatalogTracksDownloadModal {
+                        label: alb.title.clone(),
+                        tracks: tracks.clone(),
+                    }),
+                ]
+                .align_y(Alignment::Center),
             );
             let k = format!("dzalb:{}", alb.id);
             out = out.push(
@@ -626,26 +662,34 @@ impl AinsucaApp {
             );
             for (i, t) in tracks.iter().enumerate() {
                 out = out.push(
-                    button(
-                        row![
-                            text(format!("{:>2}", i + 1))
-                                .size(11.5)
-                                .width(24)
-                                .color(theme::TEXT_MUTED),
-                            text(truncate(&t.title, if is_mobile { 22 } else { 48 }))
-                                .size(theme::fs(13.0))
-                                .width(Length::Fill),
-                            text(format_ms(t.duration_ms))
-                                .size(11.5)
-                                .color(theme::TEXT_SECONDARY),
-                        ]
-                        .spacing(8)
-                        .align_y(Alignment::Center),
-                    )
-                    .padding([8, 10])
-                    .width(Length::Fill)
-                    .style(theme::row_button_style(false))
-                    .on_press(Message::PlayCatalogTrack(t.clone())),
+                    row![
+                        button(
+                            row![
+                                text(format!("{:>2}", i + 1))
+                                    .size(11.5)
+                                    .width(24)
+                                    .color(theme::TEXT_MUTED),
+                                text(truncate(&t.title, if is_mobile { 22 } else { 48 }))
+                                    .size(theme::fs(13.0))
+                                    .width(Length::Fill),
+                                text(format_ms(t.duration_ms))
+                                    .size(11.5)
+                                    .color(theme::TEXT_SECONDARY),
+                            ]
+                            .spacing(8)
+                            .align_y(Alignment::Center),
+                        )
+                        .padding([8, 10])
+                        .width(Length::Fill)
+                        .style(theme::row_button_style(false))
+                        .on_press(Message::PlayCatalogTrack(t.clone())),
+                        button(icon(Icon::Download, 14.0, theme::TEXT_SECONDARY))
+                            .padding(7)
+                            .style(theme::ghost_icon_button_style)
+                            .on_press(Message::OpenCatalogTrackDownloadModal(t.clone())),
+                    ]
+                    .spacing(4)
+                    .align_y(Alignment::Center),
                 );
             }
             return out.into();
@@ -653,17 +697,37 @@ impl AinsucaApp {
 
         if let Some(ref pl) = self.catalog_playlist_detail {
             out = out.push(
-                button(
-                    row![
-                        icon(Icon::ArrowLeft, 14.0, theme::TEXT_PRIMARY),
-                        text("Volver al catálogo").size(theme::fs(12.0)),
-                    ]
-                    .spacing(6)
-                    .align_y(Alignment::Center),
-                )
-                .padding([6, 12])
-                .style(theme::toggle_pill_style(false))
-                .on_press(Message::CloseCatalogDetail),
+                row![
+                    button(
+                        row![
+                            icon(Icon::ArrowLeft, 14.0, theme::TEXT_PRIMARY),
+                            text("Volver al catálogo").size(theme::fs(12.0)),
+                        ]
+                        .spacing(6)
+                        .align_y(Alignment::Center),
+                    )
+                    .padding([6, 12])
+                    .style(theme::toggle_pill_style(false))
+                    .on_press(Message::CloseCatalogDetail),
+                    space::horizontal().width(Length::Fill),
+                    button(
+                        row![
+                            icon(Icon::Download, 13.5, theme::INK_ON_LIGHT),
+                            text(format!("Descargar playlist ({})", pl.tracks.len()))
+                                .size(theme::fs(11.5))
+                                .color(theme::INK_ON_LIGHT),
+                        ]
+                        .spacing(5)
+                        .align_y(Alignment::Center),
+                    )
+                    .padding([6, 12])
+                    .style(theme::hero_cta_button_style)
+                    .on_press(Message::OpenCatalogTracksDownloadModal {
+                        label: pl.playlist.title.clone(),
+                        tracks: pl.tracks.clone(),
+                    }),
+                ]
+                .align_y(Alignment::Center),
             );
             out = out.push(
                 container(
@@ -686,26 +750,34 @@ impl AinsucaApp {
             );
             for (i, t) in pl.tracks.iter().enumerate() {
                 out = out.push(
-                    button(
-                        row![
-                            text(format!("{:>2}", i + 1))
-                                .size(11.5)
-                                .width(24)
-                                .color(theme::TEXT_MUTED),
-                            text(truncate(&format!("{} — {}", t.artist, t.title), if is_mobile { 24 } else { 52 }))
-                                .size(theme::fs(13.0))
-                                .width(Length::Fill),
-                            text(format_ms(t.duration_ms))
-                                .size(11.5)
-                                .color(theme::TEXT_SECONDARY),
-                        ]
-                        .spacing(8)
-                        .align_y(Alignment::Center),
-                    )
-                    .padding([8, 10])
-                    .width(Length::Fill)
-                    .style(theme::row_button_style(false))
-                    .on_press(Message::PlayCatalogTrack(t.clone())),
+                    row![
+                        button(
+                            row![
+                                text(format!("{:>2}", i + 1))
+                                    .size(11.5)
+                                    .width(24)
+                                    .color(theme::TEXT_MUTED),
+                                text(truncate(&format!("{} — {}", t.artist, t.title), if is_mobile { 24 } else { 52 }))
+                                    .size(theme::fs(13.0))
+                                    .width(Length::Fill),
+                                text(format_ms(t.duration_ms))
+                                    .size(11.5)
+                                    .color(theme::TEXT_SECONDARY),
+                            ]
+                            .spacing(8)
+                            .align_y(Alignment::Center),
+                        )
+                        .padding([8, 10])
+                        .width(Length::Fill)
+                        .style(theme::row_button_style(false))
+                        .on_press(Message::PlayCatalogTrack(t.clone())),
+                        button(icon(Icon::Download, 14.0, theme::TEXT_SECONDARY))
+                            .padding(7)
+                            .style(theme::ghost_icon_button_style)
+                            .on_press(Message::OpenCatalogTrackDownloadModal(t.clone())),
+                    ]
+                    .spacing(4)
+                    .align_y(Alignment::Center),
                 );
             }
             return out.into();
@@ -720,6 +792,27 @@ impl AinsucaApp {
             .padding(20)
             .into();
         };
+
+        if !self.catalog_rec_seeds.is_empty() && self.streaming_query.trim().is_empty() {
+            out = out.push(
+                container(
+                    row![
+                        icon(Icon::Sparkles, 14.0, theme::accent_light()),
+                        text(format!(
+                            "Afinado según tu biblioteca y gustos: {}",
+                            self.catalog_rec_seeds.join(" · ")
+                        ))
+                        .size(theme::fs(11.5))
+                        .color(theme::TEXT_SECONDARY),
+                    ]
+                    .spacing(7)
+                    .align_y(Alignment::Center),
+                )
+                .padding([8, 12])
+                .width(Length::Fill)
+                .style(theme::info_drawer_style),
+            );
+        }
 
         if !data.artists.is_empty() {
             out = out.push(
@@ -764,7 +857,17 @@ impl AinsucaApp {
                         column![
                             self.cover_element(al.cover_url.as_ref().map(|_| k.as_str()), &al.title, 118.0, 12.0),
                             text(truncate(&al.title, 16)).size(11.5).color(theme::TEXT_PRIMARY),
-                            text(truncate(&al.artist, 16)).size(10).color(theme::TEXT_MUTED),
+                            row![
+                                text(truncate(&al.artist, 12))
+                                    .size(10)
+                                    .color(theme::TEXT_MUTED)
+                                    .width(Length::Fill),
+                                button(icon(Icon::Download, 12.5, theme::TEXT_SECONDARY))
+                                    .padding(3)
+                                    .style(theme::ghost_icon_button_style)
+                                    .on_press(Message::OpenCatalogAlbumDownloadModal(al.clone())),
+                            ]
+                            .align_y(Alignment::Center),
                         ]
                         .spacing(4)
                         .width(118),
@@ -816,25 +919,100 @@ impl AinsucaApp {
             );
             for (i, t) in data.tracks.iter().take(16).enumerate() {
                 out = out.push(
-                    button(
-                        row![
-                            text(format!("{:>2}", i + 1)).size(11.5).width(24).color(theme::TEXT_MUTED),
-                            text(truncate(&format!("{} — {}", t.artist, t.title), if is_mobile { 24 } else { 52 }))
-                                .size(theme::fs(13.0))
-                                .width(Length::Fill),
-                            text(format_ms(t.duration_ms)).size(11.5).color(theme::TEXT_SECONDARY),
-                        ]
-                        .spacing(8)
-                        .align_y(Alignment::Center),
-                    )
-                    .padding([8, 10])
-                    .width(Length::Fill)
-                    .style(theme::row_button_style(false))
-                    .on_press(Message::PlayCatalogTrack(t.clone())),
+                    row![
+                        button(
+                            row![
+                                text(format!("{:>2}", i + 1)).size(11.5).width(24).color(theme::TEXT_MUTED),
+                                text(truncate(&format!("{} — {}", t.artist, t.title), if is_mobile { 24 } else { 52 }))
+                                    .size(theme::fs(13.0))
+                                    .width(Length::Fill),
+                                text(format_ms(t.duration_ms)).size(11.5).color(theme::TEXT_SECONDARY),
+                            ]
+                            .spacing(8)
+                            .align_y(Alignment::Center),
+                        )
+                        .padding([8, 10])
+                        .width(Length::Fill)
+                        .style(theme::row_button_style(false))
+                        .on_press(Message::PlayCatalogTrack(t.clone())),
+                        button(icon(Icon::Download, 14.0, theme::TEXT_SECONDARY))
+                            .padding(7)
+                            .style(theme::ghost_icon_button_style)
+                            .on_press(Message::OpenCatalogTrackDownloadModal(t.clone())),
+                    ]
+                    .spacing(4)
+                    .align_y(Alignment::Center),
                 );
             }
         }
 
         out.into()
+    }
+
+    /// Tarjeta de actualización remota (GitHub Releases con verificación SHA-256).
+    pub(crate) fn view_updater_settings_card(&self) -> Element<'_, Message> {
+        let mut actions = row![].spacing(8).align_y(Alignment::Center);
+        actions = actions.push(
+            button(
+                text(if self.update_checking {
+                    "Buscando…"
+                } else {
+                    "Buscar actualización"
+                })
+                .size(theme::fs(11.5)),
+            )
+            .padding([6, 12])
+            .style(theme::toggle_pill_style(false))
+            .on_press(Message::CheckForUpdates),
+        );
+        if let Some(ref info) = self.update_info
+            && info.update_available
+            && info.linux_asset_url.is_some()
+        {
+            actions = actions.push(
+                button(
+                    text(if self.update_installing {
+                        "Instalando…"
+                    } else {
+                        "Instalar ahora"
+                    })
+                    .size(theme::fs(11.5))
+                    .color(theme::INK_ON_LIGHT),
+                )
+                .padding([6, 12])
+                .style(theme::hero_cta_button_style)
+                .on_press(Message::InstallUpdate),
+            );
+        }
+
+        container(
+            column![
+                row![
+                    icon(Icon::Refresh, 15.0, theme::accent_light()),
+                    text("Actualización remota")
+                        .size(theme::fs(15.0))
+                        .color(theme::TEXT_PRIMARY),
+                    space::horizontal().width(Length::Fill),
+                    text(format!("v{}", ainsuca_online::CURRENT_VERSION))
+                        .size(theme::fs(11.5))
+                        .color(theme::TEXT_MUTED),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+                text(if self.update_status_msg.is_empty() {
+                    "Consulta GitHub Releases e instala nuevas versiones con verificación SHA-256 sin salir de la app."
+                } else {
+                    &self.update_status_msg
+                })
+                .size(theme::fs(11.5))
+                .color(theme::TEXT_SECONDARY),
+                actions,
+            ]
+            .spacing(8),
+        )
+        .padding(16)
+        .width(Length::Fill)
+        .style(theme::bento_card_style)
+        .into()
     }
 }

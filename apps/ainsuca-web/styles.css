@@ -156,7 +156,7 @@ html, body {
   cursor: pointer;
   flex-shrink: 0;
 }
-.brand img { display: block; border-radius: 50%; }
+.brand .brand-logo { display: block; border-radius: 50%; width: 38px; height: 38px; }
 
 .nav-items {
   display: flex;
@@ -857,7 +857,7 @@ input[type="range"]::-webkit-slider-thumb {
     scrollbar-width: none;
   }
   .nav-dock::-webkit-scrollbar { display: none; }
-  .brand img { width: 28px; height: 28px; }
+  .brand .brand-logo { width: 28px; height: 28px; }
   .nav-items { flex-direction: row; flex: 0 0 auto; width: auto; gap: 2px; }
   .nav-btn { min-width: 54px; padding: 6px 8px; gap: 2px; font-size: 9.5px; }
   .nav-btn svg { width: 16px; height: 16px; }

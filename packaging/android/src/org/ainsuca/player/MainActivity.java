@@ -1288,6 +1288,52 @@ public class MainActivity extends Activity {
         } catch (Exception ignored) { }
     }
 
+    private static boolean isAllowedGithubUrl(String url) {
+        if (url == null || !url.startsWith("https://")) return false;
+        String host = Uri.parse(url).getHost();
+        if (host == null) return false;
+        String h = host.toLowerCase(Locale.ROOT);
+        return h.equals("github.com") || h.equals("api.github.com") || h.endsWith(".githubusercontent.com");
+    }
+
+    private static boolean isNewerSemver(String latest, String current) {
+        try {
+            String[] lp = latest.replaceFirst("^[vV]", "").split("-", 2);
+            String[] cp = current.replaceFirst("^[vV]", "").split("-", 2);
+            String[] lc = lp[0].split("\\.");
+            String[] cc = cp[0].split("\\.");
+            for (int i = 0; i < 3; i++) {
+                int lv = i < lc.length ? Integer.parseInt(lc[i]) : 0;
+                int cv = i < cc.length ? Integer.parseInt(cc[i]) : 0;
+                if (lv != cv) return lv > cv;
+            }
+            if (lp.length == 1 && cp.length > 1) return true;
+            if (lp.length > 1 && cp.length == 1) return false;
+            if (lp.length > 1 && cp.length > 1) {
+                return lp[1].compareTo(cp[1]) > 0;
+            }
+            return false;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private void emitUpdateProgress(int reqId, String status, long bytesDone, long bytesTotal, String error) {
+        if (webView == null) return;
+        try {
+            JSONObject obj = new JSONObject();
+            obj.put("reqId", reqId);
+            obj.put("status", status);
+            obj.put("bytesDone", bytesDone);
+            obj.put("bytesTotal", bytesTotal);
+            if (error != null) obj.put("error", error);
+            String js = "window.onAinsucaUpdateProgress && window.onAinsucaUpdateProgress(" + obj.toString() + ");";
+            webView.post(() -> {
+                if (webView != null) webView.evaluateJavascript(js, null);
+            });
+        } catch (Exception ignored) { }
+    }
+
     private void emitDownloadProgress(int reqId, String status, long bytesDone, long bytesTotal, String localUrl, String docUri, boolean imported, String error, String folderName) {
         if (webView == null) return;
         try {
@@ -1540,6 +1586,143 @@ public class MainActivity extends Activity {
                 Log.w(TAG, "No se pudo borrar documento SAF: " + e.getMessage());
                 return false;
             }
+        }
+
+        @JavascriptInterface
+        public String getAppVersion() {
+            try {
+                return getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
+            } catch (Exception e) {
+                return "0.1.0-alpha.0";
+            }
+        }
+
+        @JavascriptInterface
+        public void checkForUpdates(int reqId) {
+            new Thread(() -> {
+                try {
+                    String current = getAppVersion();
+                    String url = "https://api.github.com/repos/juantomoo/AinsucaMusicPlayer/releases/latest";
+                    String raw;
+                    try {
+                        raw = httpGetText(url, "https://github.com/", BROWSER_UA);
+                    } catch (Exception httpErr) {
+                        String msg = httpErr.getMessage() == null ? "" : httpErr.getMessage();
+                        if (msg.contains("404")) {
+                            JSONObject out = new JSONObject();
+                            out.put("currentVersion", current);
+                            out.put("latestVersion", current);
+                            out.put("updateAvailable", false);
+                            out.put("notes", "Aún no hay releases publicados.");
+                            emitJsJson("onAinsucaUpdateCheck", reqId, out.toString(), null);
+                            return;
+                        }
+                        throw httpErr;
+                    }
+                    JSONObject rel = new JSONObject(raw);
+                    String tag = rel.optString("tag_name", "");
+                    String latest = tag.replaceFirst("^[vV]", "");
+                    String apkUrl = "";
+                    JSONArray assets = rel.optJSONArray("assets");
+                    if (assets != null) {
+                        for (int i = 0; i < assets.length(); i++) {
+                            JSONObject a = assets.optJSONObject(i);
+                            if (a == null) continue;
+                            String name = a.optString("name", "");
+                            String dl = a.optString("browser_download_url", "");
+                            if (name.endsWith(".apk") && isAllowedGithubUrl(dl)) {
+                                apkUrl = dl;
+                                break;
+                            }
+                        }
+                    }
+                    JSONObject out = new JSONObject();
+                    out.put("currentVersion", current);
+                    out.put("latestVersion", latest);
+                    out.put("tag", tag);
+                    out.put("apkUrl", apkUrl);
+                    out.put("releaseUrl", rel.optString("html_url", ""));
+                    out.put("notes", rel.optString("body", ""));
+                    out.put("updateAvailable", isNewerSemver(latest, current) && !apkUrl.isEmpty());
+                    emitJsJson("onAinsucaUpdateCheck", reqId, out.toString(), null);
+                } catch (Exception e) {
+                    emitJsJson("onAinsucaUpdateCheck", reqId, "{}", e.getMessage());
+                }
+            }, "ainsuca-update-check").start();
+        }
+
+        @JavascriptInterface
+        public void downloadAndInstallUpdate(int reqId, String apkUrl) {
+            new Thread(() -> {
+                HttpURLConnection conn = null;
+                File outFile = null;
+                try {
+                    if (!isAllowedGithubUrl(apkUrl)) {
+                        throw new Exception("URL de actualización no permitida");
+                    }
+                    File dir = new File(getCacheDir(), "updates");
+                    if (!dir.exists()) dir.mkdirs();
+                    outFile = new File(dir, "ainsuca-update.apk");
+                    String cur = apkUrl;
+                    int code = 0;
+                    for (int hop = 0; hop < 6; hop++) {
+                        conn = (HttpURLConnection) new URL(cur).openConnection();
+                        conn.setInstanceFollowRedirects(false);
+                        conn.setConnectTimeout(15000);
+                        conn.setReadTimeout(30000);
+                        conn.setRequestProperty("User-Agent", BROWSER_UA);
+                        code = conn.getResponseCode();
+                        if (code >= 300 && code < 400) {
+                            String loc = conn.getHeaderField("Location");
+                            conn.disconnect();
+                            conn = null;
+                            if (loc == null || loc.isEmpty()) throw new Exception("Redirección sin destino");
+                            cur = new URL(new URL(cur), loc).toString();
+                            continue;
+                        }
+                        break;
+                    }
+                    if (conn == null || code < 200 || code >= 300) {
+                        throw new Exception("HTTP " + code);
+                    }
+                    long total = conn.getContentLengthLong();
+                    long done = 0;
+                    long lastEmit = 0;
+                    try (InputStream in = conn.getInputStream();
+                         FileOutputStream fos = new FileOutputStream(outFile)) {
+                        byte[] buf = new byte[32 * 1024];
+                        int n;
+                        while ((n = in.read(buf)) > 0) {
+                            fos.write(buf, 0, n);
+                            done += n;
+                            if (done > MAX_DOWNLOAD_BYTES) throw new Exception("APK excede límite");
+                            if (done - lastEmit >= 128 * 1024) {
+                                lastEmit = done;
+                                emitUpdateProgress(reqId, "downloading", done, total, null);
+                            }
+                        }
+                        fos.flush();
+                    }
+                    // Verificar magic header ZIP/APK ('PK')
+                    if (outFile.length() < 10240) throw new Exception("APK descargado inválido");
+                    try (FileInputStream check = new FileInputStream(outFile)) {
+                        if (check.read() != 'P' || check.read() != 'K') {
+                            throw new Exception("El archivo descargado no es un APK válido");
+                        }
+                    }
+                    emitUpdateProgress(reqId, "installing", done, total > 0 ? total : done, null);
+                    Uri apkUri = Uri.parse("content://" + ApkFileProvider.AUTHORITY + "/" + outFile.getName());
+                    Intent install = new Intent(Intent.ACTION_VIEW);
+                    install.setDataAndType(apkUri, "application/vnd.android.package-archive");
+                    install.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+                    startActivity(install);
+                } catch (Exception e) {
+                    if (outFile != null && outFile.exists()) outFile.delete();
+                    emitUpdateProgress(reqId, "failed", 0, -1, e.getMessage());
+                } finally {
+                    if (conn != null) conn.disconnect();
+                }
+            }, "ainsuca-update-dl").start();
         }
 
         @JavascriptInterface

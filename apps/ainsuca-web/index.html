@@ -19,7 +19,19 @@
     <!-- Navegación flotante Obsidian (dock izquierdo en desktop, tira superior en móvil) -->
     <nav class="nav-dock" aria-label="Navegación principal">
       <div class="brand" id="btn-brand" title="Ainsuca — Biblioteca">
-        <img src="./icons/ainsuca.svg" alt="Ainsuca" width="38" height="38" />
+        <svg class="brand-logo" viewBox="0 0 128 128" width="38" height="38" aria-label="Ainsuca">
+          <circle cx="64" cy="64" r="61" fill="#13100E"/>
+          <circle cx="64" cy="64" r="58" fill="none" stroke="var(--accent)" stroke-opacity="0.80" stroke-width="4"/>
+          <path d="M45 72 C39 86, 35 96, 34 105 C42 101, 48 93, 55 80 Z" fill="color-mix(in srgb, var(--accent) 62%, #000)"/>
+          <path d="M51 74 C46 86, 43 96, 43 103 C50 98, 56 89, 61 78 Z" fill="var(--accent)"/>
+          <path d="M52 84 C39 78, 36 58, 43 41 C47 31, 53 26, 60 24 C55 20, 49 19, 44 23 C52 19, 64 19, 73 25 C79 29, 83 35, 83 43 C82 62, 72 81, 52 84 Z" fill="var(--accent)"/>
+          <path d="M45 64 C48 50, 60 47, 67 56 C63 71, 53 80, 42 85 C42 77, 43 70, 45 64 Z" fill="var(--accent-light)"/>
+          <path d="M79 33 C94 32, 102 41, 97 58 C93 50, 87 46, 78 47 Z" fill="#F7F4EF"/>
+          <path d="M79 47 C86 46, 90 49, 88 54 C84 56, 79 54, 77 50 Z" fill="color-mix(in srgb, var(--accent) 62%, #000)"/>
+          <circle cx="69.5" cy="39.5" r="8.6" fill="#F7F4EF" fill-opacity="0.92"/>
+          <circle cx="71" cy="39.3" r="4.5" fill="#100D0B"/>
+          <circle cx="72.5" cy="37.8" r="1.6" fill="#F7F4EF"/>
+        </svg>
       </div>
       <div class="nav-items" id="nav-items">
         <button class="nav-btn active" data-page="local">

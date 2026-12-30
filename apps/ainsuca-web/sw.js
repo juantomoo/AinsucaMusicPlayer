@@ -1,4 +1,4 @@
-const CACHE_NAME = "ainsuca-pwa-v9";
+const CACHE_NAME = "ainsuca-pwa-v10";
 const SHELL = [
   "./",
   "./index.html",
@@ -25,21 +25,53 @@ self.addEventListener("activate", (event) => {
   );
 });
 
+self.addEventListener("message", (event) => {
+  if (event.data === "SKIP_WAITING") {
+    self.skipWaiting();
+  }
+});
+
+// Estrategia network-first para el shell: si hay conexión actualiza al instante;
+// si está offline sirve la última versión cacheada sin interrupciones.
 self.addEventListener("fetch", (event) => {
   const req = event.request;
   if (req.method !== "GET") return;
   const url = new URL(req.url);
   if (url.origin !== self.location.origin) return;
+  const isShellDoc =
+    req.mode === "navigate" ||
+    url.pathname.endsWith(".html") ||
+    url.pathname.endsWith(".js") ||
+    url.pathname.endsWith(".css");
+
+  if (isShellDoc) {
+    event.respondWith(
+      fetch(req)
+        .then((resp) => {
+          if (resp && resp.ok) {
+            const copy = resp.clone();
+            caches.open(CACHE_NAME).then((cache) => cache.put(req, copy));
+          }
+          return resp;
+        })
+        .catch(() => caches.match(req).then((c) => c || caches.match("./index.html")))
+    );
+    return;
+  }
+
   event.respondWith(
-    caches.match(req).then((cached) =>
-      cached ||
-      fetch(req).then((resp) => {
-        if (resp && resp.ok) {
-          const copy = resp.clone();
-          caches.open(CACHE_NAME).then((cache) => cache.put(req, copy));
-        }
-        return resp;
-      }).catch(() => caches.match("./index.html"))
+    caches.match(req).then(
+      (cached) =>
+        cached ||
+        fetch(req)
+          .then((resp) => {
+            if (resp && resp.ok) {
+              const copy = resp.clone();
+              caches.open(CACHE_NAME).then((cache) => cache.put(req, copy));
+            }
+            return resp;
+          })
+          .catch(() => caches.match("./index.html"))
     )
   );
 });

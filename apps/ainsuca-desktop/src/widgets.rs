@@ -6,7 +6,8 @@ use iced::{Color, Point, Rectangle, Renderer, Size, Theme, Vector};
 
 use crate::theme;
 
-/// Emblema geométrico de Ainsuca ("el canto del ave" en lengua muisca).
+/// Emblema geométrico de Ainsuca ("el canto del ave" en lengua muisca):
+/// silueta de loro cuyo plumaje y aro responden al color de acento elegido por el usuario.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct AinsucaLogo;
 
@@ -24,63 +25,95 @@ impl<Message> Program<Message> for AinsucaLogo {
         let mut frame = Frame::new(renderer, bounds.size());
         let w = bounds.width;
         let h = bounds.height;
+        let accent = theme::accent();
+        let accent_hi = theme::accent_light();
+        let accent_deep = Color {
+            r: accent.r * 0.62,
+            g: accent.g * 0.62,
+            b: accent.b * 0.62,
+            a: 1.0,
+        };
+        let p = |x: f32, y: f32| Point::new(w * x / 128.0, h * y / 128.0);
 
-        // Aro exterior eclipse-ámbar inspirado en la familia Obsidian
-        let center = Point::new(w * 0.5, h * 0.5);
-        frame.fill(&Path::circle(center, w * 0.48), Color::from_rgb(0.08, 0.067, 0.05));
+        // Medallón Obsidian + aro dinámico con el color destacado
+        let center = p(64.0, 64.0);
+        frame.fill(&Path::circle(center, w * 0.48), Color::from_rgb(0.075, 0.066, 0.055));
         frame.stroke(
-            &Path::circle(center, w * 0.46),
+            &Path::circle(center, w * 0.455),
             Stroke::default()
-                .with_color(Color::from_rgba(0.961, 0.620, 0.043, 0.72))
-                .with_width(1.6),
+                .with_color(Color { a: 0.78, ..accent })
+                .with_width((w * 0.032).max(1.4)),
         );
 
-        // Ala / trazo melódico superior en ámbar solar
+        // Cola larga curva del loro (dentro del medallón con margen limpio)
+        let tail = Path::new(|b| {
+            b.move_to(p(45.0, 72.0));
+            b.bezier_curve_to(p(39.0, 86.0), p(35.0, 96.0), p(34.0, 105.0));
+            b.bezier_curve_to(p(42.0, 101.0), p(48.0, 93.0), p(55.0, 80.0));
+            b.close();
+        });
+        frame.fill(&tail, accent_deep);
+
+        let tail_inner = Path::new(|b| {
+            b.move_to(p(51.0, 74.0));
+            b.bezier_curve_to(p(46.0, 86.0), p(43.0, 96.0), p(43.0, 103.0));
+            b.bezier_curve_to(p(50.0, 98.0), p(56.0, 89.0), p(61.0, 78.0));
+            b.close();
+        });
+        frame.fill(&tail_inner, accent);
+
+        // Cuerpo, cuello, cabeza y cresta continua (sin piezas separadas)
+        let body = Path::new(|b| {
+            b.move_to(p(52.0, 84.0));
+            b.bezier_curve_to(p(39.0, 78.0), p(36.0, 58.0), p(43.0, 41.0));
+            b.bezier_curve_to(p(47.0, 31.0), p(53.0, 26.0), p(60.0, 24.0));
+            b.bezier_curve_to(p(55.0, 20.0), p(49.0, 19.0), p(44.0, 23.0));
+            b.bezier_curve_to(p(52.0, 19.0), p(64.0, 19.0), p(73.0, 25.0));
+            b.bezier_curve_to(p(79.0, 29.0), p(83.0, 35.0), p(83.0, 43.0));
+            b.bezier_curve_to(p(82.0, 62.0), p(72.0, 81.0), p(52.0, 84.0));
+            b.close();
+        });
+        frame.fill(&body, accent);
+
+        // Ala plegada destacada en tono claro del acento
         let wing = Path::new(|b| {
-            b.move_to(Point::new(w * 0.21, h * 0.58));
-            b.bezier_curve_to(
-                Point::new(w * 0.30, h * 0.32),
-                Point::new(w * 0.52, h * 0.22),
-                Point::new(w * 0.77, h * 0.27),
-            );
-            b.bezier_curve_to(
-                Point::new(w * 0.60, h * 0.36),
-                Point::new(w * 0.50, h * 0.47),
-                Point::new(w * 0.44, h * 0.61),
-            );
-            b.bezier_curve_to(
-                Point::new(w * 0.37, h * 0.51),
-                Point::new(w * 0.30, h * 0.50),
-                Point::new(w * 0.21, h * 0.58),
-            );
+            b.move_to(p(45.0, 64.0));
+            b.bezier_curve_to(p(48.0, 50.0), p(60.0, 47.0), p(67.0, 56.0));
+            b.bezier_curve_to(p(63.0, 71.0), p(53.0, 80.0), p(42.0, 85.0));
+            b.bezier_curve_to(p(42.0, 77.0), p(43.0, 70.0), p(45.0, 64.0));
             b.close();
         });
-        frame.fill(&wing, theme::accent());
+        frame.fill(&wing, accent_hi);
 
-        // Onda acústica inferior en esmeralda
-        let wave = Path::new(|b| {
-            b.move_to(Point::new(w * 0.29, h * 0.68));
-            b.bezier_curve_to(
-                Point::new(w * 0.43, h * 0.56),
-                Point::new(w * 0.59, h * 0.53),
-                Point::new(w * 0.80, h * 0.59),
-            );
-            b.bezier_curve_to(
-                Point::new(w * 0.65, h * 0.67),
-                Point::new(w * 0.51, h * 0.75),
-                Point::new(w * 0.36, h * 0.78),
-            );
-            b.bezier_curve_to(
-                Point::new(w * 0.40, h * 0.72),
-                Point::new(w * 0.36, h * 0.68),
-                Point::new(w * 0.29, h * 0.68),
-            );
+        // Pico ganchudo superior característico de loro (unido al rostro)
+        let upper_beak = Path::new(|b| {
+            b.move_to(p(79.0, 33.0));
+            b.bezier_curve_to(p(94.0, 32.0), p(102.0, 41.0), p(97.0, 58.0));
+            b.bezier_curve_to(p(93.0, 50.0), p(87.0, 46.0), p(78.0, 47.0));
             b.close();
         });
-        frame.fill(&wave, theme::ACCENT_EMERALD);
+        frame.fill(&upper_beak, theme::TEXT_PRIMARY);
 
+        // Mandíbula inferior encajada bajo el pico superior
+        let lower_beak = Path::new(|b| {
+            b.move_to(p(79.0, 47.0));
+            b.bezier_curve_to(p(86.0, 46.0), p(90.0, 49.0), p(88.0, 54.0));
+            b.bezier_curve_to(p(84.0, 56.0), p(79.0, 54.0), p(77.0, 50.0));
+            b.close();
+        });
+        frame.fill(&lower_beak, accent_deep);
+
+        // Parche facial suave + ojo expresivo con brillo
         frame.fill(
-            &Path::circle(Point::new(w * 0.69, h * 0.39), w * 0.036),
+            &Path::circle(p(69.5, 39.5), w * 0.068),
+            Color { a: 0.92, ..theme::TEXT_PRIMARY },
+        );
+        frame.fill(
+            &Path::circle(p(71.0, 39.3), w * 0.036),
+            Color::from_rgb(0.06, 0.05, 0.04),
+        );
+        frame.fill(
+            &Path::circle(p(72.5, 37.8), w * 0.013),
             theme::TEXT_PRIMARY,
         );
 
