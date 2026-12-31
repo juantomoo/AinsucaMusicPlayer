@@ -217,7 +217,7 @@ jobs:
           $tag = if ($env:GITHUB_REF_NAME -and $env:GITHUB_REF_NAME.StartsWith("v")) {
             $env:GITHUB_REF_NAME
           } else {
-            "v0.2.0-beta.5"
+            "v0.2.0-beta.6"
           }
           pwsh -ExecutionPolicy Bypass -File scripts\build-xbox-msix.ps1 -Version $tag -OutDir dist
 

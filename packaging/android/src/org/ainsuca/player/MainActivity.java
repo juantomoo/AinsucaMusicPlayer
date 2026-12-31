@@ -1668,7 +1668,7 @@ public class MainActivity extends Activity {
             try {
                 return getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
             } catch (Exception e) {
-                return "0.2.0-beta.5";
+                return "0.2.0-beta.6";
             }
         }
 

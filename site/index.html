@@ -4,9 +4,132 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Ainsuca — el canto del ave · Reproductor de música en Rust</title>
-  <meta name="description" content="Ainsuca es un reproductor multiplataforma de música local, streaming, radio en vivo y letras sincronizadas construido en Rust puro. Privacidad local estricta." />
+  <meta name="description" content="Ainsuca es un reproductor multiplataforma de música local, streaming, radio en vivo y letras sincronizadas construido en Rust puro para Linux, Windows 7–11, Xbox, Android y PWA. Privacidad local estricta." />
+  <meta name="keywords" content="Ainsuca, reproductor de música, Rust, open source, source-available, FLAC, ReplayGain, EBU R128, LRCLIB, letras sincronizadas, radio en vivo, SomaFM, Radio Browser, Linux, Fedora, KDE Plasma, MPRIS2, Windows 7, Windows 10, Windows 11, Xbox, Android APK, PWA, privacidad local, MCP" />
+  <meta name="author" content="Juan Manuel Gómez García (juantomoo)" />
+  <meta name="robots" content="index, follow, max-image-preview:large, max-snippet:-1" />
   <meta name="theme-color" content="#060605" />
+  <meta name="application-name" content="Ainsuca" />
+  <link rel="canonical" href="https://juantomoo.github.io/AinsucaMusicPlayer/" />
+  <link rel="alternate" hreflang="es" href="https://juantomoo.github.io/AinsucaMusicPlayer/" />
+  <link rel="alternate" hreflang="x-default" href="https://juantomoo.github.io/AinsucaMusicPlayer/" />
+  <link rel="alternate" type="text/plain" title="Resumen para agentes de IA (llms.txt)" href="https://juantomoo.github.io/AinsucaMusicPlayer/llms.txt" />
+  <link rel="alternate" type="text/plain" title="Ficha técnica completa (llms-full.txt)" href="https://juantomoo.github.io/AinsucaMusicPlayer/llms-full.txt" />
+  <link rel="manifest" href="./manifest.webmanifest" />
   <link rel="icon" type="image/svg+xml" href="./assets/brand/ainsuca-icon.svg" />
+  <link rel="icon" type="image/png" sizes="32x32" href="./favicon-32.png" />
+  <link rel="apple-touch-icon" sizes="180x180" href="./apple-touch-icon.png" />
+
+  <!-- Open Graph (WhatsApp, Telegram, Facebook, LinkedIn, Discord) -->
+  <meta property="og:type" content="website" />
+  <meta property="og:site_name" content="Ainsuca Music Player" />
+  <meta property="og:locale" content="es_CO" />
+  <meta property="og:locale:alternate" content="en_US" />
+  <meta property="og:locale:alternate" content="pt_BR" />
+  <meta property="og:url" content="https://juantomoo.github.io/AinsucaMusicPlayer/" />
+  <meta property="og:title" content="Ainsuca — el canto del ave · Reproductor de música en Rust" />
+  <meta property="og:description" content="Música local, streaming, radio en vivo y letras sincronizadas en Rust puro. Sin telemetría ni escaneos globales. Linux, Windows 7–11, Xbox, Android y PWA." />
+  <meta property="og:image" content="https://juantomoo.github.io/AinsucaMusicPlayer/og-image.png" />
+  <meta property="og:image:secure_url" content="https://juantomoo.github.io/AinsucaMusicPlayer/og-image.png" />
+  <meta property="og:image:type" content="image/png" />
+  <meta property="og:image:width" content="1200" />
+  <meta property="og:image:height" content="630" />
+  <meta property="og:image:alt" content="Ainsuca Music Player — el canto del ave, reproductor multiplataforma en Rust" />
+  <meta property="og:image" content="https://juantomoo.github.io/AinsucaMusicPlayer/og-square.png" />
+  <meta property="og:image:type" content="image/png" />
+  <meta property="og:image:width" content="600" />
+  <meta property="og:image:height" content="600" />
+
+  <!-- Twitter / X Cards -->
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="Ainsuca — el canto del ave · Reproductor de música en Rust" />
+  <meta name="twitter:description" content="Música local, streaming, radio en vivo y letras sincronizadas en Rust puro. Linux, Windows 7–11, Xbox, Android y PWA." />
+  <meta name="twitter:image" content="https://juantomoo.github.io/AinsucaMusicPlayer/og-image.png" />
+  <meta name="twitter:image:alt" content="Ainsuca Music Player — el canto del ave" />
+
+  <!-- Datos estructurados Schema.org (SEO, SEM y descubrimiento por agentes de IA) -->
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@graph": [
+      {
+        "@type": "WebSite",
+        "name": "Ainsuca Music Player",
+        "alternateName": "Ainsuca — el canto del ave",
+        "url": "https://juantomoo.github.io/AinsucaMusicPlayer/",
+        "inLanguage": ["es", "en", "pt"],
+        "description": "Reproductor multiplataforma de música local, streaming, radio en vivo y letras sincronizadas escrito en Rust puro."
+      },
+      {
+        "@type": "SoftwareApplication",
+        "name": "Ainsuca Music Player",
+        "applicationCategory": "MultimediaApplication",
+        "applicationSubCategory": "Music Player",
+        "operatingSystem": "Linux x86_64, Windows 7, Windows 8, Windows 8.1, Windows 10, Windows 11, Xbox One, Xbox Series X|S, Android 8.0+, Web PWA",
+        "softwareVersion": "0.2.0-beta.6",
+        "url": "https://juantomoo.github.io/AinsucaMusicPlayer/",
+        "downloadUrl": "https://github.com/juantomoo/AinsucaMusicPlayer/releases/latest",
+        "codeRepository": "https://github.com/juantomoo/AinsucaMusicPlayer",
+        "installUrl": "https://juantomoo.github.io/AinsucaMusicPlayer/app/",
+        "screenshot": "https://juantomoo.github.io/AinsucaMusicPlayer/og-image.png",
+        "image": "https://juantomoo.github.io/AinsucaMusicPlayer/og-square.png",
+        "license": "https://github.com/juantomoo/AinsucaMusicPlayer/blob/main/LICENSE",
+        "inLanguage": ["es", "en", "pt"],
+        "offers": {
+          "@type": "Offer",
+          "price": "0",
+          "priceCurrency": "USD"
+        },
+        "author": {
+          "@type": "Person",
+          "name": "Juan Manuel Gómez García",
+          "url": "https://juantomoo.github.io/"
+        },
+        "featureList": [
+          "Indexación exclusiva de carpetas locales seleccionadas (cero escaneo global)",
+          "Decodificación FLAC, MP3, OGG, Opus, M4A, WAV con Symphonia 0.6",
+          "ReplayGain 2.0 (EBU R128), Moodbar cromática y ecualizador de 10 bandas",
+          "Explorar personalizado según la biblioteca local y streaming con buffer de 8 s",
+          "Radio en vivo abierta (Radio Browser y SomaFM)",
+          "Letras sincronizadas LRC (LRCLIB) con editor y sincronización offline",
+          "Control por CLI JSON, diagnóstico ainsuca doctor y servidor MCP nativo",
+          "MPRIS2 / KDE Plasma en Linux y salida nativa WinMM en Windows 7–11",
+          "APK Android firmada sin Gradle y PWA offline-first"
+        ]
+      },
+      {
+        "@type": "FAQPage",
+        "mainEntity": [
+          {
+            "@type": "Question",
+            "name": "¿Qué es Ainsuca Music Player?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "Ainsuca («el canto del ave» en muyscubum, lengua muisca) es un reproductor multiplataforma escrito en Rust puro para música local, streaming, radio en vivo y letras sincronizadas, enfocado en la privacidad local."
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "¿En qué dispositivos funciona Ainsuca?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "Funciona en Linux x86_64, Windows 10/11, Windows 7/8/8.1 (target Win7 Tier 3), Xbox One / Series X|S (PWA o paquete .appx en Dev Mode), Android 8.0+ (APK firmada) y cualquier navegador mediante su PWA."
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "¿Ainsuca escanea todo mi disco o teléfono?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "No. Ainsuca solo indexa las carpetas que tú seleccionas explícitamente y no solicita permisos globales de almacenamiento en Android."
+            }
+          }
+        ]
+      }
+    ]
+  }
+  </script>
+  <script src="./geo-guard.js"></script>
   <link rel="stylesheet" href="./styles.css" />
 </head>
 <body>
@@ -40,7 +163,7 @@
         <a class="btn ghost" href="https://github.com/juantomoo/AinsucaMusicPlayer/releases/latest" target="_blank" rel="noopener">Última release</a>
       </div>
       <div class="meta-row">
-        v0.2.0-beta.5 · Rust 1.89+ · Español / English / Português · Licencia MITNC-1.1
+        v0.2.0-beta.6 · Rust 1.89+ · Linux · Windows 7–11 · Xbox · Android · PWA · MITNC-1.1
       </div>
     </header>
 
@@ -110,6 +233,24 @@
             <code>./packaging/linux/install-local.sh</code>
           </div>
           <a class="btn ghost" href="https://github.com/juantomoo/AinsucaMusicPlayer/releases/latest" target="_blank" rel="noopener">Descargar Linux (.tar.gz)</a>
+        </article>
+        <article class="card dl-card">
+          <div>
+            <span class="badge amber">Windows 7–11 x64</span>
+            <h3>Windows Portable</h3>
+            <p>Paquetes compilados en GitHub Actions con audio nativo WinMM (<code>waveOut</code>), TLS SChannel e ícono oficial: <strong>Windows 10/11</strong> (incluye <code>ffmpeg.exe</code>) y <strong>Windows 7/8/8.1</strong> (target <code>win7-windows-msvc</code>).</p>
+            <code>ainsuca-desktop.exe</code>
+          </div>
+          <a class="btn ghost" href="https://github.com/juantomoo/AinsucaMusicPlayer/releases/latest" target="_blank" rel="noopener">Descargar Windows (.zip)</a>
+        </article>
+        <article class="card dl-card">
+          <div>
+            <span class="badge">Xbox One / Series X|S</span>
+            <h3>Xbox App / PWA</h3>
+            <p>Ábrela directo en Microsoft Edge de tu Xbox o instala el paquete <code>.appx</code> firmado en <strong>Xbox Dev Mode</strong> desde Device Portal.</p>
+            <code>Ainsuca-xbox.appx</code>
+          </div>
+          <a class="btn ghost" href="https://github.com/juantomoo/AinsucaMusicPlayer/releases/latest" target="_blank" rel="noopener">Descargar Xbox (.appx)</a>
         </article>
       </div>
     </section>

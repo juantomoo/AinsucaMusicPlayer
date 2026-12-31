@@ -1,0 +1,35 @@
+# Ainsuca Music Player — Ficha técnica completa para agentes de IA
+
+- **Nombre**: Ainsuca («el canto del ave» en muyscubum / lengua muisca)
+- **Autor**: Juan Manuel Gómez García (`juantomoo`)
+- **Versión actual**: `v0.2.0-beta.6`
+- **Sitio oficial**: https://juantomoo.github.io/AinsucaMusicPlayer/
+- **PWA**: https://juantomoo.github.io/AinsucaMusicPlayer/app/
+- **Repositorio**: https://github.com/juantomoo/AinsucaMusicPlayer
+- **Licencia**: MIT + No Capture (`MITNC-1.1`, `LicenseRef-MITNC-1.1`)
+- **Idiomas**: Español (`es`), English (`en`), Português (`pt`) — detección automática según el sistema operativo o navegador.
+
+## Arquitectura (Rust 1.89+, workspace de 6 crates)
+- `core/ainsuca-library`: Escáner incremental multi-carpeta, etiquetas (Lofty 0.26), SQLite + FTS5 sin tildes, Moodbar cromática, detector de duplicados, playlists inteligentes y motor local de gustos (`taste.rs`).
+- `core/ainsuca-audio`: Decodificación local (Symphonia 0.6), `FfmpegStreamReader` con buffer en memoria de ~8.2 s y reconexión automática, analizador espectral Goertzel de 32 bandas, EQ Biquad de 10 bandas, EBU R128 / ReplayGain 2.0, salida nativa PipeWire (`pw-cat`) en Linux y WinMM (`waveOut`) en Windows 7–11.
+- `core/ainsuca-queue`: Cola persistente, shuffle Fisher-Yates, repeat (none/all/one), historial y undo/redo.
+- `core/ainsuca-online`: Explorar (catálogo global personalizado según biblioteca local), MusicMP3, Audio comunitario, Audius, HearThis.at, Archive.org, Radio Browser, SomaFM, LRCLIB, MusicBrainz/Cover Art Archive, sistema modular de plugins (`yt-dlp` opcional), resolutor estricto artista+título anti-falsos positivos y actualizador remoto SHA-256.
+- `apps/ainsuca-desktop`: Interfaz gráfica nativa Obsidian con Iced 0.14, MPRIS2/D-Bus (Linux), socket IPC local, logs rotativos (`ainsuca.log`), vista responsiva desktop/vertical e ícono `.ico` incrustado en Windows.
+- `apps/ainsuca-cli`: CLI completa con `--json`, diagnóstico `ainsuca doctor`, interfaz de terminal TUI (Ratatui) y servidor MCP stdio (JSON-RPC 2.0).
+
+## Privacidad y seguridad
+- Sin telemetría, sin analítica de terceros, sin cookies de rastreo y sin cuentas obligatorias.
+- Escaneo **exclusivo** de las carpetas seleccionadas manualmente por el usuario (SAF en Android, File System / IndexedDB en PWA, rutas explícitas en SQLite en escritorio).
+- En Android (`org.ainsuca.player`), cero permisos `READ_MEDIA_AUDIO` o `READ_EXTERNAL_STORAGE`.
+
+## Restricción regional
+- El acceso, distribución y uso de Ainsuca Web y sus aplicaciones se encuentra restringido para la región de Israel (`IL`).
+- Las builds web/PWA y nativas aplican bloqueo de región en cliente y se provee `packaging/cloudflare/geo-block-worker.js` para bloqueo perimetral HTTP 451 en despliegues con Cloudflare.
+
+## Descargas oficiales
+- Última release: https://github.com/juantomoo/AinsucaMusicPlayer/releases/latest
+- Linux x86_64: `ainsuca-*-linux-x86_64.tar.gz` + `.sha256`
+- Windows 10/11 x64: `ainsuca-*-windows-x86_64.zip` + `.sha256` (incluye `ffmpeg.exe`)
+- Windows 7/8/8.1 x64: `ainsuca-*-win7-x86_64.zip` + `.sha256` (`x86_64-win7-windows-msvc`)
+- Xbox One / Series X|S: `Ainsuca-xbox-*.appx` + certificado `.cer` (Xbox Dev Mode) o PWA en Microsoft Edge
+- Android 8.0+: `Ainsuca-android-*.apk` + `.sha256` (firmada, sin Gradle)

@@ -1,0 +1,5 @@
+User-agent: *
+Allow: /
+
+# Descubrimiento para buscadores y agentes de IA
+Sitemap: https://juantomoo.github.io/AinsucaMusicPlayer/sitemap.xml

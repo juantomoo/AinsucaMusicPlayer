@@ -1,0 +1,56 @@
+{
+  "name": "Ainsuca — Reproductor de Música",
+  "short_name": "Ainsuca",
+  "description": "El canto del ave (muyscubum). Reproductor multiplataforma de música local, streaming, radio en vivo y letras sincronizadas escrito en Rust puro. Privacidad local estricta.",
+  "lang": "es",
+  "dir": "ltr",
+  "id": "/AinsucaMusicPlayer/",
+  "start_url": "./app/",
+  "scope": "./",
+  "display": "standalone",
+  "display_override": ["window-controls-overlay", "standalone", "minimal-ui"],
+  "orientation": "any",
+  "background_color": "#060605",
+  "theme_color": "#060605",
+  "categories": ["music", "entertainment", "utilities"],
+  "icons": [
+    { "src": "./favicon-32.png", "sizes": "32x32", "type": "image/png", "purpose": "any" },
+    { "src": "./icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
+    { "src": "./icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
+    { "src": "./og-square.png", "sizes": "600x600", "type": "image/png", "purpose": "any" },
+    { "src": "./app/icons/icon-maskable-192.png", "sizes": "192x192", "type": "image/png", "purpose": "maskable" },
+    { "src": "./app/icons/icon-maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" },
+    { "src": "./assets/brand/ainsuca-icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" }
+  ],
+  "screenshots": [
+    {
+      "src": "./og-image.png",
+      "sizes": "1200x630",
+      "type": "image/png",
+      "form_factor": "wide",
+      "label": "Ainsuca Music Player — portada oficial"
+    },
+    {
+      "src": "./og-square.png",
+      "sizes": "600x600",
+      "type": "image/png",
+      "label": "Ainsuca — icono oficial"
+    }
+  ],
+  "shortcuts": [
+    {
+      "name": "Abrir PWA",
+      "short_name": "PWA",
+      "description": "Abrir el reproductor web Ainsuca directamente",
+      "url": "./app/",
+      "icons": [{ "src": "./icon-192.png", "sizes": "192x192", "type": "image/png" }]
+    },
+    {
+      "name": "Descargas",
+      "short_name": "Releases",
+      "description": "Ir a la sección de descargas multiplataforma",
+      "url": "./#descargas",
+      "icons": [{ "src": "./icon-192.png", "sizes": "192x192", "type": "image/png" }]
+    }
+  ]
+}

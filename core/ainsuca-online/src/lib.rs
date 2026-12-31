@@ -6,6 +6,7 @@ pub mod musicbrainz;
 pub mod musicmp3;
 pub mod plugins;
 pub mod radio;
+pub mod region;
 pub mod resolver;
 pub mod soundcloud;
 pub mod streaming;

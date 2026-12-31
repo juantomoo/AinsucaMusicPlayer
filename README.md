@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/juantomoo/AinsucaMusicPlayer/releases/tag/v0.2.0-beta.5"><img src="https://img.shields.io/badge/version-v0.2.0--beta.5-f59e0b?style=flat-square" alt="Versión v0.2.0-beta.5" /></a>
+  <a href="https://github.com/juantomoo/AinsucaMusicPlayer/releases/tag/v0.2.0-beta.6"><img src="https://img.shields.io/badge/version-v0.2.0--beta.6-f59e0b?style=flat-square" alt="Versión v0.2.0-beta.6" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MITNC--1.1-f7f4ef?style=flat-square&labelColor=1c1a16" alt="Licencia MITNC-1.1" /></a>
   <img src="https://img.shields.io/badge/Rust-1.89%2B-dea584?style=flat-square&logo=rust&logoColor=white" alt="Rust 1.89+" />
   <img src="https://img.shields.io/badge/i18n-ES%20%7C%20EN%20%7C%20PT-25c78b?style=flat-square" alt="Idiomas ES EN PT" />
@@ -134,11 +134,13 @@ ainsuca --json stream search "Depeche Mode" --source musicmp3 --limit 5
 
 - **Landing del proyecto:** https://juantomoo.github.io/AinsucaMusicPlayer/ (`site/`)
 - **PWA en línea:** https://juantomoo.github.io/AinsucaMusicPlayer/app/ (`apps/ainsuca-web/`)
-  - Service Worker `network-first` (`ainsuca-pwa-v15`) con recarga automática al detectar versión nueva.
+  - Service Worker `network-first` (`ainsuca-pwa-v17`) con recarga automática al detectar versión nueva.
+  - Previsualización oficial para WhatsApp y redes (`site/og-image.png` 1200×630 + `og-square.png` 600×600), `site/manifest.webmanifest`, `robots.txt`, `sitemap.xml`, `llms.txt`, `llms-full.txt` y Schema.org JSON-LD (`SoftwareApplication` + `WebSite` + `FAQPage`) para SEO/SEM y agentes de IA.
+  - Restricción regional para Israel (`IL`) en cliente (`geo-guard.js` y `core/ainsuca-online/src/region.rs`) y worker de ejemplo para bloqueo perimetral HTTP 451 en Cloudflare (`packaging/cloudflare/geo-block-worker.js`).
   - Idioma automático del navegador/dispositivo (`i18n.js`: `es`, `en`, `pt`) y selector manual en Ajustes.
   - Ajustes ordenados empezando por **1. Biblioteca y carpetas locales**, luego **2. Idioma y personalización visual**, gustos, plugins, actualización remota, **7. Diagnóstico y reporte de errores** y licencia `MITNC-1.1`.
   - En vertical (`≤ 720 px`), barra superior ampliada y reproductor inferior de 3 filas con controles ~35% más grandes (`Play 46×46 px`, `Moodbar 20 px`, iconos `21 px`).
-- **Android APK (`org.ainsuca.player`, `versionCode=6`, sin Gradle):**
+- **Android APK (`org.ainsuca.player`, `versionCode=8`, sin Gradle):**
   - Cero permisos `READ_MEDIA_AUDIO` / `READ_EXTERNAL_STORAGE` — solo **Storage Access Framework (`ACTION_OPEN_DOCUMENT_TREE`)**.
   - Motor de audio nativo (`MediaPlayer` + `AudioFocusRequest` + `MediaSession` + `Equalizer` + listeners de `buffering`) + servicio **`AinsucaPlaybackService`** (`mediaPlayback`, notificación `MediaStyle` con carátula y controles en pantalla de bloqueo).
   - Fuentes nativas sin CORS (**Explorar**, **MusicMP3 ★** y audio comunitario) + Audius, HearThis.at, Archive.org, Radio Browser y SomaFM.
@@ -146,8 +148,16 @@ ainsuca --json stream search "Depeche Mode" --source musicmp3 --limit 5
   - Compilar e instalar:
     ```bash
     python3 scripts/build-android-apk.py
-    adb install -r dist/Ainsuca-android-v0.2.0-beta.5.apk
+    adb install -r dist/Ainsuca-android-v0.2.0-beta.6.apk
     ```
+
+---
+
+## 3b. Windows (7 / 8 / 8.1 / 10 / 11) y Xbox (One / Series X|S)
+
+- **Windows 10 / 11 (`ainsuca-*-windows-x86_64.zip`):** compilado en GitHub Actions (`windows-latest`, `x86_64-pc-windows-msvc`) con `ainsuca-desktop.exe` (ícono incrustado, sin ventana de consola), `ainsuca.exe`, audio nativo **WinMM (`waveOut`)**, TLS nativo SChannel y `ffmpeg.exe` incluido.
+- **Windows 7 SP1 / 8 / 8.1 (`ainsuca-*-win7-x86_64.zip`):** compilado en GitHub Actions con Rust nightly y el target oficial Tier 3 `x86_64-win7-windows-msvc` (`-Z build-std`). Requiere KB3140245 para TLS 1.2 en Windows 7.
+- **Xbox One / Series X|S (`Ainsuca-xbox-*.appx`):** paquete Hosted Web App apuntando a `https://juantomoo.github.io/AinsucaMusicPlayer/app/`, empaquetado con `MakeAppx.exe` y firmado con `SignTool.exe` para **Xbox Dev Mode** (Device Portal). En Xbox Retail también se puede abrir directo desde Microsoft Edge.
 
 ---
 
@@ -169,9 +179,12 @@ ainsuca/
 │   └── ainsuca-web/       # PWA Obsidian en /app/ (app.js, i18n.js, taste.js, styles.css, sw.js)
 ├── packaging/
 │   ├── linux/             # ainsuca.svg, hicolor PNGs, .desktop e install-local.sh
+│   ├── windows/           # ainsuca.ico, ainsuca.rc y README-WINDOWS.txt (Win 7–11)
+│   ├── xbox/              # AppxManifest.xml, Assets/ y README-XBOX.txt (Dev Mode)
 │   └── android/           # Wrapper WebView + SAF + AinsucaPlaybackService + ApkFileProvider (sin Gradle)
 ├── scripts/
-│   └── build-android-apk.py
+│   ├── build-android-apk.py
+│   └── build-xbox-msix.ps1
 └── docs/
     ├── ARCHITECTURE.md    # Diseño técnico completo por crate y cliente
     ├── DEVTOOLS.md        # CLI `ainsuca ui`, servidor MCP `ainsuca mcp` y debugging web/Android

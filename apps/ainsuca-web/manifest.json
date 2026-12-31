@@ -2,14 +2,32 @@
   "name": "Ainsuca — Reproductor de Música",
   "short_name": "Ainsuca",
   "description": "El canto del ave — Reproductor abierto de música local, radio en vivo, streaming y letras sincronizadas.",
+  "id": "/AinsucaMusicPlayer/app/",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",
+  "display_override": ["window-controls-overlay", "standalone", "minimal-ui"],
   "orientation": "any",
   "background_color": "#060605",
   "theme_color": "#060605",
   "lang": "es",
-  "categories": ["music", "entertainment"],
+  "dir": "ltr",
+  "categories": ["music", "entertainment", "utilities"],
+  "screenshots": [
+    {
+      "src": "../og-image.png",
+      "sizes": "1200x630",
+      "type": "image/png",
+      "form_factor": "wide",
+      "label": "Ainsuca Music Player"
+    },
+    {
+      "src": "../og-square.png",
+      "sizes": "600x600",
+      "type": "image/png",
+      "label": "Ainsuca — el canto del ave"
+    }
+  ],
   "icons": [
     {
       "src": "./icons/ainsuca.svg",

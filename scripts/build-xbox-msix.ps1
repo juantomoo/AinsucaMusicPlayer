@@ -32,7 +32,7 @@ Copy-Item "packaging\xbox\AppxManifest.xml" (Join-Path $stage "AppxManifest.xml"
 
 $manifestPath = Join-Path $stage "AppxManifest.xml"
 $xml = Get-Content $manifestPath -Raw
-$xml = $xml -replace 'Version="[^"]+"', "Version=`"$pkgVer`""
+$xml = [regex]::Replace($xml, '(<Identity\b[^>]*\bVersion=")[^"]+"', "`${1}$pkgVer`"")
 Set-Content -Path $manifestPath -Value $xml -Encoding UTF8
 
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null

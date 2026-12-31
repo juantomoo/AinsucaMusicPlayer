@@ -2,6 +2,25 @@
 
 Todos los cambios relevantes de **Ainsuca** se documentan en este archivo.
 
+## [0.2.0-beta.6] — 2026-12-30
+
+### Añadido
+- **Open Graph / WhatsApp, SEO, SEM y descubrimiento para agentes de IA (`site/`, `apps/ainsuca-web/`):**
+  - Nuevas imágenes oficiales **`site/og-image.png`** (1200×630, 270 KB) y **`site/og-square.png`** (600×600) + favicons/iconos `192`/`512`/`apple-touch-icon`.
+  - Etiquetas completas Open Graph (`og:image`, `og:image:secure_url`, dimensiones, `og:locale`), Twitter Cards (`summary_large_image`), `canonical`, `hreflang` y JSON-LD Schema.org (`WebSite`, `SoftwareApplication`, `FAQPage`).
+  - Nuevos archivos **`site/manifest.webmanifest`**, **`site/robots.txt`**, **`site/sitemap.xml`**, **`site/llms.txt`** y **`site/llms-full.txt`**. Manifiesto enriquecido en `apps/ainsuca-web/manifest.json` (`ainsuca-pwa-v17`).
+- **Restricción regional para Israel (`IL`):**
+  - Nuevo `geo-guard.js` (landing, PWA y APK) y `core/ainsuca-online/src/region.rs` (Escritorio y CLI) que bloquean ejecución y reproducción ante zona horaria/locale o geo-IP de `IL`, además de **`packaging/cloudflare/geo-block-worker.js`** para bloqueo perimetral HTTP 451 si se usa dominio propio tras Cloudflare.
+- **Soporte Windows 7 / 8 / 8.1 / 10 / 11 (compilado en GitHub Actions):**
+  - Nuevo backend de audio nativo **WinMM (`waveOut`)** en `core/ainsuca-audio/src/sink.rs` (sin COM/WinRT, lectura volátil de `dw_flags`, funciona en Windows 7–11).
+  - Guardas `#[cfg(unix)]` / `#[cfg(windows)]` en `zbus`/MPRIS, socket IPC, rutas `%LOCALAPPDATA%` / `%APPDATA%`, detección de idioma Win32 (`GetUserDefaultLocaleName`), apertura de logs/enlaces (`rundll32`) y `ffmpeg.exe` portable sin ventana de consola (`CREATE_NO_WINDOW`).
+  - Ícono oficial `packaging/windows/ainsuca.ico` incrustado mediante `apps/ainsuca-desktop/build.rs` + `rc.exe`.
+  - Release workflow: **`windows-release`** (`x86_64-pc-windows-msvc`, incluye `ffmpeg.exe`) y **`windows7-release`** (Rust nightly Tier 3 `x86_64-win7-windows-msvc` con `-Z build-std`).
+- **Soporte Xbox One / Series X|S (`.appx` + PWA):**
+  - `packaging/xbox/AppxManifest.xml`, tile assets (`StoreLogo`, `Square44x44`, `Square150x150`, `Square310x310`, `Wide310x150`, `SplashScreen`) y `scripts/build-xbox-msix.ps1` (empaquetado con `MakeAppx.exe` + firma autofirmada para sideload en Xbox Dev Mode).
+  - Corregido reemplazo insensible a mayúsculas en `AppxManifest.xml` para preservar `<?xml version="1.0"?>`.
+- Actualizados `site/index.html`, `README.md` y `updater.rs` (detección de assets Windows/Win7/Xbox). Android `versionCode="8"`.
+
 ## [0.2.0-beta.5] — 2026-12-30
 
 ### Corregido

@@ -475,6 +475,9 @@ fn run_batch_replaygain(db: &mut LibraryDb, all: bool, limit: Option<usize>, job
 }
 
 fn main() -> Result<()> {
+    if ainsuca_online::region::is_region_restricted_offline() {
+        anyhow::bail!("Ainsuca no está disponible en tu región (IL) por política de distribución del proyecto.");
+    }
     let cli = Cli::parse();
     let db_path = cli.db.unwrap_or_else(default_db_path);
     let socket = cli.socket.unwrap_or_else(default_socket_path);

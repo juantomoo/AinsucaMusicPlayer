@@ -10065,6 +10065,10 @@ impl AinsucaApp {
 }
 
 fn main() -> iced::Result {
+    if ainsuca_online::region::is_region_restricted_offline() {
+        eprintln!("Ainsuca no está disponible en tu región (IL) por política de distribución del proyecto.");
+        std::process::exit(45);
+    }
     iced::application(AinsucaApp::boot, AinsucaApp::update, AinsucaApp::view)
         .title(|state: &AinsucaApp| {
             if let Some(np) = &state.now_playing {

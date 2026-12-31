@@ -2834,7 +2834,7 @@ function renderSettings() {
     <div class="settings-card">
       <div class="settings-label">${esc(t("settings.updater_title"))}</div>
       <div class="subtitle" style="margin-bottom:8px">
-        ${esc(t("settings.current_version", { ver: (hasAndroidBridge() && typeof window.AinsucaAndroid.getAppVersion === "function") ? window.AinsucaAndroid.getAppVersion() : "0.2.0-beta.5" }))}${state.updateStatus ? " · " + esc(state.updateStatus) : ""}
+        ${esc(t("settings.current_version", { ver: (hasAndroidBridge() && typeof window.AinsucaAndroid.getAppVersion === "function") ? window.AinsucaAndroid.getAppVersion() : "0.2.0-beta.6" }))}${state.updateStatus ? " · " + esc(state.updateStatus) : ""}
       </div>
       <div class="pills">
         <button class="pill-btn tonal" id="btn-check-update" title="${esc(t("tip.check_update"))}">${esc(state.updateChecking ? t("settings.checking_update") : t("settings.check_update"))}</button>
@@ -2857,7 +2857,7 @@ function renderSettings() {
 
     <div class="settings-card">
       <div class="settings-label">${esc(t("settings.about_title"))}</div>
-      <strong>Ainsuca v0.2.0-beta.5</strong>
+      <strong>Ainsuca v0.2.0-beta.6</strong>
       <div class="subtitle">${esc(t("settings.about_desc"))}</div>
     </div>
   `;
@@ -2891,7 +2891,7 @@ function renderSettings() {
     if (state.swWaiting) state.swWaiting.postMessage("SKIP_WAITING");
   });
   document.getElementById("btn-copy-debug")?.addEventListener("click", async () => {
-    const body = `Ainsuca Web/APK v0.2.0-beta.5\nUA: ${navigator.userAgent}\nStream status: ${state.streamStatus}\nLast error: ${state.streamError || "ninguno"}\n\n${state.debugEvents.join("\n")}`;
+    const body = `Ainsuca Web/APK v0.2.0-beta.6\nUA: ${navigator.userAgent}\nStream status: ${state.streamStatus}\nLast error: ${state.streamError || "ninguno"}\n\n${state.debugEvents.join("\n")}`;
     try {
       await navigator.clipboard.writeText(body);
       toast("Informe copiado");
@@ -2900,7 +2900,7 @@ function renderSettings() {
     }
   });
   document.getElementById("btn-report-debug")?.addEventListener("click", () => {
-    const body = `Ainsuca Web/APK v0.2.0-beta.5\nLast error: ${state.streamError || "ninguno"}\n${state.debugEvents.slice(-15).join("\n")}`;
+    const body = `Ainsuca Web/APK v0.2.0-beta.6\nLast error: ${state.streamError || "ninguno"}\n${state.debugEvents.slice(-15).join("\n")}`;
     window.open(`https://github.com/juantomoo/AinsucaMusicPlayer/issues/new?title=${encodeURIComponent("[Debug] " + (state.streamError || "Error"))}&body=${encodeURIComponent(body)}`, "_blank");
   });
   document.getElementById("btn-clear-debug")?.addEventListener("click", () => {
@@ -3214,11 +3214,13 @@ if ("serviceWorker" in navigator && (location.protocol === "https:" || location.
 }
 
 // Carga inicial: i18n del dispositivo → Biblioteca local → Streaming → Radio
-applyStaticI18n();
-restoreSession();
-syncRepeatUi();
-renderLocal();
-refreshLocalFoldersAndTracks();
-setTimeout(() => {
-  document.getElementById("splash-screen")?.classList.add("hide");
-}, 520);
+if (!window.__AINSUCA_REGION_BLOCKED__) {
+  applyStaticI18n();
+  restoreSession();
+  syncRepeatUi();
+  renderLocal();
+  refreshLocalFoldersAndTracks();
+  setTimeout(() => {
+    document.getElementById("splash-screen")?.classList.add("hide");
+  }, 520);
+}
