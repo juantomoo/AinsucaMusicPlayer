@@ -51,7 +51,7 @@ $cert = New-SelfSignedCertificate `
   -KeyUsage DigitalSignature `
   -FriendlyName "Ainsuca Xbox Dev Mode" `
   -CertStoreLocation "Cert:\CurrentUser\My" `
-  -TextExtension @("2.5.29.37={text}1.3.6.1.5.5.7.3.3", "2.5.29.19={}")
+  -TextExtension @("2.5.29.37={text}1.3.6.1.5.5.7.3.3", "2.5.29.19={text}ca=false")
 
 $pfxPath = Join-Path $env:TEMP "ainsuca-xbox-dev.pfx"
 $cerPath = Join-Path $OutDir "Ainsuca-xbox-dev.cer"
