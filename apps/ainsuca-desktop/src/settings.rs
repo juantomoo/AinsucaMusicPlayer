@@ -218,6 +218,17 @@ pub fn default_music_dir() -> String {
     {
         return xdg;
     }
+    #[cfg(windows)]
+    {
+        if let Ok(profile) = std::env::var("USERPROFILE")
+            && !profile.is_empty()
+        {
+            let m = PathBuf::from(profile).join("Music");
+            if m.is_dir() {
+                return m.to_string_lossy().into_owned();
+            }
+        }
+    }
     if let Ok(home) = std::env::var("HOME") {
         let base = PathBuf::from(&home);
         for candidate in [
@@ -238,6 +249,14 @@ pub fn default_downloads_dir() -> String {
         && !xdg.is_empty()
     {
         return xdg;
+    }
+    #[cfg(windows)]
+    {
+        if let Ok(profile) = std::env::var("USERPROFILE")
+            && !profile.is_empty()
+        {
+            return PathBuf::from(profile).join("Downloads").to_string_lossy().into_owned();
+        }
     }
     if let Ok(home) = std::env::var("HOME") {
         let d = PathBuf::from(&home).join("Descargas");

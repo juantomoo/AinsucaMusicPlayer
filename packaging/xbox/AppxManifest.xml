@@ -1,0 +1,57 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Package
+  xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
+  xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
+  IgnorableNamespaces="uap">
+
+  <Identity
+    Name="Ainsuca.MusicPlayer"
+    Publisher="CN=Ainsuca"
+    Version="0.2.0.5"
+    ProcessorArchitecture="neutral" />
+
+  <Properties>
+    <DisplayName>Ainsuca</DisplayName>
+    <PublisherDisplayName>Ainsuca</PublisherDisplayName>
+    <Description>Ainsuca — el canto del ave. Reproductor abierto de música, streaming, radio en vivo y letras sincronizadas.</Description>
+    <Logo>Assets\StoreLogo.png</Logo>
+  </Properties>
+
+  <Dependencies>
+    <TargetDeviceFamily Name="Windows.Universal" MinVersion="10.0.17763.0" MaxVersionTested="10.0.26100.0" />
+    <TargetDeviceFamily Name="Windows.Xbox" MinVersion="10.0.17763.0" MaxVersionTested="10.0.26100.0" />
+  </Dependencies>
+
+  <Resources>
+    <Resource Language="es" />
+    <Resource Language="en" />
+    <Resource Language="pt" />
+  </Resources>
+
+  <Applications>
+    <Application Id="AinsucaApp" StartPage="https://juantomoo.github.io/AinsucaMusicPlayer/app/">
+      <uap:VisualElements
+        DisplayName="Ainsuca"
+        Description="Ainsuca — el canto del ave"
+        BackgroundColor="#060605"
+        Square150x150Logo="Assets\Square150x150Logo.png"
+        Square44x44Logo="Assets\Square44x44Logo.png">
+        <uap:DefaultTile Wide310x150Logo="Assets\Wide310x150Logo.png" Square310x310Logo="Assets\Square310x310Logo.png">
+          <uap:ShowNameOnTiles>
+            <uap:ShowOn Tile="square150x150Logo" />
+            <uap:ShowOn Tile="wide310x150Logo" />
+            <uap:ShowOn Tile="square310x310Logo" />
+          </uap:ShowNameOnTiles>
+        </uap:DefaultTile>
+        <uap:SplashScreen Image="Assets\SplashScreen.png" BackgroundColor="#060605" />
+      </uap:VisualElements>
+      <uap:ApplicationContentUriRules>
+        <uap:Rule Type="include" Match="https://juantomoo.github.io/AinsucaMusicPlayer/app/" WindowsRuntimeAccess="none" />
+      </uap:ApplicationContentUriRules>
+    </Application>
+  </Applications>
+
+  <Capabilities>
+    <Capability Name="internetClient" />
+  </Capabilities>
+</Package>

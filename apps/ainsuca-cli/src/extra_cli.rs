@@ -586,16 +586,30 @@ pub fn handle_update(sub: UpdateCmd, as_json: bool) -> Result<()> {
                 }
                 return Ok(());
             }
-            let install_dir = dir.unwrap_or_else(|| {
-                std::env::var("HOME")
-                    .map(|h| PathBuf::from(h).join(".local/bin"))
-                    .unwrap_or_else(|_| PathBuf::from("."))
-            });
-            let out = ainsuca_online::apply_linux_update(&info, &install_dir)?;
-            if as_json {
-                println!("{}", json!({ "updated": true, "version": info.latest_version, "dir": out }));
-            } else {
-                println!("Actualizado a {} en {}", info.tag, out.display());
+            #[cfg(windows)]
+            {
+                let _ = dir;
+                anyhow::bail!(
+                    "En Windows descarga el paquete más reciente desde: {}",
+                    info.windows_asset_url
+                        .as_deref()
+                        .or(info.windows_win7_asset_url.as_deref())
+                        .unwrap_or(&info.release_url)
+                );
+            }
+            #[cfg(not(windows))]
+            {
+                let install_dir = dir.unwrap_or_else(|| {
+                    std::env::var("HOME")
+                        .map(|h| PathBuf::from(h).join(".local/bin"))
+                        .unwrap_or_else(|_| PathBuf::from("."))
+                });
+                let out = ainsuca_online::apply_linux_update(&info, &install_dir)?;
+                if as_json {
+                    println!("{}", json!({ "updated": true, "version": info.latest_version, "dir": out }));
+                } else {
+                    println!("Actualizado a {} en {}", info.tag, out.display());
+                }
             }
         }
     }

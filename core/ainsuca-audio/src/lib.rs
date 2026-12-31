@@ -13,6 +13,10 @@ pub use dsp::{
 };
 pub use engine::{EngineCommand, EngineHandle, PlayItem, PlaybackSnapshot, PlaybackState};
 pub use error::{AudioError, Result};
-pub use sink::{AudioSink, NullSink, PipeWireCatSink};
+#[cfg(unix)]
+pub use sink::PipeWireCatSink;
+#[cfg(windows)]
+pub use sink::WinMmSink;
+pub use sink::{AudioSink, NullSink, open_default_sink};
 pub use stream::{FfmpegStreamReader, StreamPoll};
 pub use visualizer::{SPECTRUM_BARS, SpectrumAnalyzer, VisualizerFrame, WAVE_POINTS};

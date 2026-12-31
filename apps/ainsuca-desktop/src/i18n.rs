@@ -95,8 +95,35 @@ fn pref_lock() -> &'static RwLock<LangPref> {
     CELL.get_or_init(|| RwLock::new(LangPref::Auto))
 }
 
-/// Detecta el idioma del entorno POSIX/Linux (`LC_ALL`, `LC_MESSAGES`, `LANG`, `LANGUAGE`).
+#[cfg(windows)]
+fn detect_windows_lang() -> Option<EffectiveLang> {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetUserDefaultLocaleName(lp_locale_name: *mut u16, cch_locale_name: i32) -> i32;
+    }
+    let mut buf = [0u16; 85];
+    let len = unsafe { GetUserDefaultLocaleName(buf.as_mut_ptr(), buf.len() as i32) };
+    if len <= 1 {
+        return None;
+    }
+    let loc = String::from_utf16_lossy(&buf[..(len as usize - 1)]).to_ascii_lowercase();
+    if loc.starts_with("es") {
+        Some(EffectiveLang::Es)
+    } else if loc.starts_with("pt") {
+        Some(EffectiveLang::Pt)
+    } else if loc.starts_with("en") {
+        Some(EffectiveLang::En)
+    } else {
+        None
+    }
+}
+
+/// Detecta el idioma del entorno (POSIX `LC_*`/`LANG` y Win32 `GetUserDefaultLocaleName`).
 pub fn detect_system_lang() -> EffectiveLang {
+    #[cfg(windows)]
+    if let Some(lang) = detect_windows_lang() {
+        return lang;
+    }
     for var in ["LC_ALL", "LC_MESSAGES", "LANG", "LANGUAGE"] {
         if let Ok(val) = std::env::var(var) {
             let trimmed = val.trim().to_ascii_lowercase();

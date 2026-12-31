@@ -20,4 +20,6 @@ iced.workspace = true
 image.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+
+[target.'cfg(unix)'.dependencies]
 zbus.workspace = true

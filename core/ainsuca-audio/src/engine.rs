@@ -7,7 +7,7 @@ use std::time::Duration;
 use crate::decoder::TrackDecoder;
 use crate::dsp::{EQ_BAND_COUNT, GraphicEq, compute_replaygain_multiplier};
 use crate::error::{AudioError, Result};
-use crate::sink::{AudioSink, PipeWireCatSink};
+use crate::sink::{AudioSink, open_default_sink};
 use crate::stream::{FfmpegStreamReader, StreamPoll};
 use crate::visualizer::{SpectrumAnalyzer, VisualizerFrame};
 
@@ -148,9 +148,7 @@ pub struct EngineHandle {
 
 impl EngineHandle {
     pub fn spawn_pipewire() -> Self {
-        Self::spawn_with_factory(|sr, ch| {
-            PipeWireCatSink::open(sr, ch).map(|s| Box::new(s) as Box<dyn AudioSink>)
-        })
+        Self::spawn_with_factory(open_default_sink)
     }
 
     pub fn spawn_with_factory<F>(sink_factory: F) -> Self

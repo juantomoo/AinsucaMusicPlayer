@@ -113,8 +113,127 @@ jobs:
             dist/Ainsuca-android-*.apk.sha256
           if-no-files-found: error
 
+  windows-release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Configurar toolchain Rust estable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: win10-stable
+
+      - name: Compilar binarios release (Windows 10/11 x64)
+        run: cargo build --release --workspace --locked --target x86_64-pc-windows-msvc
+
+      - name: Empaquetar Windows 10/11 x86_64
+        shell: pwsh
+        run: |
+          $tag = if ($env:GITHUB_REF_NAME) { $env:GITHUB_REF_NAME } else { "dev" }
+          $pkg = "ainsuca-$tag-windows-x86_64"
+          New-Item -ItemType Directory -Force -Path $pkg | Out-Null
+          Copy-Item "target\x86_64-pc-windows-msvc\release\ainsuca.exe" "$pkg\"
+          Copy-Item "target\x86_64-pc-windows-msvc\release\ainsuca-desktop.exe" "$pkg\"
+          Copy-Item "packaging\windows\ainsuca.ico" "$pkg\"
+          Copy-Item "packaging\windows\README-WINDOWS.txt" "$pkg\"
+          Copy-Item "README.md", "LICENSE", "CHANGELOG.md" "$pkg\"
+          # Incluir ffmpeg.exe si está disponible para streaming/radio sin pasos extra
+          try {
+            $ffZip = "$env:TEMP\ffmpeg-win.zip"
+            Invoke-WebRequest -Uri "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip" -OutFile $ffZip -TimeoutSec 60
+            $ffExt = "$env:TEMP\ffmpeg-win"
+            Expand-Archive -Path $ffZip -DestinationPath $ffExt -Force
+            $ffExe = Get-ChildItem -Path $ffExt -Recurse -Filter "ffmpeg.exe" | Select-Object -First 1
+            if ($ffExe) { Copy-Item $ffExe.FullName "$pkg\ffmpeg.exe" }
+          } catch {
+            Write-Warning "No se pudo empaquetar ffmpeg.exe automáticamente: $_"
+          }
+          Compress-Archive -Path $pkg -DestinationPath "$pkg.zip" -Force
+          $hash = (Get-FileHash -Algorithm SHA256 "$pkg.zip").Hash.ToLower()
+          "$hash  $pkg.zip" | Set-Content -Path "$pkg.zip.sha256" -Encoding ASCII
+
+      - name: Subir artefacto Windows 10/11
+        uses: actions/upload-artifact@v7
+        with:
+          name: windows-release
+          path: |
+            ainsuca-*-windows-x86_64.zip
+            ainsuca-*-windows-x86_64.zip.sha256
+          if-no-files-found: error
+
+  windows7-release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Configurar toolchain Rust nightly + rust-src (Win7 Tier 3)
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rust-src
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: win7-nightly
+
+      - name: Compilar binarios release (Windows 7/8/8.1 x64)
+        run: cargo +nightly build --release --workspace -Z build-std --target x86_64-win7-windows-msvc
+
+      - name: Empaquetar Windows 7/8/8.1 x86_64
+        shell: pwsh
+        run: |
+          $tag = if ($env:GITHUB_REF_NAME) { $env:GITHUB_REF_NAME } else { "dev" }
+          $pkg = "ainsuca-$tag-win7-x86_64"
+          New-Item -ItemType Directory -Force -Path $pkg | Out-Null
+          Copy-Item "target\x86_64-win7-windows-msvc\release\ainsuca.exe" "$pkg\"
+          Copy-Item "target\x86_64-win7-windows-msvc\release\ainsuca-desktop.exe" "$pkg\"
+          Copy-Item "packaging\windows\ainsuca.ico" "$pkg\"
+          Copy-Item "packaging\windows\README-WINDOWS.txt" "$pkg\"
+          Copy-Item "README.md", "LICENSE", "CHANGELOG.md" "$pkg\"
+          Compress-Archive -Path $pkg -DestinationPath "$pkg.zip" -Force
+          $hash = (Get-FileHash -Algorithm SHA256 "$pkg.zip").Hash.ToLower()
+          "$hash  $pkg.zip" | Set-Content -Path "$pkg.zip.sha256" -Encoding ASCII
+
+      - name: Subir artefacto Windows 7/8/8.1
+        uses: actions/upload-artifact@v7
+        with:
+          name: windows7-release
+          path: |
+            ainsuca-*-win7-x86_64.zip
+            ainsuca-*-win7-x86_64.zip.sha256
+          if-no-files-found: error
+
+  xbox-release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Empaquetar y firmar paquete Xbox (.appx)
+        shell: pwsh
+        run: |
+          $tag = if ($env:GITHUB_REF_NAME -and $env:GITHUB_REF_NAME.StartsWith("v")) {
+            $env:GITHUB_REF_NAME
+          } else {
+            "v0.2.0-beta.5"
+          }
+          pwsh -ExecutionPolicy Bypass -File scripts\build-xbox-msix.ps1 -Version $tag -OutDir dist
+
+      - name: Subir artefacto Xbox
+        uses: actions/upload-artifact@v7
+        with:
+          name: xbox-release
+          path: |
+            dist/Ainsuca-xbox-*.appx
+            dist/Ainsuca-xbox-*.appx.sha256
+            dist/Ainsuca-xbox-dev.cer
+            dist/README-XBOX.txt
+          if-no-files-found: error
+
   publish-release:
-    needs: [linux-release, android-release]
+    needs: [linux-release, android-release, windows-release, windows7-release, xbox-release]
     if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     steps:

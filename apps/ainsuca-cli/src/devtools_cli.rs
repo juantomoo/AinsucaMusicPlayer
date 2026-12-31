@@ -321,25 +321,46 @@ pub fn run_mcp_server(socket: &Path) -> Result<()> {
 
 pub fn handle_doctor(db_path: &Path, socket: &Path, as_json: bool) -> Result<()> {
     let ffmpeg = ainsuca_online::find_binary("ffmpeg").map(|p| p.display().to_string());
-    let pw_cat = ainsuca_online::find_binary("pw-cat").map(|p| p.display().to_string());
+    let audio_backend = if cfg!(windows) {
+        Some("WinMM waveOut (nativo Windows 7–11)".to_string())
+    } else {
+        ainsuca_online::find_binary("pw-cat").map(|p| p.display().to_string())
+    };
     let ytdlp = ainsuca_online::find_binary("yt-dlp").map(|p| p.display().to_string());
     let db_exists = db_path.exists();
-    let ipc_up = socket.exists();
-    let log_path = if let Ok(xdg) = std::env::var("XDG_STATE_HOME")
-        && !xdg.is_empty()
-    {
-        PathBuf::from(xdg).join("ainsuca").join("ainsuca.log")
-    } else if let Ok(home) = std::env::var("HOME")
-        && !home.is_empty()
-    {
-        PathBuf::from(home).join(".local").join("state").join("ainsuca").join("ainsuca.log")
-    } else {
-        std::env::temp_dir().join("ainsuca.log")
+    let ipc_up = cfg!(unix) && socket.exists();
+    let log_path = {
+        #[cfg(windows)]
+        {
+            std::env::var("LOCALAPPDATA")
+                .ok()
+                .filter(|s| !s.is_empty())
+                .map(|l| PathBuf::from(l).join("Ainsuca").join("ainsuca.log"))
+                .unwrap_or_else(|| std::env::temp_dir().join("ainsuca.log"))
+        }
+        #[cfg(not(windows))]
+        {
+            if let Ok(xdg) = std::env::var("XDG_STATE_HOME")
+                && !xdg.is_empty()
+            {
+                PathBuf::from(xdg).join("ainsuca").join("ainsuca.log")
+            } else if let Ok(home) = std::env::var("HOME")
+                && !home.is_empty()
+            {
+                PathBuf::from(home).join(".local").join("state").join("ainsuca").join("ainsuca.log")
+            } else {
+                std::env::temp_dir().join("ainsuca.log")
+            }
+        }
     };
     let tail: Vec<String> = std::fs::read_to_string(&log_path)
         .map(|raw| raw.lines().rev().take(15).map(ToString::to_string).collect::<Vec<_>>().into_iter().rev().collect())
         .unwrap_or_default();
-    let snap = ipc_call(socket, "ui_snapshot", json!({})).ok();
+    let snap = if ipc_up {
+        ipc_call(socket, "ui_snapshot", json!({})).ok()
+    } else {
+        None
+    };
 
     let report = json!({
         "version": CURRENT_VERSION,
@@ -347,7 +368,7 @@ pub fn handle_doctor(db_path: &Path, socket: &Path, as_json: bool) -> Result<()>
         "arch": std::env::consts::ARCH,
         "dependencies": {
             "ffmpeg": ffmpeg,
-            "pw_cat": pw_cat,
+            "audio_backend": audio_backend,
             "yt_dlp_optional": ytdlp,
         },
         "db_path": db_path.display().to_string(),
@@ -364,10 +385,10 @@ pub fn handle_doctor(db_path: &Path, socket: &Path, as_json: bool) -> Result<()>
     } else {
         println!("Ainsuca Doctor v{} ({} {})", CURRENT_VERSION, std::env::consts::OS, std::env::consts::ARCH);
         println!("  ffmpeg:   {}", report["dependencies"]["ffmpeg"].as_str().unwrap_or("FALTA (requerido para radio/streaming)"));
-        println!("  pw-cat:   {}", report["dependencies"]["pw_cat"].as_str().unwrap_or("FALTA (requerido para audio PipeWire)"));
+        println!("  audio:    {}", report["dependencies"]["audio_backend"].as_str().unwrap_or("FALTA (pw-cat requerido en Linux)"));
         println!("  yt-dlp:   {}", report["dependencies"]["yt_dlp_optional"].as_str().unwrap_or("no instalado (opcional)"));
         println!("  SQLite:   {} ({})", db_path.display(), if db_exists { "OK" } else { "no creada aún" });
-        println!("  IPC:      {} ({})", socket.display(), if ipc_up { "ACTIVO" } else { "escritorio cerrado" });
+        println!("  IPC:      {} ({})", socket.display(), if ipc_up { "ACTIVO" } else { "escritorio cerrado / no disponible" });
         println!("  Log:      {} ({})", log_path.display(), if log_path.exists() { "OK" } else { "vacío" });
         if !tail.is_empty() {
             println!("\nÚltimas líneas de log:");

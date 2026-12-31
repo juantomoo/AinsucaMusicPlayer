@@ -244,6 +244,14 @@ impl CoverCache {
 }
 
 fn default_cache_dir(sub: &str) -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Ok(local) = std::env::var("LOCALAPPDATA")
+            && !local.is_empty()
+        {
+            return PathBuf::from(local).join("Ainsuca").join("cache").join(sub);
+        }
+    }
     if let Ok(xdg) = std::env::var("XDG_CACHE_HOME")
         && !xdg.is_empty()
     {

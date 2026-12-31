@@ -1,5 +1,6 @@
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
+#[cfg(unix)]
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -19,17 +20,25 @@ use clap::Subcommand;
 use serde_json::{Value, json};
 
 pub fn default_socket_path() -> PathBuf {
-    if let Ok(dir) = std::env::var("XDG_RUNTIME_DIR")
-        && !dir.is_empty()
+    #[cfg(windows)]
     {
-        return PathBuf::from(dir).join("ainsuca.sock");
+        return std::env::temp_dir().join("ainsuca.sock");
     }
-    let uid = std::env::var("UID")
-        .or_else(|_| std::env::var("USER"))
-        .unwrap_or_else(|_| "0".into());
-    std::env::temp_dir().join(format!("ainsuca-{uid}.sock"))
+    #[cfg(unix)]
+    {
+        if let Ok(dir) = std::env::var("XDG_RUNTIME_DIR")
+            && !dir.is_empty()
+        {
+            return PathBuf::from(dir).join("ainsuca.sock");
+        }
+        let uid = std::env::var("UID")
+            .or_else(|_| std::env::var("USER"))
+            .unwrap_or_else(|_| "0".into());
+        std::env::temp_dir().join(format!("ainsuca-{uid}.sock"))
+    }
 }
 
+#[cfg(unix)]
 pub fn ipc_call(socket: &Path, cmd: &str, args: Value) -> Result<Value> {
     let stream = UnixStream::connect(socket).with_context(|| {
         format!(
@@ -60,6 +69,11 @@ pub fn ipc_call(socket: &Path, cmd: &str, args: Value) -> Result<Value> {
             .unwrap_or("error desconocido en IPC");
         anyhow::bail!("{err}");
     }
+}
+
+#[cfg(not(unix))]
+pub fn ipc_call(_socket: &Path, _cmd: &str, _args: Value) -> Result<Value> {
+    anyhow::bail!("el control IPC local vía Unix socket solo está disponible en Linux/macOS por ahora")
 }
 
 pub fn print_val(val: &Value, as_json: bool) -> Result<()> {

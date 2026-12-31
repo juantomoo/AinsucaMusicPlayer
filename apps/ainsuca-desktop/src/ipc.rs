@@ -1,6 +1,8 @@
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
+#[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
@@ -33,6 +35,7 @@ pub enum ExternalCmd {
     },
 }
 
+#[cfg(unix)]
 pub fn default_socket_path() -> PathBuf {
     if let Ok(dir) = std::env::var("XDG_RUNTIME_DIR")
         && !dir.is_empty()
@@ -43,23 +46,28 @@ pub fn default_socket_path() -> PathBuf {
     std::env::temp_dir().join(format!("ainsuca-{uid}.sock"))
 }
 
+#[cfg(unix)]
 fn unsafe_uid_fallback() -> String {
     std::env::var("UID")
         .or_else(|_| std::env::var("USER"))
         .unwrap_or_else(|_| std::process::id().to_string())
 }
 
+#[allow(dead_code)]
 pub struct IpcServer {
+    #[cfg(unix)]
     socket_path: PathBuf,
 }
 
 impl Drop for IpcServer {
     fn drop(&mut self) {
+        #[cfg(unix)]
         let _ = fs::remove_file(&self.socket_path);
     }
 }
 
 /// Inicia el servidor Unix socket JSON-lines (`$XDG_RUNTIME_DIR/ainsuca.sock`, modo `0600`).
+#[cfg(unix)]
 pub fn spawn_ipc_server(tx: mpsc::Sender<ExternalCmd>) -> Option<IpcServer> {
     let socket_path = default_socket_path();
     if let Some(parent) = socket_path.parent() {
@@ -98,6 +106,7 @@ pub fn spawn_ipc_server(tx: mpsc::Sender<ExternalCmd>) -> Option<IpcServer> {
     Some(IpcServer { socket_path })
 }
 
+#[cfg(unix)]
 fn handle_client(stream: UnixStream, tx: mpsc::Sender<ExternalCmd>) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(12)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(12)));
@@ -157,6 +166,11 @@ fn handle_client(stream: UnixStream, tx: mpsc::Sender<ExternalCmd>) {
         let _ = writer.flush();
         line.clear();
     }
+}
+
+#[cfg(not(unix))]
+pub fn spawn_ipc_server(_tx: mpsc::Sender<ExternalCmd>) -> Option<IpcServer> {
+    None
 }
 
 pub fn file_url_from_path(path: &Path) -> String {

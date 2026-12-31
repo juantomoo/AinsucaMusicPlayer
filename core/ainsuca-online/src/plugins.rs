@@ -36,6 +36,14 @@ struct PluginStateFile {
 }
 
 pub fn default_plugins_dir() -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Ok(appdata) = std::env::var("APPDATA")
+            && !appdata.is_empty()
+        {
+            return PathBuf::from(appdata).join("Ainsuca").join("plugins");
+        }
+    }
     if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
         && !xdg.is_empty()
     {
@@ -65,19 +73,38 @@ pub fn find_binary(name: &str) -> Option<PathBuf> {
     if name.contains('/') || name.contains('\\') || name.is_empty() {
         return None;
     }
-    if let Ok(path_var) = std::env::var("PATH") {
-        for dir in std::env::split_paths(&path_var) {
-            let cand = dir.join(name);
+    let names: Vec<String> = if cfg!(windows) && !name.to_ascii_lowercase().ends_with(".exe") {
+        vec![format!("{name}.exe"), name.to_string()]
+    } else {
+        vec![name.to_string()]
+    };
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        for n in &names {
+            let cand = dir.join(n);
             if cand.is_file() {
                 return Some(cand);
             }
         }
     }
+    if let Ok(path_var) = std::env::var("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            for n in &names {
+                let cand = dir.join(n);
+                if cand.is_file() {
+                    return Some(cand);
+                }
+            }
+        }
+    }
     if let Ok(home) = std::env::var("HOME") {
         for sub in [".local/bin", "bin"] {
-            let cand = Path::new(&home).join(sub).join(name);
-            if cand.is_file() {
-                return Some(cand);
+            for n in &names {
+                let cand = Path::new(&home).join(sub).join(n);
+                if cand.is_file() {
+                    return Some(cand);
+                }
             }
         }
     }

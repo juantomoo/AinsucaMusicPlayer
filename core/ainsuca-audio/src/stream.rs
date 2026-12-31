@@ -63,7 +63,18 @@ impl FfmpegStreamReader {
             ));
         }
 
-        let mut cmd = Command::new("ffmpeg");
+        let ffmpeg_bin = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.join(if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" })))
+            .filter(|p| p.is_file())
+            .unwrap_or_else(|| std::path::PathBuf::from("ffmpeg"));
+        let mut cmd = Command::new(ffmpeg_bin);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
         cmd.args([
             "-hide_banner",
             "-loglevel",

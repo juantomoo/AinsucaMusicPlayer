@@ -1008,11 +1008,18 @@ impl AinsucaApp {
             recent_lines.join("\n")
         };
         let ffmpeg_ok = ainsuca_online::find_binary("ffmpeg").is_some();
-        let pw_ok = ainsuca_online::find_binary("pw-cat").is_some();
+        let audio_ok = cfg!(windows) || ainsuca_online::find_binary("pw-cat").is_some();
+        let audio_label = if cfg!(windows) {
+            "WinMM: OK"
+        } else if audio_ok {
+            "pw-cat: OK"
+        } else {
+            "pw-cat: FALTA"
+        };
         let status_summary = format!(
-            "ffmpeg: {} · pw-cat: {} · buffer: {} ms · estado: {}{}",
+            "ffmpeg: {} · {} · buffer: {} ms · estado: {}{}",
             if ffmpeg_ok { "OK" } else { "FALTA" },
-            if pw_ok { "OK" } else { "FALTA" },
+            audio_label,
             self.snap.buffer_ms,
             if self.snap.buffering {
                 "buffering"
@@ -1077,7 +1084,7 @@ impl AinsucaApp {
                     .color(theme::TEXT_PRIMARY),
                 text(status_summary)
                     .size(theme::fs(11.5))
-                    .color(if self.snap.last_error.is_some() || !ffmpeg_ok || !pw_ok {
+                    .color(if self.snap.last_error.is_some() || !ffmpeg_ok || !audio_ok {
                         theme::ACCENT_CORAL
                     } else {
                         theme::ACCENT_EMERALD

@@ -22,6 +22,12 @@ pub struct UpdateInfo {
     pub linux_asset_url: Option<String>,
     pub linux_sha256_url: Option<String>,
     pub android_asset_url: Option<String>,
+    #[serde(default)]
+    pub windows_asset_url: Option<String>,
+    #[serde(default)]
+    pub windows_win7_asset_url: Option<String>,
+    #[serde(default)]
+    pub xbox_asset_url: Option<String>,
 }
 
 fn parse_semver(raw: &str) -> Option<(u64, u64, u64, Option<String>)> {
@@ -108,6 +114,9 @@ pub fn check_latest_release(repo: &str, current_version: &str) -> Result<UpdateI
                 linux_asset_url: None,
                 linux_sha256_url: None,
                 android_asset_url: None,
+                windows_asset_url: None,
+                windows_win7_asset_url: None,
+                xbox_asset_url: None,
             });
         }
         Err(e) => return Err(e),
@@ -136,6 +145,9 @@ pub fn check_latest_release(repo: &str, current_version: &str) -> Result<UpdateI
     let mut linux_asset_url = None;
     let mut linux_sha256_url = None;
     let mut android_asset_url = None;
+    let mut windows_asset_url = None;
+    let mut windows_win7_asset_url = None;
+    let mut xbox_asset_url = None;
     if let Some(assets) = v.get("assets").and_then(|x| x.as_array()) {
         for a in assets {
             let name = a.get("name").and_then(|x| x.as_str()).unwrap_or("");
@@ -149,6 +161,12 @@ pub fn check_latest_release(repo: &str, current_version: &str) -> Result<UpdateI
                 linux_sha256_url = Some(dl.to_string());
             } else if name.ends_with(".apk") {
                 android_asset_url = Some(dl.to_string());
+            } else if name.ends_with("-win7-x86_64.zip") {
+                windows_win7_asset_url = Some(dl.to_string());
+            } else if name.ends_with("-windows-x86_64.zip") {
+                windows_asset_url = Some(dl.to_string());
+            } else if name.ends_with(".msix") || name.ends_with(".appx") {
+                xbox_asset_url = Some(dl.to_string());
             }
         }
     }
@@ -164,6 +182,9 @@ pub fn check_latest_release(repo: &str, current_version: &str) -> Result<UpdateI
         linux_asset_url,
         linux_sha256_url,
         android_asset_url,
+        windows_asset_url,
+        windows_win7_asset_url,
+        xbox_asset_url,
     })
 }
 

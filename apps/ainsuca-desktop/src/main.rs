@@ -1,3 +1,5 @@
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 mod covers;
 mod devtools;
 mod downloads;
@@ -31,12 +33,14 @@ use ainsuca_library::{
     current_unix_secs, event_weight, export_playlist_m3u8, find_duplicates, hour_bucket_from_unix,
     import_playlist_file, make_track_uid, normalize_key_part, scan_directory, suggest_smart_mixes,
 };
+#[cfg(not(windows))]
+use ainsuca_online::apply_linux_update;
 use ainsuca_online::{
     ArchiveCategory, ArtistDetail, AudiusGenre, CURRENT_VERSION, CatalogAlbum, CatalogTrack,
     DEFAULT_GITHUB_REPO, DiscoverySuggestions, LyricsResult, MUSICMP3_CATEGORIES, MusicMp3Category,
     PlaylistDetail, PluginStatus, RADIO_CATEGORIES, RadioCategory, RadioStation, ReleaseCategory,
     RichMediaInfo, StreamingItem, StreamingKind, StreamingSource, UniversalCatalog, UpdateInfo,
-    apply_linux_update, check_latest_release, classify_streaming_item, download_file_with_progress,
+    check_latest_release, classify_streaming_item, download_file_with_progress,
     extract_item_year, fetch_archive_albums, fetch_archive_tracks, fetch_audius_tracks,
     fetch_deezer_album_tracks, fetch_deezer_artist_detail, fetch_deezer_personalized,
     fetch_deezer_playlist, fetch_discovery_suggestions, fetch_hearthis_tracks,
@@ -699,6 +703,14 @@ struct AinsucaApp {
 }
 
 fn default_db_path() -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Ok(local) = std::env::var("LOCALAPPDATA")
+            && !local.is_empty()
+        {
+            return PathBuf::from(local).join("Ainsuca").join("library.db");
+        }
+    }
     if let Ok(xdg) = std::env::var("XDG_DATA_HOME")
         && !xdg.is_empty()
     {
@@ -708,6 +720,23 @@ fn default_db_path() -> PathBuf {
         return PathBuf::from(home).join(".local/share/ainsuca/library.db");
     }
     PathBuf::from("ainsuca-library.db")
+}
+
+fn open_with_system(target: &str) {
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new("rundll32")
+            .args(["url.dll,FileProtocolHandler", target])
+            .spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg(target).spawn();
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(target).spawn();
+    }
 }
 
 fn track_to_play_item(t: &Track) -> PlayItem {
@@ -1637,17 +1666,21 @@ impl AinsucaApp {
         let ffmpeg = ainsuca_online::find_binary("ffmpeg")
             .map(|p| p.display().to_string())
             .unwrap_or_else(|| "NO ENCONTRADO".into());
-        let pwcat = ainsuca_online::find_binary("pw-cat")
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|| "NO ENCONTRADO".into());
+        let audio_backend = if cfg!(windows) {
+            "WinMM waveOut (nativo Windows 7–11)".to_string()
+        } else {
+            ainsuca_online::find_binary("pw-cat")
+                .map(|p| format!("pw-cat ({})", p.display()))
+                .unwrap_or_else(|| "NO ENCONTRADO".into())
+        };
         let tail = logger::read_log_tail(40);
         format!(
-            "Ainsuca v{}\nSO: {} ({})\nffmpeg: {}\npw-cat: {}\nEstado audio: {:?} | buffering: {} | buffer_ms: {}\nRemoto: {} | en vivo: {} | stream_queue: {}/{}\nÚltimo error: {}\nLog: {}\n\n--- Últimos eventos ---\n{}\n",
+            "Ainsuca v{}\nSO: {} ({})\nffmpeg: {}\nAudio: {}\nEstado audio: {:?} | buffering: {} | buffer_ms: {}\nRemoto: {} | en vivo: {} | stream_queue: {}/{}\nÚltimo error: {}\nLog: {}\n\n--- Últimos eventos ---\n{}\n",
             ainsuca_online::CURRENT_VERSION,
             std::env::consts::OS,
             std::env::consts::ARCH,
             ffmpeg,
-            pwcat,
+            audio_backend,
             self.snap.state,
             self.snap.buffering,
             self.snap.buffer_ms,
@@ -5090,7 +5123,7 @@ impl AinsucaApp {
                 let p = logger::log_file_path();
                 let target = p.parent().unwrap_or(&p).to_path_buf();
                 let _ = std::fs::create_dir_all(&target);
-                let _ = std::process::Command::new("xdg-open").arg(&p).spawn();
+                open_with_system(&p.to_string_lossy());
                 self.set_toast(format!("Abriendo {}", p.display()));
             }
             Message::ReportIssue => {
@@ -5101,7 +5134,7 @@ impl AinsucaApp {
                     .as_deref()
                     .unwrap_or("Error o comportamiento inesperado");
                 let url = logger::build_github_issue_url(summary, &report);
-                let _ = std::process::Command::new("xdg-open").arg(&url).spawn();
+                open_with_system(&url);
                 self.set_toast("Abriendo reporte prellenado en GitHub Issues…");
             }
             Message::ClearDebugLogs => {
@@ -5145,11 +5178,28 @@ impl AinsucaApp {
                     let version = info.latest_version.clone();
                     let tx = self.bg_tx.clone();
                     thread::spawn(move || {
-                        let install_dir = std::env::var("HOME")
-                            .map(|h| PathBuf::from(h).join(".local/bin"))
-                            .unwrap_or_else(|_| PathBuf::from("."));
-                        let result = apply_linux_update(&info, &install_dir)
-                            .map_err(|e| e.to_string());
+                        #[cfg(windows)]
+                        let result: Result<PathBuf, String> = {
+                            if let Some(ref url) = info
+                                .windows_asset_url
+                                .clone()
+                                .or(info.windows_win7_asset_url.clone())
+                            {
+                                open_with_system(url);
+                                Ok(PathBuf::from(url))
+                            } else {
+                                open_with_system(&info.release_url);
+                                Ok(PathBuf::from(&info.release_url))
+                            }
+                        };
+                        #[cfg(not(windows))]
+                        let result = {
+                            let install_dir = std::env::var("HOME")
+                                .map(|h| PathBuf::from(h).join(".local/bin"))
+                                .unwrap_or_else(|_| PathBuf::from("."));
+                            apply_linux_update(&info, &install_dir)
+                                .map_err(|e| e.to_string())
+                        };
                         let _ = tx.send(BgEvent::UpdateInstallFinished { version, result });
                     });
                 }
